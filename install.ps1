@@ -26,7 +26,7 @@ $packaged = Test-Path -LiteralPath (Join-Path $Source 'version.txt')
 $files = $names + @('LICENSE', 'README.md', 'ASSET-LICENSES.txt', 'THIRD-PARTY.md', 'THIRD-PARTY-LICENSES.txt', 'RaptorLLM.html')
 if ($packaged) {
     $files += @('install.ps1','update.ps1','Update RaptorLLM.cmd','START-HERE.txt','docs\KV-COMPARISON.md',
-        'docs\RAPTOR-DRIVE.md','drive\Muse-Glimmer-1.5-30B.raptor','drive\Qwen4-35B-A3B.raptor',
+        'docs\RAPTOR-DRIVE.md',
         'RaptorLLM-q8.cmd','RaptorLLM-hk8v4.cmd','RaptorLLM-tq3.cmd','RaptorLLM-tq3v2.cmd','version.txt')
 }
 foreach ($name in $names) {

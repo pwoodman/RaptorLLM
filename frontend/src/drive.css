@@ -62,3 +62,22 @@
   color: var(--accent);
   padding: 16px 0;
 }
+.drive-results {
+  width: 100%;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  border-collapse: collapse;
+}
+.drive-results caption {
+  color: var(--muted);
+  text-align: left;
+}
+.drive-results th,
+.drive-results td {
+  padding: 8px 2px;
+  text-align: right;
+  border-bottom: 1px solid var(--edge);
+}
+.drive-results th:first-child {
+  text-align: left;
+}

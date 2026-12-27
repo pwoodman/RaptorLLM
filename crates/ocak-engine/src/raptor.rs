@@ -8,13 +8,6 @@ use std::collections::{BTreeMap, HashMap};
 pub const CORPUS: &str = include_str!("raptor/coding.txt");
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const VERSION: u32 = 1;
-pub const ASSETS: [(&str, &[u8]); 2] = [
-    ("Qwen4-35B-A3B.raptor", include_bytes!("../../../drive/Qwen4-35B-A3B.raptor")),
-    (
-        "Muse-Glimmer-1.5-30B.raptor",
-        include_bytes!("../../../drive/Muse-Glimmer-1.5-30B.raptor"),
-    ),
-];
 const ORDER: usize = 8;
 const MAX_RULES: usize = 24000;
 
@@ -84,11 +77,6 @@ pub struct Pack {
 
 impl Pack {
     pub fn automatic(target: Target, tok: &Tokenizer) -> Result<Self, String> {
-        for (_, bytes) in ASSETS {
-            if let Ok(pack) = Self::decode(bytes, &target) {
-                return Ok(pack);
-            }
-        }
         Self::train(target, tok, "")
     }
     pub fn train(target: Target, tok: &Tokenizer, examples: &str) -> Result<Self, String> {

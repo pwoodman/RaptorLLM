@@ -1,0 +1,31 @@
+name: Drafter catalog
+on:
+  push:
+    branches: [main]
+    paths: ["drive/models/**", "drive/catalog.json", "drive/README.md", "scripts/drafters.py", "scripts/test_drafters.py", ".github/workflows/drafters.yml"]
+  pull_request:
+    paths: ["drive/**", "scripts/drafters.py", "scripts/test_drafters.py", ".github/workflows/drafters.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - run: python3 -m unittest scripts.test_drafters scripts.test_gpu_bench scripts.test_tune_placement
+      - run: python3 scripts/drafters.py --check
+  publish:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'pwoodman/RaptorLLM'
+    runs-on: ubuntu-latest
+    concurrency: publish-drafters
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Publish missing pack releases and preserve Latest for the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/drafters.py --publish "$GITHUB_SHA"

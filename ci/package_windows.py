@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 import os
-import shutil
 import subprocess
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -41,8 +40,6 @@ def package(build: Path, output: Path) -> None:
         archive.write("docs/RAPTOR-DRIVE.md")
         archive.write("packaging/update.ps1", "update.ps1")
         archive.write("drive/version.txt", "version.txt")
-        for pack in ("Qwen4-35B-A3B.raptor", "Muse-Glimmer-1.5-30B.raptor"):
-            archive.write("drive/" + pack)
         archive.writestr("Update RaptorLLM.cmd", (
             '@echo off\r\nsetlocal\r\n'
             '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0update.ps1"\r\n'
@@ -72,7 +69,7 @@ RaptorLLM-tq3.cmd and RaptorLLM-tq3v2.cmd use experimental TurboQuant.
 See docs/KV-COMPARISON.md for measurements and tradeoffs.
 
 For an offline preview, open RaptorLLM.html instead.
-Two coding drafters are included. Download target GGUFs separately.
+Automatic drafting works offline. Check the independent pack catalog in Raptor Drive.
 
 Choose Settings > Model folder to set the download location.
 Use My models > Add folder to index existing GGUFs, including nested folders.
@@ -105,8 +102,6 @@ def release(build: Path, folder: Path) -> None:
                     "/reference:System.Windows.Forms.dll", f"/resource:{archive},payload.zip",
                     f"/out:{setup}", str(Path("packaging") / "RaptorSetup.cs")], check=True)
     assets = [archive, setup]
-    for src in sorted(Path("drive").glob("*.raptor")):
-        assets.append(Path(shutil.copyfile(src, folder / src.name)))
     checks = "".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n" for f in assets)
     (folder / "SHA256SUMS.txt").write_text(checks, encoding="ascii", newline="\n")
     print(checks)

@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore: ["drive/models/**", "drive/README.md", "drive/catalog.json"]
   pull_request:
+    paths-ignore: ["drive/models/**", "drive/README.md", "drive/catalog.json"]
 
 permissions:
   contents: read

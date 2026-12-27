@@ -7,7 +7,7 @@ use axum::{
     Json,
 };
 use ocak_engine::{
-    raptor::{self, Pack, Target, ASSETS},
+    raptor::{self, Pack, Target},
     NativeEngine,
 };
 use serde::Deserialize;
@@ -22,11 +22,13 @@ use std::{
 };
 
 const RELEASE: &str = include_str!("../../../drive/version.txt");
+mod catalog;
 
 #[derive(Deserialize, PartialEq, Eq, Copy, Clone)]
 #[serde(rename_all = "lowercase")]
 enum Action {
     Inspect,
+    Check,
     Build,
     Download,
     Off,
@@ -39,6 +41,8 @@ pub(crate) struct Request {
     action: Action,
     #[serde(default)]
     examples: String,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 fn location(base: &Path, id: &str) -> PathBuf {
@@ -98,37 +102,13 @@ fn persist(path: &Path, action: Action, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn download(name: &str, expected: &[u8]) -> Result<Vec<u8>, String> {
-    let url = format!("https://github.com/pwoodman/RaptorLLM/releases/download/v{}/{name}", RELEASE.trim());
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(45)))
-        .user_agent("RaptorLLM-Drive")
-        .https_only(true)
-        .build()
-        .new_agent();
-    let mut bytes = Vec::new();
-    agent
-        .get(&url)
-        .call()
-        .map_err(|e| format!("GitHub download failed ({e}). Build locally instead."))?
-        .into_body()
-        .into_reader()
-        .take(expected.len() as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes != expected {
-        return Err("GitHub file differs from the verified release pack".into());
-    }
-    Ok(bytes)
-}
-
 struct Prepared {
     target: Target,
-    name: Option<&'static str>,
+    offers: Vec<catalog::Offer>,
     data: Vec<u8>,
 }
 
-fn prepare(file: &Path, action: Action, examples: &str) -> Result<Prepared, String> {
+fn prepare(file: &Path, action: Action, examples: &str, requested: Option<&str>) -> Result<Prepared, String> {
     let g = ocak_gguf::GgufFile::open(file).map_err(|e| e.to_string())?;
     let cfg = ocak_engine::ModelConfig::from_gguf(&g).map_err(|e| e.to_string())?;
     if cfg.canvas.is_some() || (cfg.is_hybrid && cfg.arch != "qwen4exp") {
@@ -136,23 +116,19 @@ fn prepare(file: &Path, action: Action, examples: &str) -> Result<Prepared, Stri
     }
     let tok = ocak_tok::Tokenizer::from_gguf(&g).map_err(|e| e.to_string())?;
     let target = Target::identify(&g, &tok);
-    let asset = ASSETS.iter().find(|(_, bytes)| Pack::decode(bytes, &target).is_ok());
+    let offers = match action {
+        Action::Download | Action::Check => catalog::check(&target)?,
+        _ => vec![],
+    };
     let data = match action {
         Action::Build => serde_json::to_vec(&Pack::train(target.clone(), &tok, examples)?).map_err(|e| e.to_string())?,
-        Action::Download => {
-            let (name, expected) = asset.ok_or("No GitHub pack matches this tokenizer. Choose Build locally.")?;
-            download(name, expected)?
-        }
+        Action::Download => catalog::download(&offers, requested, &target)?,
         _ => vec![],
     };
     if matches!(action, Action::Build | Action::Download) {
         Pack::decode(&data, &target)?;
     }
-    Ok(Prepared {
-        target,
-        name: asset.map(|a| a.0),
-        data,
-    })
+    Ok(Prepared { target, offers, data })
 }
 
 pub(crate) async fn manage(State(st): State<Arc<AppState>>, Json(req): Json<Request>) -> Response {
@@ -176,7 +152,7 @@ pub(crate) async fn manage(State(st): State<Arc<AppState>>, Json(req): Json<Requ
     let action = req.action;
     let file = entry.path.clone();
     let _job = st.drive_lock.lock().await;
-    let job = tokio::task::spawn_blocking(move || prepare(&file, action, &req.examples)).await;
+    let job = tokio::task::spawn_blocking(move || prepare(&file, action, &req.examples, req.sha256.as_deref())).await;
     let prepared = match job {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => return oai_error(StatusCode::BAD_REQUEST, e),
@@ -184,7 +160,7 @@ pub(crate) async fn manage(State(st): State<Arc<AppState>>, Json(req): Json<Requ
     };
     let _load = st.load_lock.lock().await;
     let mut unloaded = false;
-    if action != Action::Inspect {
+    if !matches!(action, Action::Inspect | Action::Check) {
         if let Err(e) = persist(&path, action, &prepared.data) {
             return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
@@ -206,7 +182,7 @@ pub(crate) async fn manage(State(st): State<Arc<AppState>>, Json(req): Json<Requ
         None
     };
     Json(json!({"model":entry.id,"family":prepared.target.family(),"source":source,
-        "github":prepared.name,"rules":rules,"unloaded":unloaded,"version":RELEASE.trim()}))
+        "offers":prepared.offers,"installed_sha256":(source == "github").then(|| format!("{:x}", Sha256::digest(&data))),"rules":rules,"unloaded":unloaded,"version":RELEASE.trim()}))
     .into_response()
 }
 
@@ -227,15 +203,5 @@ mod tests {
         assert_eq!(read(&path).unwrap().0, "automatic");
         fs::remove_dir(tmp.join(".raptor-drive")).unwrap();
         fs::remove_dir(tmp).unwrap();
-    }
-    #[test]
-    fn release_packs_are_valid_and_distinct() {
-        let mut families = Vec::new();
-        for (_, bytes) in ASSETS {
-            let pack: Pack = serde_json::from_slice(bytes).unwrap();
-            assert!(Pack::decode(bytes, &pack.target).unwrap().rules.len() > 1000);
-            families.push(pack.target.moe);
-        }
-        assert_eq!(families, [true, false]);
     }
 }

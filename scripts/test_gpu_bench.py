@@ -23,6 +23,35 @@ prompt: 47 tok (cache=0) 50.4 tok/s | decode: 96 tok 73.1 tok/s"""
 
 
 class BenchTest(unittest.TestCase):
+    def test_pack_abba_and_digest_check(self):
+        digest = bench.hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as d:
+            for bad in (False, True):
+                out = Path(d) / f"{bad}.jsonl"
+                argv = ["bench", "--cli", __file__, "--model", __file__, "--out", str(out),
+                        "--gpu", "RTX 5070", "--drive-pack", __file__]
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[-1] == "hw":
+                        return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                    on = kwargs["env"]["RAPTOR_DRAFT"] == "on"
+                    self.assertEqual("--drive-pack" in cmd, on)
+                    log = LOG + " | mtp: 46/51"
+                    if on:
+                        log += f"\n[raptor-drive] pack={'bad' if bad else digest}\n[raptor-drive] accepted=4/7"
+                    return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+                with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake_run),
+                      patch("sys.stdout"), patch("sys.stderr")):
+                    if bad:
+                        with self.assertRaisesRegex(ValueError, "hash changed"):
+                            bench.main()
+                    else:
+                        self.assertEqual(bench.main(), 0)
+                        info, *rows = map(json.loads, out.read_text().splitlines())
+                        self.assertEqual(info["pack_sha256"], digest)
+                        self.assertEqual([r.get("drive_accepted") for r in rows], [None, 4, 4, None])
+
     def test_double_gate_checks_both_directions_and_metrics(self):
         with tempfile.TemporaryDirectory() as d:
             other = Path(d) / "candidate"

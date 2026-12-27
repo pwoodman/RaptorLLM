@@ -10,9 +10,9 @@ This release starts a new Windows engine line. Users of the older Tauri desktop 
 
 ## Raptor Drive
 
-Open **My models → Raptor Drive** beside a downloaded native text GGUF, or go to **Settings → Raptor Drive**. Choose **Build locally** to fit a coding drafter to the model's tokenizer, optionally adding code from your project. **Download from GitHub** installs a compatible prebuilt pack. Automatic mode selects a dense or mixture-of-experts policy and works offline.
+**[Browse drafters, version history and benchmarks](https://github.com/pwoodman/RaptorLLM/tree/main/drive)** · [Publish a drafter](https://github.com/pwoodman/RaptorLLM/blob/main/docs/DRAFTER-RELEASES.md)
 
-The package includes small statistical prediction models for Muse Glimmer 1.5 30B and Qwen4 35B A3B. The target verifies each proposal. Performance depends on the prompt and hardware. See [Raptor Drive](docs/RAPTOR-DRIVE.md) for compatibility, storage, limitations and how to disable it.
+Open **My models → Raptor Drive** beside a downloaded native text GGUF, or go to **Settings → Raptor Drive**. Choose **Check GitHub**, compare the test results and select a compatible pack version. You can switch versions without updating the engine. **Build locally** fits a statistical coding drafter to your model’s tokenizer with optional examples. Automatic mode selects a dense or mixture-of-experts policy and works offline. See [Raptor Drive](docs/RAPTOR-DRIVE.md) for limitations and storage.
 
 ## Open the portable app
 

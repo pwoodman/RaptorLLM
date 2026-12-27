@@ -3,12 +3,25 @@ import { Cpu, Download, HardDrive, RotateCcw } from 'lucide-react'
 import { api, type Status } from './api'
 import './drive.css'
 
+type Measurement = { baseline: number; output: number; accepted: number; proposed: number; matched: boolean }
+type Offer = {
+  id: string
+  version: string
+  sha256: string
+  size: number
+  rules: number
+  gpu: string
+  code: Measurement
+  audit: Measurement
+}
+const library = 'https://github.com/pwoodman/RaptorLLM/tree/main/drive'
 type Info = {
   model: string
   family: string
   source: 'local' | 'github' | 'automatic' | 'off' | 'invalid'
   rules?: number
-  github?: string
+  offers: Offer[]
+  installed_sha256?: string
   unloaded: boolean
   version: string
 }
@@ -21,6 +34,7 @@ const modes = {
 }
 const actions = {
   build: 'Build locally',
+  check: 'Check GitHub',
   download: 'Download from GitHub',
   auto: 'Restore automatic',
   off: 'Turn off',
@@ -55,12 +69,18 @@ export function Drive({
   const [examples, setExamples] = useState('')
   const [revision, retry] = useState(0)
   const current = info?.model === id ? info : undefined
+  const [checked, setChecked] = useState(false)
+  const [chosen, setChosen] = useState('')
+  const pack = current?.offers.find((o) => o.sha256 === chosen)
+  const installed = current?.offers.find((o) => o.sha256 === current.installed_sha256)
   const active = id === status.active?.id ? status.active : undefined
   const live = active?.raptor
   useEffect(() => {
     setNote('')
     setError('')
     setInfo(undefined)
+    setChecked(false)
+    setChosen('')
     setExamples('')
     if (!id || !status.drive_available) return
     const ctrl = new AbortController()
@@ -77,6 +97,7 @@ export function Drive({
   async function change(action: keyof typeof actions) {
     if (!id || busy || !current) return
     if (
+      action !== 'check' &&
       (active || current.source === 'local' || current.source === 'github') &&
       !confirm(
         'Apply this change to ' +
@@ -92,9 +113,20 @@ export function Drive({
       const result = await api<Info>('drive', undefined, {
         model: id,
         action,
+        ...(action === 'download' ? { sha256: pack?.sha256 } : {}),
         ...(action === 'build' ? { examples } : {}),
       })
       setInfo(result)
+      setChecked(action === 'check' || action === 'download')
+      if (action === 'check') {
+        setChosen(result.offers[0]?.sha256 ?? '')
+        setNote(
+          result.offers.length
+            ? ''
+            : 'No matching release. Automatic mode and local builds remain available.',
+        )
+        return
+      }
       setNote((result.unloaded ? 'Model unloaded. ' : '') + 'Saved. The next load will use this setting.')
       setExamples('')
       refresh()
@@ -140,7 +172,15 @@ export function Drive({
                     Architecture<strong>{current.family}</strong>
                   </span>
                   <span>
-                    Drafter<strong>{modes[current.source]}</strong>
+                    Drafter
+                    <strong>
+                      {modes[current.source]}
+                      {installed
+                        ? ' v' + installed.version
+                        : current.installed_sha256
+                          ? ' · ' + current.installed_sha256.slice(0, 8)
+                          : ''}
+                    </strong>
                   </span>
                   <span>
                     Rules<strong>{(live?.rules ?? current.rules)?.toLocaleString() ?? 'On load'}</strong>
@@ -209,28 +249,78 @@ export function Drive({
               </section>
               <section className="panel settings">
                 <h2>
-                  <Download /> Prebuilt pack
+                  <Download /> Drafter releases
                 </h2>
                 <p>
-                  {current.github
-                    ? 'A compatible drafter is available from the RaptorLLM GitHub release.'
-                    : 'There is no matching GitHub pack for this tokenizer. Build one locally or use automatic mode.'}
+                  Check for compatible packs without updating Windows engine {current.version}. Your model and
+                  code stay on this PC.
                 </p>
-                {current.github && (
+                <div className="actions">
+                  <button className="secondary" disabled={!!busy} onClick={() => change('check')}>
+                    {checked ? 'Check again' : 'Check GitHub'}
+                  </button>
+                  <a href={library} target="_blank" rel="noreferrer">
+                    All models &amp; tests ↗
+                  </a>
+                </div>
+                {pack && (
                   <>
-                    <strong>{current.github}</strong>
-                    <button className="secondary" disabled={!!busy} onClick={() => change('download')}>
-                      Download from GitHub
+                    <label>
+                      Pack version
+                      <select
+                        value={pack.sha256}
+                        disabled={!!busy}
+                        onChange={(e) => setChosen(e.target.value)}
+                      >
+                        {current.offers.map((o, i) => (
+                          <option key={o.sha256} value={o.sha256}>
+                            {o.id} · v{o.version}
+                            {i === 0 ? ' · latest' : ''}
+                            {o === installed ? ' · installed' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <small>
+                      {pack.rules.toLocaleString()} rules · {Math.ceil(pack.size / 1024)} KiB · {pack.gpu}
+                    </small>
+                    <table className="drive-results">
+                      <caption>Output tokens/s on the test GPU</caption>
+                      <thead>
+                        <tr>
+                          <th>Test</th>
+                          <th>Drive off</th>
+                          <th>With pack</th>
+                          <th>Output</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(['code', 'audit'] as const).map((k) => (
+                          <tr key={k}>
+                            <th>{k === 'code' ? 'Rust' : 'Audit'}</th>
+                            <td>{pack[k].baseline.toFixed(1)}</td>
+                            <td>{pack[k].output.toFixed(1)}</td>
+                            <td>{pack[k].matched ? 'Matched' : 'Differed'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    <a
+                      href={library + '/models/' + pack.id + '/' + pack.version}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Test details and acceptance ↗
+                    </a>
+                    <button
+                      className="primary"
+                      disabled={!!busy || pack === installed}
+                      onClick={() => change('download')}
+                    >
+                      {pack === installed ? 'Installed' : 'Download v' + pack.version + ' from GitHub'}
                     </button>
                   </>
                 )}
-                <small>
-                  Windows {current.version} · Close RaptorLLM and run Update RaptorLLM from Start to update
-                  the engine and its pack catalog.
-                </small>
-                <a href="https://github.com/pwoodman/RaptorLLM/releases" target="_blank" rel="noreferrer">
-                  View releases ↗
-                </a>
               </section>
             </div>
           )}

@@ -64,6 +64,9 @@ enum Cmd {
     Run {
         #[arg(long)]
         model: PathBuf,
+        /// Verify and use this Raptor Drive pack for this request only
+        #[arg(long)]
+        drive_pack: Option<PathBuf>,
         /// The message to the model
         #[arg(long)]
         prompt: Option<String>,
@@ -505,6 +508,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Cmd::Run {
             model,
+            drive_pack,
             prompt,
             prompt_file,
             raw,
@@ -541,6 +545,17 @@ async fn async_main(cli: Cli) -> Result<()> {
                     kv_pages: 128,
                 },
             )?;
+            if let Some(pack) = drive_pack {
+                use sha2::{Digest, Sha256};
+                use std::io::Read;
+                anyhow::ensure!(eng.raptor_status().is_some(), "Drive unavailable for this model or backend");
+                let mut bytes = Vec::new();
+                std::fs::File::open(pack)?
+                    .take(ocak_engine::raptor::MAX_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                eng.configure_raptor(Some(&bytes), "file").map_err(anyhow::Error::msg)?;
+                eprintln!("[raptor-drive] pack={:x}", Sha256::digest(&bytes));
+            }
             eprintln!(
                 "Loaded {} on {} in {:.0} ms",
                 model.display(),

@@ -67,6 +67,11 @@ HEADER = '"""Build a daily revenue report from order records."""'
 
 
 def prompt(workload):
+    if workload == "copy":
+        return ("Return only the following Python source verbatim, no Markdown or explanation.\n\n"
+                "def read_values(path: str) -> list[str]:\n"
+                '    with open(path, "r", encoding="utf-8") as stream:\n'
+                "        return stream.read().splitlines()\n")
     if workload in ("edit", "header"):
         change = ("Rename the Python function summarize to summarize_orders at its definition and call."
                   if workload == "edit" else f"Insert this module docstring as the first line, then a blank line.\n{HEADER}")
@@ -127,13 +132,15 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="GGUF or first shard")
     parser.add_argument("--gpu", required=True, help="Vulkan device name substring or index")
     parser.add_argument("--out", type=Path, required=True, help="New JSONL file")
-    parser.add_argument("--workloads", nargs="+", choices=["code", "audit", "edit", "header"], default=["code"])
+    parser.add_argument("--workloads", nargs="+", choices=["code", "audit", "edit", "header", "copy"], default=["code"])
     parser.add_argument("--tokens", type=int, default=96)
     parser.add_argument("--ctx", type=int, default=16384)
     parser.add_argument("--q8-kv", action="store_true", help="Use Q8 KV for both variants")
     parser.add_argument("--host-mib", type=int, help="Qwen4 host-visible expert budget shared by both variants")
     parser.add_argument("--drafts", type=int, choices=[1, 2, 3], help="Maximum MTP draft count for both variants")
     variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--drive-pack", type=Path, help="Compare Drive off against a specific .raptor on the same CLI")
+    parser.add_argument("--driver", help="GPU driver version for a public pack report")
     variant.add_argument("--gtt", type=int, help="Qwen4 host-visible expert budget in MiB for B")
     variant.add_argument("--no-mtp", action="store_true", help="Disable MTP and prompt lookup for B")
     variant.add_argument("--no-row-tiles", action="store_true", help="Disable the row-tiled int8 matvec for B")
@@ -150,7 +157,7 @@ def main():
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
         parser.error("Invalid context, generation limit, block count or memory budget")
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("OCAK_")}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OCAK_", "RAPTOR_"))}
     common = {}
     if args.q8_kv:
         common["OCAK_KV_QUANT"] = "q8"
@@ -173,6 +180,16 @@ def main():
         if selected_gpu(probe.stdout.decode(errors="replace")) != device:
             raise ValueError("Benchmark binaries selected different GPUs")
     overrides = {}
+    pack_info = {}
+    if args.drive_pack:
+        digest = hashlib.sha256(args.cli.read_bytes()).hexdigest()
+        if candidate_hash and candidate_hash != digest:
+            parser.error("Pack comparisons require the same executable")
+        candidate_hash = digest
+        pack_info = dict(pack_sha256=hashlib.sha256(args.drive_pack.read_bytes()).hexdigest(),
+                         driver=args.driver, variant_a={"RAPTOR_DRAFT": "off"})
+        env.update(RAPTOR_DRAFT="off", OCAK_MTP_PROFILE="1")
+        overrides["RAPTOR_DRAFT"] = "on"
     if args.gtt is not None:
         overrides["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.gtt)
     if args.no_mtp:
@@ -198,7 +215,7 @@ def main():
         record(dict(model=model.name, gpu=device, hardware=hw.split("Strata:")[0], context=args.ctx,
                     tokens=args.tokens, common=common, variant_b=overrides, seed=42,
                     cli_sha256=hashlib.sha256(args.cli.read_bytes()).hexdigest(),
-                    candidate_sha256=candidate_hash, require_double=args.require_double))
+                    candidate_sha256=candidate_hash, require_double=args.require_double, **pack_info))
         for workload in args.workloads:
             rows = []
             for variant in ("ABBA" if paired else "AA") * args.blocks:
@@ -206,6 +223,8 @@ def main():
                 cmd = binary + ["run", "--model", str(model), "--backend", "vk", "--no-think",
                              "--temp", "0", "--seed", "42", "--max-ctx", str(args.ctx),
                              "--max-tokens", str(args.tokens), "--prompt", prompt(workload)]
+                if args.drive_pack and variant == "B":
+                    cmd.extend(["--drive-pack", str(args.drive_pack)])
                 start = time.monotonic()
                 proc = subprocess.run(cmd, capture_output=True, timeout=600,
                                       env=env | (overrides if variant == "B" else {}))
@@ -219,6 +238,17 @@ def main():
                 row.update(workload=workload, variant=variant,
                            wall_s=round(time.monotonic() - start, 3),
                            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
+                if args.drive_pack:
+                    counter = re.search(r"\[raptor-drive\] accepted=(\d+)/(\d+)", log)
+                    if variant == "B":
+                        if not counter or "[raptor-drive] pack=" + pack_info["pack_sha256"] not in log:
+                            raise ValueError("Pack was not active or its hash changed")
+                        row.update(drive_accepted=int(counter[1]), drive_proposed=int(counter[2]))
+                    elif counter:
+                        raise ValueError("Drive unexpectedly enabled for the control")
+                if workload == "copy":
+                    row["correct_copy"] = proc.stdout.decode().replace("\r\n", "\n").strip() == prompt("copy").split("\n\n", 1)[1].strip()
+                    mismatch |= not row["correct_copy"]
                 if not proc.stdout.strip() or row["cached"] or row["output_tokens"] <= 0:
                     raise ValueError("Empty answer or unexpected prompt cache hit")
                 if (args.gtt is not None or args.host_mib is not None) and "host_mib" not in row:
