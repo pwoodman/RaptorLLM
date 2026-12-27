@@ -1,0 +1,37 @@
+name: Local installers
+on:
+  push:
+    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+  pull_request:
+    paths: [install.sh, install.ps1, .github/workflows/installers.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Stage test files
+        run: |
+          mkdir fixture
+          touch fixture/RaptorLLM fixture/raptor-cli
+          RAPTORLLM_INSTALL_DIR="$RUNNER_TEMP/raptor" sh install.sh fixture
+          test -x "$RUNNER_TEMP/raptor/RaptorLLM"
+          test -x "$RUNNER_TEMP/raptor/raptor-cli"
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - name: Stage test files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory fixture
+          New-Item -ItemType File -Path fixture/RaptorLLM.exe, fixture/raptor-cli.exe
+          $path = Join-Path $env:RUNNER_TEMP 'RaptorLLM Test'
+          ./install.ps1 -Source fixture -Destination $path
+          foreach ($name in 'RaptorLLM.exe','raptor-cli.exe') {
+              if (-not (Test-Path -LiteralPath (Join-Path $path $name))) { throw "Missing $name" }
+          }

@@ -1,0 +1,94 @@
+#version 460
+// Normalized Sylvester Walsh-Hadamard transform (forward / inverse) with optional
+// explicit sign vector and optional GDN tiled->grouped V-head permutation.
+// One 256-thread workgroup handles one block of `block_size` (power of 2, <= 1024) elements.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer S { float signs[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint x_off;
+    uint y_off;
+    uint k;
+    uint block_size;
+    uint sign_mode;   // 0 plain, 1 explicit signs, 2 fixed pseudorandom signs for TurboQuant, 3 Haar-32
+    uint inverse;
+    uint gdn_nk;
+    uint gdn_rep;
+    uint gdn_hd;
+} pc;
+
+shared float smem[1024];
+
+// Repeat the same diagonal for every block so grouped queries and their KV head agree.
+float rotation_sign(uint col, uint idx) {
+    if (pc.sign_mode == 1u) return signs[col];
+    uint h = (idx + 1u) * 0x9e3779b9u;
+    h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+    return (h >> 31u) == 0u ? 1.0 : -1.0;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint blk = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint bs = pc.block_size;
+    uint base = blk * bs;
+    uint x_row = pc.x_off + tok * pc.k;
+    uint y_row = pc.y_off + tok * pc.k;
+
+    if (pc.sign_mode == 3u) {
+        if (tid < 32u) smem[tid] = x[x_row + base + tid];
+        barrier();
+        if (tid < 32u) {
+            uint off = pc.gdn_nk; // table offset in Haar mode, independent of allocation padding
+            float sum = 0.0;
+            for (uint i = 0u; i < 32u; i++) {
+                uint j = (pc.inverse == 0u) ? tid * 32u + i : i * 32u + tid;
+                sum += smem[i] * signs[off + j];
+            }
+            y[y_row + base + tid] = sum;
+        }
+        return;
+    }
+
+    for (uint idx = tid; idx < bs; idx += 256u) {
+        uint col = base + idx;
+        uint src_col = col;
+        if (pc.gdn_nk > 0u) {
+            uint d = col % pc.gdn_hd;
+            uint h = col / pc.gdn_hd;
+            uint kh = h / pc.gdn_rep;
+            uint r = h % pc.gdn_rep;
+            src_col = (r * pc.gdn_nk + kh) * pc.gdn_hd + d;
+        }
+        float v = x[x_row + src_col];
+        if (pc.inverse == 0u && pc.sign_mode != 0u) {
+            v *= rotation_sign(col, idx);
+        }
+        smem[idx] = v;
+    }
+    barrier();
+
+    uint half_bs = bs >> 1;
+    for (uint len = 1u; len < bs; len <<= 1) {
+        for (uint p = tid; p < half_bs; p += 256u) {
+            uint j = p & (len - 1u);
+            uint i = ((p - j) << 1) | j;
+            float a = smem[i];
+            float b = smem[i + len];
+            smem[i] = a + b;
+            smem[i + len] = a - b;
+        }
+        barrier();
+    }
+
+    float scale = inversesqrt(float(bs));
+    for (uint idx = tid; idx < bs; idx += 256u) {
+        float v = smem[idx] * scale;
+        if (pc.inverse != 0u && pc.sign_mode != 0u) {
+            v *= rotation_sign(base + idx, idx);
+        }
+        y[y_row + base + idx] = v;
+    }
+}

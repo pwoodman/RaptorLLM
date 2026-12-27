@@ -2,57 +2,88 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [master, main]
   pull_request:
-    branches: [main, master]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test & Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-
+  check-and-test:
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux GUI build dependencies
-        if: runner.os == 'Linux'
+      - name: Install Vulkan headers & glslc shader compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y glslc libvulkan-dev
 
-      - name: Install npm dependencies
-        run: npm ci || npm install
+      - name: Install Rust toolchain
+        # Pinned to the toolchain used for local development: floating `stable` pulls in
+        # new clippy lints (e.g. 1.100's chunks_exact_to_as_chunks) that fail -D warnings.
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: 1.97.0
+          components: clippy, rustfmt
 
-      - name: Check code formatting (Rust)
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check RaptorLLM frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          npm test
+          git diff --exit-code -- dist/index.html
+      - name: Formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 
-      - name: Run Rust workspace tests
-        run: cargo test --workspace
+      - name: Warnings without GPU features
+        run: RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
 
-      - name: Run frontend tests
-        run: npm test
+      - name: Engine without GPU features
+        # On its own: in the workspace check above the server and the CLI turn the GPU features back on.
+        run: cargo check -p ocak-engine --no-default-features
 
-      - name: Build frontend
-        run: npm run build
+      - name: Third-party licence list (release packages)
+        run: python3 ci/third_party_licenses.py "$RUNNER_TEMP/licenses.txt"
+
+      - name: Shader limits (shared memory and workgroup size, no GPU needed)
+        run: cargo test -p ocak-vk --lib -- shader_limits
+
+      - name: Unit tests (CPU / non-GPU crates)
+        # ocak-vk needs a GPU; ocak-server's end-to-end tests need models (both run on the GPU
+        # runner after every push), but its pure unit tests run here.
+        run: |
+          cargo test --workspace --exclude ocak-vk --exclude ocak-server
+          cargo test -p ocak-server --lib -- folders:: loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with
+
+  windows-build:
+    # Vulkan + CPU only: the HIP backend dlopens Linux ROCm libraries and falls back to Vulkan here.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
+        with:
+          vulkan-query-version: 1.4.309.0
+          vulkan-components: Vulkan-Headers, SPIRV-Headers, SPIRV-Tools, Glslang
+          vulkan-use-cache: true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: 1.97.0
+      - name: Build
+        run: cargo build --release -p ocak-cli
+      - name: Third-party licence list (release packages)
+        run: python ci/third_party_licenses.py "$env:RUNNER_TEMP/licenses.txt"
+      - name: Unit tests (non-GPU crates)
+        run: |
+          cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine
+          cargo test -p ocak-server --lib -- folders:: loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with

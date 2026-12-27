@@ -1,0 +1,160 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+
+// Four wave32 subgroups each compute a 32 x 32 quadrant. The input and output
+// offsets and split-K layout match qmm_q8. IQ2_S changes scale every 16 values.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer W { uint8_t w[]; };
+layout(set=0, binding=0) readonly buffer W32 { uint w32[]; };
+layout(set=0, binding=1) readonly buffer XQ { uint xq[]; };
+layout(set=0, binding=2) readonly buffer XS { vec4 xsc[]; };
+layout(set=0, binding=3) writeonly buffer Y { float y[]; };
+layout(set=0, binding=4) readonly buffer T { uint tbl[]; };
+#ifdef GROUPED
+// Same list and slice layout as qmm_q8.comp. The grouped path never splits K.
+layout(set=0, binding=5) readonly buffer L { uint glist[]; };
+layout(push_constant) uniform PC {
+    uint w_off, q_off4, s_off, y_off, k, m, row_bytes;
+    uint x_div, slice_bytes, n_groups, count, use_list, cap;
+} pc;
+uint entryFor(uint group, uint col) {
+    return pc.use_list != 0u ? glist[pc.n_groups + group * pc.cap + col] : col * pc.n_groups + group;
+}
+#else
+layout(push_constant) uniform PC {
+    uint w_off, q_off4, s_off, y_off, k, m, row_bytes, batch, kbchunk, split_stride;
+} pc;
+#endif
+#include "dequant_i8.glsl"
+
+#define A coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define B coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define C coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+shared int coords[256];
+// Two adjacent K blocks per barrier. Each half-block is a contiguous
+// 16-byte row so both matrix loads can use a four-word stride.
+shared uint weights[2 * 128 * 4], acts[2 * 128 * 4];
+shared float dw[128], dx[128];
+#if defined(Q4_K) || defined(Q5_K)
+#define HAS_MIN
+shared float mw[128], sx[128];
+#elif defined(IQ2_S)
+shared float dw1[128];
+#endif
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    uint row0 = gl_WorkGroupID.x * 64u;
+    uint wr = (gl_SubgroupID & 1u) * 32u;
+    uint xt = (gl_SubgroupID >> 1u) * 32u;
+    uint blocks = pc.k / 32u;
+#ifdef GROUPED
+    uint group = gl_WorkGroupID.y;
+    uint tok0 = gl_WorkGroupID.z * 64u;
+    uint batch = pc.use_list != 0u ? glist[group] : pc.count;
+    if (tok0 >= batch) return;
+    uint first = 0u, end = blocks;
+    uint rb = pc.w_off + group * pc.slice_bytes + min(row0 + (lid >> 1u), pc.m - 1u) * pc.row_bytes;
+    uint base = (entryFor(group, min(tok0 + (lid >> 1u), batch - 1u)) / pc.x_div) * blocks;
+#else
+    uint tok0 = gl_WorkGroupID.y * 64u;
+    uint batch = pc.batch;
+    uint first = gl_WorkGroupID.z * pc.kbchunk;
+    uint end = min(blocks, first + pc.kbchunk);
+    uint rb = pc.w_off + min(row0 + (lid >> 1u), pc.m - 1u) * pc.row_bytes;
+    uint base = min(tok0 + (lid >> 1u), pc.batch - 1u) * blocks;
+#endif
+    uint slot = (lid >> 1u) + (lid & 1u) * 64u;
+    // The component-to-coordinate mapping is implementation-defined. Load it
+    // with the same accumulator type used below, once outside the K loop.
+    coords[lid] = int(lid);
+    coords[lid + 128u] = int(lid + 128u);
+    barrier();
+    C index;
+    coopMatLoad(index, coords, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    float acc[4][8];
+    [[unroll]] for (int j=0; j<4; ++j)
+        [[unroll]] for (int i=0; i<8; ++i) acc[j][i] = 0.0;
+    for (uint pair=first; pair<end; pair+=2u) {
+        // A split can end on an odd block. Duplicate the final read in the
+        // unused lanes so every invocation reaches the same two barriers.
+        uint kb = min(pair + (lid & 1u), end - 1u);
+        uint q[8];
+        vec4 dm;
+        dqi32(rb, kb, q, dm);
+        vec4 scale = xsc[pc.s_off + base + kb];
+        [[unroll]] for (uint i=0u; i<8u; ++i) {
+            uint off = slot*4u + (i & 3u) + (i >> 2u)*512u;
+            weights[off] = q[i];
+            acts[off] = xq[pc.q_off4*4u + (base+kb)*8u + i];
+        }
+        dw[slot] = dm.x;
+        dx[slot] = scale.x;
+#ifdef HAS_MIN
+        mw[slot] = dm.z;
+        sx[slot] = scale.y + scale.z;
+#elif defined(IQ2_S)
+        dw1[slot] = dm.y;
+#endif
+        barrier();
+        for (uint step=0u; step<min(2u, end-pair); ++step) {
+            uint sw = wr + step*64u;
+            uint st = xt + step*64u;
+            C dot32[4];
+            [[unroll]] for (int j=0; j<4; ++j) dot32[j] = C(0);
+            [[unroll]] for (uint h=0u; h<2u; ++h) {
+                A a0, a1;
+                B b0, b1;
+                coopMatLoad(a0, acts, st*4u+h*512u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, acts, (st+16u)*4u+h*512u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b0, weights, sw*4u+h*512u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(b1, weights, (sw+16u)*4u+h*512u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+                dot32[0] = coopMatMulAdd(a0,b0,dot32[0]);
+                dot32[1] = coopMatMulAdd(a0,b1,dot32[1]);
+                dot32[2] = coopMatMulAdd(a1,b0,dot32[2]);
+                dot32[3] = coopMatMulAdd(a1,b1,dot32[3]);
+#ifndef IQ2_S
+                if (h == 0u) continue;
+#endif
+                [[unroll]] for (int i=0; i<8; ++i) {
+                    [[unroll]] for (int j=0; j<4; ++j) {
+                        uint r = sw + uint(j & 1)*16u + (uint(index[i]) & 15u);
+                        uint t = st + uint(j >> 1)*16u + (uint(index[i]) >> 4u);
+#ifdef IQ2_S
+                        float v = float(dot32[j][i]) * ((h == 0u ? dw[r] : dw1[r]) * dx[t]);
+#else
+                        float v = float(dot32[j][i]) * (dw[r] * dx[t]);
+#endif
+#ifdef HAS_MIN
+                        v -= mw[r] * sx[t];
+#endif
+                        acc[j][i] += v;
+                    }
+                }
+#ifdef IQ2_S
+                [[unroll]] for (int j=0; j<4; ++j) dot32[j] = C(0);
+#endif
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (int j=0; j<4; ++j) {
+        [[unroll]] for (int i=0; i<8; ++i) {
+            uint r = row0 + wr + uint(j & 1)*16u + (uint(index[i]) & 15u);
+            uint t = tok0 + xt + uint(j >> 1)*16u + (uint(index[i]) >> 4u);
+            if (r < pc.m && t < batch) {
+#ifdef GROUPED
+                y[pc.y_off + entryFor(group, t)*pc.m + r] = acc[j][i];
+#else
+                y[pc.y_off + gl_WorkGroupID.z*pc.split_stride + t*pc.m + r] = acc[j][i];
+#endif
+            }
+        }
+    }
+}

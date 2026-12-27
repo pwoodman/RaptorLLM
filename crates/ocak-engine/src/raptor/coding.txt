@@ -1,0 +1,60 @@
+Rust|pub fn collect_NAME(values: &[i32]) -> Vec<i32> {\n    values.iter().copied().filter(|v| *v > 0).collect()\n}
+PowerShell|function Get-NAME {\n    [CmdletBinding()]\n    param([Parameter(Mandatory = $true)][string]$Path)\n    Import-Csv -LiteralPath $Path | Where-Object { $_.Count -gt 0 }\n}
+PostgreSQL|SELECT shop_id, SUM(amount) AS NAME FROM orders GROUP BY shop_id ORDER BY shop_id;
+PCRE2|(?<NAME>[A-Za-z_][A-Za-z0-9_]*)
+Python|def read_NAME(path: str) -> list[str]:\n    with open(path, "r", encoding="utf-8") as stream:\n        return stream.read().splitlines()
+TypeScript|export async function getNAME(id: string): Promise<Response> {\n  const response = await fetch(id)\n  if (!response.ok) throw new Error(response.statusText)\n  return response\n}
+T-SQL|WITH NAME AS (SELECT shop_id, SUM(amount) AS total FROM orders GROUP BY shop_id) SELECT * FROM NAME;
+Go|func readNAME(path string) ([]byte, error) {\n    data, err := os.ReadFile(path)\n    if err != nil {\n        return nil, err\n    }\n    return data, nil\n}
+C|int sum_NAME(const int *items, size_t count) {\n    int total = 0;\n    for (size_t i = 0; i < count; ++i) total += items[i];\n    return total;\n}
+C++|std::vector<int> NAME(const std::vector<int>& values) {\n    std::vector<int> result;\n    for (const auto& value : values) result.push_back(value);\n    return result;\n}
+C#|public static IEnumerable<int> NAME(IEnumerable<int> items) {\n    return items.Where(item => item > 0).ToList();\n}
+Java|public static void NAME(String[] args) {\n    for (String arg : args) {\n        System.out.println(arg);\n    }\n}
+JavaScript|async function loadNAME(url) {\n  const response = await fetch(url);\n  if (!response.ok) throw new Error(response.statusText);\n  return response.json();\n}
+Kotlin|fun NAME(values: List<Int>): List<Int> = values.filter { it > 0 }
+Swift|func NAME(_ values: [Int]) -> [Int] {\n    return values.filter { $0 > 0 }\n}
+Ruby|def NAME(values)\n  values.select { |value| value.positive? }\nend
+PHP|function NAME(array $values): array {\n    return array_filter($values, fn($v) => $v > 0);\n}
+Dart|List<int> NAME(List<int> values) => values.where((v) => v > 0).toList();
+Scala|def NAME(values: List[Int]): List[Int] = values.filter(_ > 0)
+R|NAME <- function(values) {\n  return(values[values > 0])\n}
+Julia|function NAME(values)\n    return filter(x -> x > 0, values)\nend
+Zig|pub fn NAME(allocator: std.mem.Allocator) !void {\n    const data = try allocator.alloc(u8, 128);\n    defer allocator.free(data);\n}
+Lua|local function NAME(values)\n    for _, value in ipairs(values) do\n        print(value)\n    end\nend
+Perl|sub NAME {\n    my ($values) = @_;\n    return grep { $_ > 0 } @$values;\n}
+Haskell|NAME :: [Int] -> [Int]\nNAME = filter (> 0)
+Elixir|def NAME(values) do\n  Enum.filter(values, fn value -> value > 0 end)\nend
+Erlang|NAME(Values) -> lists:filter(fun(V) -> V > 0 end, Values).
+Clojure|(defn NAME [values] (filter pos? values))
+F#|let NAME values = values |> List.filter (fun x -> x > 0)
+OCaml|let NAME values = List.filter (fun x -> x > 0) values
+VB.NET|Public Function NAME(value As Integer) As Boolean\n    Return value > 0\nEnd Function
+VBA|Public Sub NAME()\n    Dim cell As Range\n    For Each cell In Selection\n        Debug.Print cell.Value\n    Next cell\nEnd Sub
+Bash|NAME() {\n  local file="$1"\n  while IFS= read -r line; do\n    printf '%s\\n' "$line"\n  done < "$file"\n}
+Zsh|function NAME() {\n  for item in "$@"; do\n    print -r -- "$item"\n  done\n}
+Fish|function NAME\n    for item in $argv\n        echo $item\n    end\nend
+Batch|:NAME\nsetlocal enabledelayedexpansion\nfor %%F in (*.txt) do echo %%F\nendlocal
+Nushell|def NAME [path: string] { open $path | where count > 0 }
+Groovy|def NAME(List values) { values.findAll { it > 0 } }
+MATLAB|function result = NAME(values)\n    result = values(values > 0);\nend
+Fortran|function NAME(value) result(out)\n    implicit none\n    integer, intent(in) :: value\n    logical :: out\n    out = value > 0\nend function
+Pascal|function NAME(value: Integer): Boolean;\nbegin\n  Result := value > 0;\nend;
+Objective-C|- (BOOL)NAME:(NSInteger)value {\n    return value > 0;\n}
+GDScript|func NAME(delta: float) -> void:\n    position += velocity * delta
+Solidity|function NAME(address account) external view returns (uint256) {\n    return balances[account];\n}
+WAT|(func $NAME (param $x i32) (result i32) local.get $x i32.const 0 i32.gt_s)
+NASM|global NAME\nsection .text\nNAME:\n    xor eax, eax\n    test edi, edi\n    setg al\n    ret
+MySQL|SELECT DATE(created_at) AS NAME, COUNT(*) AS total FROM orders GROUP BY DATE(created_at);
+SQLite|SELECT strftime('%Y-%m-%d', created_at) AS NAME, COUNT(*) FROM orders GROUP BY NAME;
+Oracle|SELECT TRUNC(created_at) AS NAME, SUM(amount) FROM orders GROUP BY TRUNC(created_at);
+BigQuery|SELECT shop_id, SUM(amount) AS NAME FROM orders GROUP BY shop_id ORDER BY NAME DESC;
+Snowflake|SELECT * FROM NAME QUALIFY ROW_NUMBER() OVER (PARTITION BY shop_id ORDER BY created_at DESC) = 1;
+Python regex|pattern = re.compile(r"(?P<NAME>[a-zA-Z_][a-zA-Z0-9_]*)")
+JS regex|const NAME = /^(?<key>[A-Za-z_][A-Za-z0-9_]*)$/;
+Rust regex|let NAME = Regex::new(r"^(?P<key>[a-zA-Z_][a-zA-Z0-9_]*)$")?;
+HTML|<label for="NAME">Name</label>\n<input type="text" id="NAME" name="NAME" required>
+CSS|.NAME {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));\n  gap: 1rem;\n}
+SCSS|.NAME {\n  &:focus-visible {\n    outline: 2px solid currentColor;\n  }\n}
+Terraform|resource "aws_s3_bucket" "NAME" {\n  bucket = var.bucket_name\n}
+Dockerfile|FROM golang:alpine AS NAME\nWORKDIR /app\nCOPY go.mod go.sum ./\nRUN go mod download\nCOPY . .\nRUN go build -o /app/server .
+GitHub Actions|jobs:\n  NAME:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: cargo test --locked --workspace

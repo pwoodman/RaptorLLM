@@ -1,0 +1,74 @@
+name: Windows release
+
+on:
+  push:
+    tags: ["v*"]
+
+# Build jobs only read the repository; publish gets write access for the release.
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
+        with:
+          vulkan-query-version: 1.4.309.0
+          vulkan-components: Vulkan-Headers, SPIRV-Headers, SPIRV-Tools, Glslang
+          vulkan-use-cache: true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
+        with:
+          toolchain: 1.97.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check UI and drafter models
+        shell: pwsh
+        run: |
+          npm --prefix frontend ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix frontend run build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix frontend test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p ocak-engine --lib raptor::
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p ocak-server --lib drive::
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - run: cargo build --locked --release -p ocak-cli
+      - name: Package
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python ci/third_party_licenses.py target/THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ci/package_windows.py --release-dir target/windows-release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $setup = Get-Item target/windows-release/*setup.exe
+          $dest = Join-Path $env:RUNNER_TEMP 'Raptor Test Install'
+          $result = Start-Process -FilePath $setup.FullName -ArgumentList "/quiet `"/dir=$dest`"" -WindowStyle Hidden -Wait -PassThru
+          if ($result.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$dest/update.ps1")) { throw "Setup failed" }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: { name: windows, path: "target/windows-release/*" }
+
+  publish:
+    needs: windows
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with: { name: windows, path: artifacts }
+      - name: Publish new release without replacing existing assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          $assets = (Get-ChildItem artifacts -File).FullName
+          gh release create $env:TAG --verify-tag --repo $env:GITHUB_REPOSITORY --title "RaptorLLM Engine $env:TAG for Windows" --generate-notes @assets
