@@ -1,0 +1,157 @@
+{
+  "comparison": "Development replay only, never use as live acceptance",
+  "packs": [
+    {
+      "model": "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf",
+      "variant": "auto",
+      "pack_sha256": "4d73c4db0bb9b0b2575b973776366dfe07f5b8adb770d3391e948f5a7b3542bb",
+      "corpus": "cd67982583dba12f840de296cb8bc45f9009d678a21b067cd845285690e5eec6",
+      "rules": 5658,
+      "bytes": 204580,
+      "calibration": {
+        "passes": [
+          {
+            "tokens": 704,
+            "proposed": 160,
+            "accepted": 80,
+            "hits": 17,
+            "cases": 26
+          },
+          {
+            "tokens": 704,
+            "proposed": 258,
+            "accepted": 175,
+            "hits": 23,
+            "cases": 26
+          },
+          {
+            "tokens": 704,
+            "proposed": 176,
+            "accepted": 143,
+            "hits": 23,
+            "cases": 26
+          }
+        ],
+        "selected": 2,
+        "training_tokens": 22601,
+        "encode_us": 6976,
+        "total_us": 195173
+      },
+      "extra_train_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "model": "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf",
+      "variant": "extra",
+      "pack_sha256": "5a9ff956e70c1ed09696b23034722f65e8a72f2bb8e8e5abb333fa12c0e4e71a",
+      "corpus": "cd67982583dba12f840de296cb8bc45f9009d678a21b067cd845285690e5eec6",
+      "rules": 10356,
+      "bytes": 404666,
+      "calibration": {
+        "passes": [
+          {
+            "tokens": 704,
+            "proposed": 146,
+            "accepted": 81,
+            "hits": 17,
+            "cases": 26
+          },
+          {
+            "tokens": 704,
+            "proposed": 259,
+            "accepted": 176,
+            "hits": 23,
+            "cases": 26
+          },
+          {
+            "tokens": 704,
+            "proposed": 178,
+            "accepted": 145,
+            "hits": 23,
+            "cases": 26
+          }
+        ],
+        "selected": 2,
+        "training_tokens": 34570,
+        "encode_us": 12421,
+        "total_us": 348359
+      },
+      "extra_train_sha256": "96873a427ee5ecd8191bcbb0fc2bffae6985af18f5e8d92980c8e73e0e747ab8"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+      "variant": "auto",
+      "pack_sha256": "47d02782eb67f5b7fc6411312f0ac63cae3e81ea5c8bc6e549cbb3e35f1f8a48",
+      "corpus": "cd67982583dba12f840de296cb8bc45f9009d678a21b067cd845285690e5eec6",
+      "rules": 6254,
+      "bytes": 324658,
+      "calibration": {
+        "passes": [
+          {
+            "tokens": 774,
+            "proposed": 110,
+            "accepted": 47,
+            "hits": 12,
+            "cases": 26
+          },
+          {
+            "tokens": 774,
+            "proposed": 203,
+            "accepted": 133,
+            "hits": 22,
+            "cases": 26
+          },
+          {
+            "tokens": 774,
+            "proposed": 122,
+            "accepted": 92,
+            "hits": 22,
+            "cases": 26
+          }
+        ],
+        "selected": 1,
+        "training_tokens": 23983,
+        "encode_us": 6588,
+        "total_us": 148367
+      },
+      "extra_train_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "model": "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+      "variant": "extra",
+      "pack_sha256": "ef638b0f0bb46129d07003bd4980fe8b945826b4bb95c529e8ae7fca206472a2",
+      "corpus": "cd67982583dba12f840de296cb8bc45f9009d678a21b067cd845285690e5eec6",
+      "rules": 10336,
+      "bytes": 545148,
+      "calibration": {
+        "passes": [
+          {
+            "tokens": 774,
+            "proposed": 107,
+            "accepted": 47,
+            "hits": 11,
+            "cases": 26
+          },
+          {
+            "tokens": 774,
+            "proposed": 203,
+            "accepted": 133,
+            "hits": 22,
+            "cases": 26
+          },
+          {
+            "tokens": 774,
+            "proposed": 122,
+            "accepted": 92,
+            "hits": 22,
+            "cases": 26
+          }
+        ],
+        "selected": 1,
+        "training_tokens": 35943,
+        "encode_us": 11519,
+        "total_us": 271177
+      },
+      "extra_train_sha256": "96873a427ee5ecd8191bcbb0fc2bffae6985af18f5e8d92980c8e73e0e747ab8"
+    }
+  ]
+}

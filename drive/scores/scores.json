@@ -1,0 +1,392 @@
+{
+  "gpu": "AMD Radeon RX 9060 XT",
+  "driver": "32.0.32031.5009",
+  "models": [
+    {
+      "meta": {
+        "schema": 1,
+        "model": "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf",
+        "target": {
+          "arch": "muse-glimmer",
+          "moe": false,
+          "vocab": 202048,
+          "fingerprint": "347256e59cad70e00ecc49114cb09730f8cd4f89d35a6c978942ca98ad632b4a"
+        },
+        "corpus": "cd67982583dba12f840de296cb8bc45f9009d678a21b067cd845285690e5eec6",
+        "cases": 82,
+        "case_sha256": "fc116a9221590d8f59fff99d16aa85a7bde0902699b5af869ab1cdc7bdbb8918",
+        "extra_train_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "tokens": 48,
+        "seed": 42,
+        "temperature": 0,
+        "ctx": 16384,
+        "backend": "vulkan (AMD Radeon RX 9060 XT)",
+        "kv": "q4",
+        "mtp": false,
+        "allocation": {
+          "weights": 12354814208,
+          "kv": 276889600,
+          "scratch": 138216660,
+          "gpu_layers": 52,
+          "total_layers": 52,
+          "estimated": false
+        },
+        "calibration": {
+          "passes": [
+            {
+              "tokens": 704,
+              "proposed": 160,
+              "accepted": 80,
+              "hits": 17,
+              "cases": 26
+            },
+            {
+              "tokens": 704,
+              "proposed": 258,
+              "accepted": 175,
+              "hits": 23,
+              "cases": 26
+            },
+            {
+              "tokens": 704,
+              "proposed": 176,
+              "accepted": 143,
+              "hits": 23,
+              "cases": 26
+            }
+          ],
+          "selected": 2,
+          "training_tokens": 22601,
+          "encode_us": 6545,
+          "total_us": 176807
+        },
+        "pack_sha256": "4d73c4db0bb9b0b2575b973776366dfe07f5b8adb770d3391e948f5a7b3542bb",
+        "pack_bytes": 204580,
+        "rules": 5658,
+        "rule_token_bytes": 143124
+      },
+      "text": {
+        "off": {
+          "input_tokens": 21278,
+          "output_tokens": 3646,
+          "prefill_tps": 523.448618639809,
+          "decode_tps": 23.343886686627872,
+          "end_to_end_tps": 18.519013972969876,
+          "seconds": 196.8787326
+        },
+        "on": {
+          "input_tokens": 21278,
+          "output_tokens": 3646,
+          "prefill_tps": 523.8548835804041,
+          "decode_tps": 23.63517848296913,
+          "end_to_end_tps": 18.70493719115518,
+          "seconds": 194.9217986
+        },
+        "changes": {
+          "prefill_tps": {
+            "delta": 0.4062649405951788,
+            "pct": 0.0776131459952776
+          },
+          "decode_tps": {
+            "delta": 0.2912917963412589,
+            "pct": 1.2478290365765021
+          },
+          "end_to_end_tps": {
+            "delta": 0.18592321818530522,
+            "pct": 1.0039585177519519
+          }
+        },
+        "mismatches": [],
+        "drive": {
+          "cases": 82,
+          "hits": 57,
+          "accepted": 124,
+          "proposed": 260,
+          "acceptance_pct": 47.69230769230769,
+          "mean_case_pct": 37.965051517683094,
+          "reach_pct": 69.51219512195122,
+          "output_tokens": 3646,
+          "accepted_output_pct": 3.4009873834339
+        }
+      },
+      "ids": {
+        "off": {
+          "input_tokens": 21278,
+          "output_tokens": 3646,
+          "prefill_tps": 522.7103201728944,
+          "decode_tps": 23.20134866245294,
+          "end_to_end_tps": 18.425621069278645,
+          "seconds": 197.8766407
+        },
+        "on": {
+          "input_tokens": 21278,
+          "output_tokens": 3646,
+          "prefill_tps": 517.2507676839573,
+          "decode_tps": 23.783023549286526,
+          "end_to_end_tps": 18.749514597256915,
+          "seconds": 194.4583675
+        },
+        "changes": {
+          "prefill_tps": {
+            "delta": -5.459552488937106,
+            "pct": -1.0444700014974406
+          },
+          "decode_tps": {
+            "delta": 0.5816748868335857,
+            "pct": 2.5070735985917842
+          },
+          "end_to_end_tps": {
+            "delta": 0.32389352797827087,
+            "pct": 1.7578432051785984
+          }
+        },
+        "mismatches": [],
+        "drive": {
+          "cases": 82,
+          "hits": 56,
+          "accepted": 124,
+          "proposed": 255,
+          "acceptance_pct": 48.627450980392155,
+          "mean_case_pct": 38.642998866213155,
+          "reach_pct": 68.29268292682927,
+          "output_tokens": 3646,
+          "accepted_output_pct": 3.4009873834339
+        }
+      },
+      "tokenizer_mismatches": [],
+      "mean_encode_us": 320,
+      "enough_evidence": true,
+      "goal_met": false,
+      "by_domain": {
+        "agent": {
+          "cases": 12,
+          "hits": 10,
+          "accepted": 41,
+          "proposed": 62,
+          "acceptance_pct": 66.12903225806451,
+          "mean_case_pct": 62.888888888888886,
+          "reach_pct": 83.33333333333333,
+          "output_tokens": 472,
+          "accepted_output_pct": 8.686440677966102
+        },
+        "code": {
+          "cases": 62,
+          "hits": 41,
+          "accepted": 63,
+          "proposed": 162,
+          "acceptance_pct": 38.888888888888886,
+          "mean_case_pct": 29.343786295005806,
+          "reach_pct": 66.12903225806451,
+          "output_tokens": 2842,
+          "accepted_output_pct": 2.2167487684729066
+        },
+        "pc": {
+          "cases": 8,
+          "hits": 6,
+          "accepted": 20,
+          "proposed": 36,
+          "acceptance_pct": 55.55555555555556,
+          "mean_case_pct": 55.33730158730159,
+          "reach_pct": 75.0,
+          "output_tokens": 332,
+          "accepted_output_pct": 6.024096385542169
+        }
+      },
+      "raw": "score-Muse.jsonl",
+      "raw_sha256": "f1592f15af102c179e6846a0c21fe7d53c0b5fc8cf91a01c860c06fc792489c2"
+    },
+    {
+      "meta": {
+        "schema": 1,
+        "model": "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+        "target": {
+          "arch": "qwen4exp",
+          "moe": true,
+          "vocab": 248320,
+          "fingerprint": "942245afad0c5ca22b60725e048d73e40737aaba31d2f2e8a616c93424b7edd5"
+        },
+        "corpus": "cd67982583dba12f840de296cb8bc45f9009d678a21b067cd845285690e5eec6",
+        "cases": 82,
+        "case_sha256": "fc116a9221590d8f59fff99d16aa85a7bde0902699b5af869ab1cdc7bdbb8918",
+        "extra_train_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "tokens": 48,
+        "seed": 42,
+        "temperature": 0,
+        "ctx": 16384,
+        "backend": "Vulkan (qwen4exp)",
+        "kv": "q4",
+        "mtp": true,
+        "allocation": {
+          "weights": 12033831424,
+          "kv": 191836160,
+          "scratch": 2077690876,
+          "gpu_layers": 25,
+          "total_layers": 40,
+          "estimated": false
+        },
+        "calibration": {
+          "passes": [
+            {
+              "tokens": 774,
+              "proposed": 110,
+              "accepted": 47,
+              "hits": 12,
+              "cases": 26
+            },
+            {
+              "tokens": 774,
+              "proposed": 203,
+              "accepted": 133,
+              "hits": 22,
+              "cases": 26
+            },
+            {
+              "tokens": 774,
+              "proposed": 122,
+              "accepted": 92,
+              "hits": 22,
+              "cases": 26
+            }
+          ],
+          "selected": 1,
+          "training_tokens": 23983,
+          "encode_us": 6030,
+          "total_us": 117057
+        },
+        "pack_sha256": "47d02782eb67f5b7fc6411312f0ac63cae3e81ea5c8bc6e549cbb3e35f1f8a48",
+        "pack_bytes": 324658,
+        "rules": 6254,
+        "rule_token_bytes": 259784
+      },
+      "text": {
+        "off": {
+          "input_tokens": 10762,
+          "output_tokens": 3840,
+          "prefill_tps": 456.3569563559026,
+          "decode_tps": 54.0855192032305,
+          "end_to_end_tps": 38.9786297287252,
+          "seconds": 98.5155206
+        },
+        "on": {
+          "input_tokens": 10762,
+          "output_tokens": 3840,
+          "prefill_tps": 463.38874544735194,
+          "decode_tps": 52.824194161037255,
+          "end_to_end_tps": 38.422267432979446,
+          "seconds": 99.9420455
+        },
+        "changes": {
+          "prefill_tps": {
+            "delta": 7.031789091449355,
+            "pct": 1.5408528331855689
+          },
+          "decode_tps": {
+            "delta": -1.261325042193242,
+            "pct": -2.332093803987933
+          },
+          "end_to_end_tps": {
+            "delta": -0.5563622957457568,
+            "pct": -1.4273521147813644
+          }
+        },
+        "mismatches": [],
+        "drive": {
+          "cases": 82,
+          "hits": 21,
+          "accepted": 55,
+          "proposed": 126,
+          "acceptance_pct": 43.65079365079365,
+          "mean_case_pct": 38.888888888888886,
+          "reach_pct": 25.609756097560975,
+          "output_tokens": 3840,
+          "accepted_output_pct": 1.4322916666666667
+        }
+      },
+      "ids": {
+        "off": {
+          "input_tokens": 10762,
+          "output_tokens": 3840,
+          "prefill_tps": 459.64295360753454,
+          "decode_tps": 53.74355881348263,
+          "end_to_end_tps": 38.83000224108773,
+          "seconds": 98.8926031
+        },
+        "on": {
+          "input_tokens": 10762,
+          "output_tokens": 3840,
+          "prefill_tps": 453.8931446631428,
+          "decode_tps": 52.83321354686302,
+          "end_to_end_tps": 38.25407767846714,
+          "seconds": 100.3814556
+        },
+        "changes": {
+          "prefill_tps": {
+            "delta": -5.749808944391759,
+            "pct": -1.2509294223405467
+          },
+          "decode_tps": {
+            "delta": -0.9103452666196077,
+            "pct": -1.6938685988007733
+          },
+          "end_to_end_tps": {
+            "delta": -0.5759245626205924,
+            "pct": -1.4831947704890456
+          }
+        },
+        "mismatches": [],
+        "drive": {
+          "cases": 82,
+          "hits": 21,
+          "accepted": 55,
+          "proposed": 126,
+          "acceptance_pct": 43.65079365079365,
+          "mean_case_pct": 38.888888888888886,
+          "reach_pct": 25.609756097560975,
+          "output_tokens": 3840,
+          "accepted_output_pct": 1.4322916666666667
+        }
+      },
+      "tokenizer_mismatches": [],
+      "mean_encode_us": 82.84146341463415,
+      "enough_evidence": true,
+      "goal_met": false,
+      "by_domain": {
+        "agent": {
+          "cases": 12,
+          "hits": 5,
+          "accepted": 12,
+          "proposed": 21,
+          "acceptance_pct": 57.142857142857146,
+          "mean_case_pct": 64.0,
+          "reach_pct": 41.666666666666664,
+          "output_tokens": 500,
+          "accepted_output_pct": 2.4
+        },
+        "code": {
+          "cases": 62,
+          "hits": 13,
+          "accepted": 26,
+          "proposed": 80,
+          "acceptance_pct": 32.5,
+          "mean_case_pct": 23.58974358974359,
+          "reach_pct": 20.967741935483872,
+          "output_tokens": 2956,
+          "accepted_output_pct": 0.8795669824086604
+        },
+        "pc": {
+          "cases": 8,
+          "hits": 3,
+          "accepted": 17,
+          "proposed": 25,
+          "acceptance_pct": 68.0,
+          "mean_case_pct": 63.333333333333336,
+          "reach_pct": 37.5,
+          "output_tokens": 384,
+          "accepted_output_pct": 4.427083333333333
+        }
+      },
+      "raw": "score-Qwen.jsonl",
+      "raw_sha256": "2c61896680ae5056349e19a1bd38864431565aebc4af2503398963edbf8db828"
+    }
+  ]
+}
