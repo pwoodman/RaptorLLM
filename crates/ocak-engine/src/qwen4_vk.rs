@@ -65,6 +65,8 @@ struct GIdx {
     pooled: Buffer,
 }
 
+// One per layer, built once and borrowed in the hot path. Keep the GPU buffer handles inline.
+#[allow(clippy::large_enum_variant)]
 enum GMixer {
     Linear {
         qkvz: GMat,
