@@ -242,6 +242,7 @@ pub(crate) struct Pipelines {
     pub(crate) qmvi: Vec<PipelineBundle>,
     pub(crate) moe_group: PipelineBundle,
     pub(crate) moe_cache_resolve: PipelineBundle,
+    pub(crate) moe_cache_seed: PipelineBundle,
     pub(crate) moe_cache_fill: PipelineBundle,
     pub(crate) moe_stage_listed: PipelineBundle,
     pub(crate) inkling_kv_store: PipelineBundle,
@@ -286,6 +287,7 @@ pub(crate) struct Pipelines {
     pub(crate) quant_swiglu_q8: PipelineBundle,
     /// Integer-dot small-batch matvecs, indexed by qmmq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
+    pub(crate) single: Vec<PipelineBundle>,
     /// The same for several tokens, 4 rows per subgroup (`qmv_q8r.comp`); by `qmvqr_index`. Empty where they are not used.
     pub(crate) qmvqr: Vec<PipelineBundle>,
     /// `qmvqr` for 9 to 16 tokens.
@@ -463,6 +465,7 @@ impl Pipelines {
         .chain(self.coop_group.iter().map(|(_, p)| p))
         .chain(self.qmmq256.iter())
         .chain(self.qmvq.iter())
+        .chain(self.single.iter())
         .chain(self.qmvqr.iter())
         .chain(self.qmvqr16.iter())
         .chain(self.qmvqi.iter())
@@ -480,6 +483,7 @@ impl Pipelines {
         .chain([
             &self.moe_group,
             &self.moe_cache_resolve,
+            &self.moe_cache_seed,
             &self.moe_cache_fill,
             &self.moe_stage_listed,
             &self.inkling_kv_store,
@@ -610,6 +614,7 @@ impl Pipelines {
         dn16: bool,
         dn16_pin: bool,
         row_tiles: bool,
+        single: bool,
         coop: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
@@ -1152,11 +1157,17 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvm_mxfp4.spv")), "qmvm_mxfp4", 4, 28)?,
             ],
             moe_group: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_group.spv")), "moe_group", 2, 12)?,
+            moe_cache_seed: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_seed.spv")),
+                "moe_cache_seed",
+                3,
+                8,
+            )?,
             moe_cache_resolve: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_resolve.spv")),
                 "moe_cache_resolve",
                 4,
-                16,
+                20,
             )?,
             moe_stage_listed: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_stage_listed.spv")),
@@ -1527,6 +1538,21 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q5_1.spv")), "qmmq_q5_1", 5, 40)?,
                 bp(qmm_spv!("/qmmq_mxfp4.spv", "/qmmq16_mxfp4.spv"), "qmmq_mxfp4", 5, 40)?,
             ],
+            single: if single {
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/single_q4_k.spv")), "single_q4_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/single_iq3_s.spv")), "single_iq3_s", 5, 32)?,
+                    bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/single_iq3_xxs.spv")),
+                        "single_iq3_xxs",
+                        5,
+                        32,
+                    )?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/single_iq2_s.spv")), "single_iq2_s", 5, 32)?,
+                ]
+            } else {
+                Vec::new()
+            },
             qmvqi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q4_k.spv")), "qmvqi_q4_k", 6, 44)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvqi_q6_k.spv")), "qmvqi_q6_k", 6, 44)?,

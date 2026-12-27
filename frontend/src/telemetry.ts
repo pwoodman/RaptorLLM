@@ -1,6 +1,18 @@
 import type { Status } from './api'
 
+export type DraftSource = 'drive' | 'mtp' | 'model' | 'dflash' | 'self_draft' | 'lookup' | 'plain'
+export type DraftCounters = {
+  depths?: number[]
+  steps: number
+  proposed: number
+  accepted: number
+  setup_ms: number
+  verify_ms: number
+  step_ms: number
+}
+
 export type Trace = {
+  drafting?: Partial<Record<DraftSource, DraftCounters>> | null
   id: string
   session: string
   timestamp: number
@@ -44,14 +56,16 @@ export function mergeHistory(previous: History, page: TracePage): History {
   return { session: page.session, rows: since == null ? rows : rows.filter((r) => r.timestamp >= since) }
 }
 export const periods = {
-  session: 'Current session',
+  all: 'All saved runs',
+  session: 'Current server session',
   day: 'Last 24 hours',
   week: 'Last 7 days',
   month: 'Last 30 days',
 }
 export type Period = keyof typeof periods
 export function filterHistory(history: History, period: Period, model: string, now = Date.now()) {
-  const since = now - (period === 'day' ? 1 : period === 'week' ? 7 : 30) * 86400000
+  const days = { all: Infinity, session: Infinity, day: 1, week: 7, month: 30 }
+  const since = now - days[period] * 86400000
   return history.rows
     .filter(
       (r) =>

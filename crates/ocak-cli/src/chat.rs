@@ -690,7 +690,7 @@ fn stream_reply(
     let _streaming = scopeguard(|| STREAMING.store(false, Ordering::SeqCst));
     let mut spin = Spinner::start("reading the prompt", *p, ui.fancy);
 
-    let mut req = agent.post(&format!("{base}/v1/chat/completions"));
+    let mut req = agent.post(&format!("{base}/v1/chat/completions")).header("x-raptor-source", "cli");
     if let Some(k) = &opts.api_key {
         req = req.header("Authorization", &format!("Bearer {k}"));
     }

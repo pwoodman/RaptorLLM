@@ -591,6 +591,43 @@ fn vk_row_tiled_matvec_matches_single_bitwise() {
 }
 
 #[test]
+fn dense_decode_full_sign_bits_and_offset_tails() {
+    let c = ctx();
+    let mut rng = Lcg(794);
+    let (k, m) = (1280usize, 19usize);
+    let x: Vec<f32> = (0..2 * k).map(|_| rng.f()).collect();
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    let y = c.create_device_buffer((3 * m * 4) as u64).unwrap();
+    for (ty, offset, stride) in [(WType::Q4K, 16, 144), (WType::Q4K, 4, 144), (WType::IQ3S, 4, 110)] {
+        let mut raw: Vec<u8> = (0..offset + m * ty.row_bytes(k as u32) as usize)
+            .map(|_| rng.next() as u8)
+            .collect();
+        for block in raw[offset..].chunks_exact_mut(stride) {
+            // Finite half scales, full range of indices, scale codes and signs.
+            block[..2].copy_from_slice(&0x2800u16.to_le_bytes());
+            if stride == 144 {
+                block[2..4].copy_from_slice(&0x3000u16.to_le_bytes());
+            }
+        }
+        let w = c.create_device_buffer(raw.len() as u64).unwrap();
+        c.upload(&w, 0, &raw).unwrap();
+        for (batch, dest) in [(2, 0), (1, 2 * m)] {
+            let mut rec = c.begin();
+            rec.row_tiles = false;
+            assert!(rec.qmv_int8_dispatch(ty, &w, offset as u64, &bx, 0, &y, dest as u64, k as u32, m as u32, batch));
+            rec.finish_and_wait().unwrap();
+        }
+        let mut got = vec![0f32; 3 * m];
+        c.download(&y, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        assert!(got.iter().all(|x| x.is_finite()));
+        for i in 0..m {
+            assert_eq!(got[i].to_bits(), got[2 * m + i].to_bits(), "{ty:?} row {i}, offset {offset}");
+        }
+    }
+}
+
+#[test]
 fn vk_matvec_batch_matches_single_bitwise() {
     // Speculative decoding (MTP) verifies drafts with a multi-token matvec; it must reproduce
     // single-token decode exactly or greedy output changes when MTP is on. 3 and 8 tokens cover
@@ -608,6 +645,8 @@ fn vk_matvec_batch_matches_single_bitwise() {
         WType::Q6K,
         WType::Q8_0,
         WType::IQ2S,
+        WType::IQ3S,
+        WType::IQ3XXS,
         WType::Q2K,
         WType::PTQ1_0,
         WType::BF16,
@@ -2620,7 +2659,10 @@ fn vk_coop_prefill_matches_int8() {
         return;
     }
     for (ty, _) in &c.pipelines.coop {
-        coop_case(&c, *ty, 512, 73, 65, false);
+        for batch in [9, 15, 16, 17, 22, 31, 32, 65] {
+            coop_case(&c, *ty, 512, 73, batch, false);
+        }
+        coop_case(&c, *ty, 4608, 129, 22, false);
         coop_case(&c, *ty, 4608, 129, 179, false);
     }
 }
@@ -2966,6 +3008,56 @@ fn vk_split_decode_attention_matches_cpu() {
     }
 }
 
+#[test]
+fn moe_cache_seed_ranks_staged_experts_and_preserves_hits() {
+    let c = ctx();
+    let alloc = |words: &[u32]| {
+        let b = c.create_device_buffer(words.len() as u64 * 4).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(words)).unwrap();
+        b
+    };
+    let mut counts = [0u32; 256];
+    counts[255] = 10;
+    counts[32] = 4;
+    counts[17] = 4;
+    counts[2] = 1;
+    let list = alloc(&counts);
+    let state = alloc(&[0; 3 + 256 + 6]);
+    let misses = alloc(&[0; 7]);
+    let ids = alloc(&[255, 17, 32]);
+    let out = alloc(&[0; 3]);
+    let src = alloc(&(0..1024).collect::<Vec<u32>>());
+    let dst = alloc(&[0; 12]);
+    let mut rec = c.begin();
+    rec.moe_cache_seed(&list, &state, &misses, 256, 3);
+    rec.barrier();
+    rec.moe_cache_fill(&misses, &src, &dst, &src, &dst, 1, 0, 3);
+    rec.barrier();
+    rec.moe_cache_resolve(&ids, &state, &out, &misses, 3, 256, 3);
+    rec.finish_and_wait().unwrap();
+    let mut slots = [0u32; 3];
+    c.download(&out, 0, bytemuck::cast_slice_mut(&mut slots)).unwrap();
+    assert_eq!(slots, [2, 1, 0]);
+    let mut payload = [0u32; 12];
+    c.download(&dst, 0, bytemuck::cast_slice_mut(&mut payload)).unwrap();
+    assert_eq!(payload, [128, 129, 130, 131, 68, 69, 70, 71, 1020, 1021, 1022, 1023]);
+    let mut before = [0u32; 265];
+    c.download(&state, 0, bytemuck::cast_slice_mut(&mut before)).unwrap();
+    assert_eq!(&before[263..], &[3, 0]);
+
+    // A second prefill cannot silently replace the working cache.
+    let other = alloc(&[20; 256]);
+    let mut rec = c.begin();
+    rec.moe_cache_seed(&other, &state, &misses, 256, 3);
+    rec.finish_and_wait().unwrap();
+    let mut after = [0u32; 265];
+    c.download(&state, 0, bytemuck::cast_slice_mut(&mut after)).unwrap();
+    assert_eq!(before, after);
+    let mut count = [1u32];
+    c.download(&misses, 0, bytemuck::cast_slice_mut(&mut count)).unwrap();
+    assert_eq!(count, [0]);
+}
+
 /// The expert cache (moe_cache_resolve + moe_cache_fill) against a CPU model of the same LRU policy: slot
 /// assignment must match and every id's slot must hold exactly that expert's data afterwards.
 #[test]
@@ -2981,7 +3073,11 @@ fn moe_expert_cache_matches_lru_model() {
 
 fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
     let c = ctx();
-    let (gu_v4, dn_v4) = (96usize, 40usize);
+    let (gu_v4, dn_v4) = match n_used {
+        8 => (16401usize, 8193usize), // multiple strides and two partial tails
+        16 => (257, 513),             // longer down slice
+        _ => (96, 40),
+    };
     let gu_words = gu_v4 * 4;
     let dn_words = dn_v4 * 4;
     let src_gu_data: Vec<u32> = (0..n_exp * gu_words).map(|i| (i as u32).wrapping_mul(2654435761)).collect();
@@ -2991,8 +3087,8 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
     let dst_gu = c.create_device_buffer((n_slots * gu_words * 4) as u64).unwrap();
     let dst_dn = c.create_device_buffer((n_slots * dn_words * 4) as u64).unwrap();
     let state_words = 1 + n_exp + 2 * n_slots;
-    let state = c.create_device_buffer((state_words * 4) as u64).unwrap();
-    c.upload(&state, 0, bytemuck::cast_slice(&vec![0u32; state_words])).unwrap();
+    let state = c.create_device_buffer(((state_words + 2) * 4) as u64).unwrap();
+    c.upload(&state, 0, bytemuck::cast_slice(&vec![0u32; state_words + 2])).unwrap();
     let bids = c.create_device_buffer((n_used * 4) as u64).unwrap();
     let bslots = c.create_device_buffer((n_used * 4) as u64).unwrap();
     let bmiss = c.create_device_buffer(((1 + 2 * n_used) * 4) as u64).unwrap();

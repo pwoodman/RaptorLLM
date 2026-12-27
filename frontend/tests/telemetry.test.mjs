@@ -31,11 +31,13 @@ const history = {
     { ...turn, id: '4', session: 'other', timestamp: now - 60000 },
     { ...turn, id: '5', timestamp: now - 8 * 86400000 },
     { ...turn, id: '6', timestamp: now - 30 * 86400000, session: 'other' },
-    { ...turn, id: '7', timestamp: now - 30 * 86400000 - 1 },
+    { ...turn, id: '7', session: 'cli', source: 'CLI', timestamp: now - 30 * 86400000 - 1 },
   ],
 }
-test('session, day, week and month respect retention and model filters across restarts', () => {
+test('all saved runs include older sessions and CLI runs while time and model filters still apply', () => {
   const ids = (period, model = '') => filterHistory(history, period, model, now).map((r) => r.id)
+  assert.deepEqual(ids('all'), ['7', '6', '5', '3', '4', '1', '2'])
+  assert.deepEqual(ids('all', 'B'), ['2'])
   assert.deepEqual(ids('session'), ['5', '1', '2'])
   assert.deepEqual(ids('day'), ['4', '1', '2'])
   assert.deepEqual(ids('week', 'A'), ['3', '4', '1'])

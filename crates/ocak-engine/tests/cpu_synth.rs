@@ -566,7 +566,6 @@ fn minicpm5_moe_cpu_and_vk_match() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(any(feature = "vulkan", feature = "hip"))]
 fn assert_logits_match(tag: &str, cpu: &[f32], got: &[f32]) {
     assert_eq!(got.len(), cpu.len(), "{tag}: length mismatch");
     let scale = cpu.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
@@ -793,6 +792,7 @@ fn olmo2_cpu_vk_and_hip_match() {
     let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
     assert!(err_cpu < 1e-5, "olmo2 CPU batched != per-token (err={err_cpu})");
 
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("olmo2", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
@@ -869,6 +869,7 @@ fn gemma2_cpu_vk_and_hip_match() {
     let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
     assert!(err_cpu < 1e-5, "gemma2 CPU batched != per-token (err={err_cpu})");
 
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("gemma2", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
@@ -1010,6 +1011,7 @@ fn gemma4_moe_cpu_vk_and_hip_match() {
     assert!(err_cpu < 1e-5, "gemma4_moe CPU batched != per-token (err={err_cpu})");
 
     // Test both resident (`moe_gtt_layers = 0`) and cached host-mapped (`moe_gtt_layers = 2`) HIP paths.
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("gemma4_moe_resident", &g, &cfg, &a, 0);
     #[cfg(feature = "hip")]
     {
@@ -1083,6 +1085,7 @@ fn canvas_cpu_and_vk_match() {
     assert_ne!(c.out_scale, cfg.layer_out_scale);
     let (a, logits) = run_canvas(&mut CpuExec::new(g.clone(), cfg.clone(), 5).unwrap());
     assert_eq!(a[0].best.len(), CANVAS);
+    assert!(!logits.is_empty() && logits.iter().all(|v| v.is_finite()));
     #[cfg(feature = "vulkan")]
     for host_layers in [0, 2] {
         let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1175,6 +1178,7 @@ fn glm4_cpu_vk_and_hip_match() {
     let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
     assert!(err_cpu < 1e-5, "glm4 CPU batched != per-token (err={err_cpu})");
 
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("glm4", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
@@ -1274,6 +1278,7 @@ fn glm4moe_cpu_vk_and_hip_match() {
     let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
     assert!(err_cpu < 1e-5, "glm4moe CPU batched != per-token (err={err_cpu})");
 
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("glm4moe", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
@@ -1358,6 +1363,7 @@ fn mistral3_cpu_vk_and_hip_match() {
     let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
     assert!(err_cpu < 1e-5, "mistral3 CPU batched != per-token (err={err_cpu})");
 
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("mistral3", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
@@ -1530,6 +1536,7 @@ fn qwen35moe_cpu_vk_and_hip_match() {
     let err_cpu = a.iter().zip(&b).fold(0f32, |mx, (x, y)| mx.max((x - y).abs()));
     assert!(err_cpu < 1e-5, "qwen35moe CPU batched != per-token (err={err_cpu})");
 
+    #[cfg(any(feature = "vulkan", feature = "hip"))]
     verify_vk_and_hip("qwen35moe", &g, &cfg, &a, 0);
     let _ = std::fs::remove_file(&path);
 }
@@ -2050,7 +2057,6 @@ fn zaya_cpu_and_vk_match() {
     build_zaya(&path, 2);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let toks = tokens();
-    let n = toks.len();
     let out = |logits| Out { logits, hidden: false };
     let mut cpu = ZayaCpuExec::with_drafts(g.clone(), 64, true).unwrap();
     for (i, &t) in toks.iter().enumerate() {
@@ -2078,6 +2084,7 @@ fn zaya_cpu_and_vk_match() {
 
     #[cfg(feature = "vulkan")]
     if ocak_vk::VkContext::new().is_ok() {
+        let n = toks.len();
         let mut vk = ocak_engine::zaya_vk::ZayaVkExec::with_drafts(g.clone(), 64, true).unwrap();
         for (i, &t) in toks.iter().enumerate() {
             vk.forward(t, i, &PT, out(true)).unwrap();

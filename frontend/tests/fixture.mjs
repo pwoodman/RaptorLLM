@@ -26,6 +26,11 @@ const state = {
 }
 const traces = [64, 69, 62, 66, 58, 56, 52, 54.8].map((gen_speed, i) => ({
   id: 'test-' + i,
+  drafting: i === 7 ? {
+    drive: { steps: 24, proposed: 80, accepted: 60, setup_ms: 4, verify_ms: 850, step_ms: 960 },
+    mtp: { steps: 120, proposed: 214, accepted: 132, setup_ms: 430, verify_ms: 4110, step_ms: 4920 },
+    plain: { steps: 21, proposed: 0, accepted: 0, setup_ms: 0, verify_ms: 0, step_ms: 350 },
+  } : i === 6 ? {} : null,
   session: 'fixture',
   source: i % 3 ? 'UI Chat' : 'Local API',
   endpoint: '/v1/chat/completions',
@@ -73,6 +78,11 @@ const performanceState = {
     id: 'Llama-3.3-70B-Q4_K_M',
     load_id: 2,
     pager_evictions: 11,
+    raptor: { family: 'MoE', source: 'automatic', rules: 8000, proposed: 80, accepted: 60 },
+    draft_memory: {
+      drive_estimated_bytes: 900000, mtp_loaded: true, mtp_device_bytes: 230e6,
+      mtp_host_expert_bytes: 310e6, verify_device_bytes: 57e6,
+    },
     backend: 'Vulkan',
     kv_format: 'FP16',
     max_ctx: 32768,

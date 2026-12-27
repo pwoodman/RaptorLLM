@@ -123,6 +123,7 @@ const MTP_WARM_ROWS: usize = 256;
 /// The MTP head on the device: one full-attention block with its own KV / indexer caches, the `eh_proj` fusing the
 /// token embedding with the main model's 4-stream residual, and its head mixer. Its routed experts live in host memory.
 struct GMtp {
+    device_bytes_at_load: u64,
     layer: GLayer,
     /// Independent token capacity for the MTP drafter's own KV/indexer buffers (starts at `MTP_CAP0`,
     /// grows only if a single response generates past it, instead of scaling with prompt context).
@@ -442,6 +443,8 @@ pub struct Qwen4VkExec {
     stage2: Option<[Buffer; 3]>,
     /// Host-resident experts are read in place by the prefill matmuls, with no staging copy (`direct_host_experts`).
     direct_host: bool,
+    /// Plain single-token decode on discrete RDNA 4 with automatic placement.
+    plain_rdna4: bool,
     /// Context limit, and the token capacity the KV, indexer and MTP caches are allocated for now (`grow`).
     max_ctx: usize,
     cap: usize,
@@ -783,6 +786,25 @@ struct PlanInputs {
     max_slots: usize,
 }
 
+// Size the one-row head cache in routing groups. A requested zero disables it.
+fn head_cache_slots(total: usize, used: usize, requested: Option<usize>) -> usize {
+    let slots = requested.unwrap_or_else(|| used.saturating_mul(6).min(128)).min(total);
+    if slots < used {
+        0
+    } else {
+        slots
+    }
+}
+
+#[test]
+fn head_cache_respects_routing_and_overrides() {
+    assert_eq!(head_cache_slots(256, 8, None), 48);
+    assert_eq!(head_cache_slots(16, 4, None), 16);
+    assert_eq!(head_cache_slots(256, 8, Some(0)), 0);
+    assert_eq!(head_cache_slots(256, 8, Some(7)), 0);
+    assert_eq!(head_cache_slots(256, 8, Some(24)), 24);
+}
+
 fn affordable_slots(planned: usize, free: u64, per_slot: u64) -> usize {
     let usable = free.saturating_sub(256 << 20);
     (planned as u64).min(usable / per_slot.max(1)) as usize
@@ -800,7 +822,7 @@ fn rdna4_placement_reserves_cache_only_for_spilled_layers() {
     let mut pi = PlanInputs::new(vec![256, 256, 512, 512], 128, 1536);
     pi.min_slots = 12;
     pi.cache_off = false;
-    pi.prefer_resident(8);
+    pi.prefer_resident(8, false);
     assert_eq!(pi.plan(1536), (vec![Place::Resident; 4], None));
     // Promote the two smaller layers. Each remaining layer gets 48 slots.
     assert_eq!(
@@ -817,11 +839,39 @@ fn rdna4_placement_reserves_cache_only_for_spilled_layers() {
 }
 
 #[test]
+fn rdna4_equal_cost_prefers_late_experts_without_changing_capacity() {
+    let mut pi = PlanInputs::new(vec![256, 512, 512, 512], 256, 1792);
+    pi.cache_off = false;
+    pi.min_slots = 12;
+    pi.prefer_resident(8, false);
+    let (late, slots) = pi.plan(960);
+    assert_eq!(late, [Place::Resident, Place::Host(48), Place::Host(48), Place::Resident]);
+    pi.promote.sort_by_key(|&i| (pi.lbytes[i], i));
+    let (early, original) = pi.plan(960);
+    assert_eq!(slots, original);
+    assert_eq!(early, [Place::Resident, Place::Resident, Place::Host(48), Place::Host(48)]);
+}
+
+#[test]
+fn plain_placement_accepts_a_smaller_live_cache() {
+    let mut pi = PlanInputs::new(vec![256; 4], 256, 1024);
+    pi.min_slots = 12;
+    pi.cache_off = false;
+    pi.prefer_resident(8, true);
+    assert_eq!(pi.cache_floor, 72);
+    assert_eq!(pi.plan(1024), (vec![Place::Resident; 4], None));
+    assert_eq!(pi.plan(656).1, Some(72));
+    pi.max_slots = 60;
+    assert_eq!(pi.plan(656).1, Some(60));
+    assert_eq!(pi.plan(656).0.iter().filter(|&&p| p == Place::Host(60)).count(), 2);
+}
+
+#[test]
 fn rdna4_placement_keeps_cpu_as_last_resort() {
     let mut pi = PlanInputs::new(vec![256; 4], 128, 256);
     pi.min_slots = 12;
     pi.cache_off = false;
-    pi.prefer_resident(8);
+    pi.prefer_resident(8, false);
     assert_eq!(
         pi.plan(768).0,
         vec![Place::Resident, Place::Resident, Place::Resident, Place::Host(0)]
@@ -871,10 +921,16 @@ impl PlanInputs {
     /// Use the actual mixed-quant slice sizes. Each promoted layer saves one
     /// staging transfer and one cache lookup. Keep space for several routing
     /// steps on every remaining layer. Never demote a resident layer to CPU.
-    fn prefer_resident(&mut self, used: usize) {
-        self.cache_floor = used.saturating_mul(6).max(self.min_slots).min(self.max_slots);
+    fn prefer_resident(&mut self, used: usize, plain: bool) {
+        // This is a planning preference. Keep the lower usable minimum if
+        // the live driver budget later trims the allocation.
+        let steps = if plain { 9 } else { 6 };
+        self.cache_floor = used.saturating_mul(steps).max(self.min_slots).min(self.max_slots);
         self.promote = (0..self.lbytes.len()).filter(|&i| self.host_set[i]).collect();
-        self.promote.sort_by_key(|&i| self.lbytes[i]);
+        // At equal cost, keep the final layers resident. Their less
+        // concentrated routing caused more fills on both profiled workloads.
+        // Ties cannot change the number of layers, slot budget or spill tier.
+        self.promote.sort_by_key(|&i| (self.lbytes[i], std::cmp::Reverse(i)));
     }
 
     /// Where each layer's routed experts live for `vram_budget` bytes of VRAM, and the cache slots per host layer of
@@ -945,9 +1001,9 @@ impl PlanInputs {
     }
 }
 
-/// `(VRAM, host-visible bytes)` the MTP head needs: dense weights, KV and indexer caches, a 48-expert cache and the
+/// `(VRAM, host-visible bytes)` the MTP head needs: dense weights, KV and indexer caches, the selected expert cache and the
 /// warm-up workspace in VRAM; its routed experts in host memory. Rollback is budgeted separately.
-fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
+fn mtp_memory(m: &GgufFile, max_ctx: usize, slots: usize) -> (u64, u64) {
     let (mut dense, mut exps, mut slice) = (0u64, 0u64, 0u64);
     // Only the MTP block: a combined file also holds the main layers.
     let pfx = format!("blk.{}.", m.arch_u64("block_count").unwrap_or(1).saturating_sub(1));
@@ -960,7 +1016,7 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
         }
     }
     let kv = max_ctx as u64 * MTP_KV_PER_TOK;
-    (dense + kv + 48 * slice + (128 << 20), exps)
+    (dense + kv + slots as u64 * slice + (128 << 20), exps)
 }
 
 impl Qwen4VkExec {
@@ -998,8 +1054,7 @@ impl Qwen4VkExec {
         let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
-        // On by default with one draft per step (OCAK_QWEN4_MTP=0 turns it off): every extra verified token needs its own
-        // routed experts, so more drafts cost more than they win (see docs/DESIGN-qwen4exp.md).
+        // Reserve the configured maximum. Each decode step can verify fewer rows.
         let mtp_file = if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
             None
         } else {
@@ -1024,16 +1079,21 @@ impl Qwen4VkExec {
         };
         let n_pages = cap.div_ceil(16) + 1;
         let mtp_cap0 = MTP_CAP0.min(max_ctx.max(256));
-        let (mtp_base_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, 0));
+        let (n_exp_total, n_used) = cpu.n_expert_used();
+        let head_override = std::env::var("OCAK_QWEN4_MTP_CACHE").ok().and_then(|s| s.parse::<usize>().ok());
+        let head_slots = head_cache_slots(
+            n_exp_total,
+            n_used,
+            head_override.or_else(|| (!crate::draft_gate::automatic()).then_some(48)),
+        );
+        let (mtp_base_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, 0, head_slots));
         let mtp_kv_fixed = if mtp_file.is_some() { mtp_cap0 as u64 * MTP_KV_PER_TOK } else { 0 };
         // Account for rollback buffers in every tier, including later growth
         // and shrink. Reserve the actual buffers before the optional LRU slots.
         // Without a native head the engine reserves the executor's three
         // rollback slots for prompt lookup, which can be enabled at runtime.
         let verify_depth = if mtp_file.is_some() { crate::engine::mtp_draft_depth() } else { 3 };
-        // Raptor uses up to six rows without reserving more DeltaNet snapshots.
-        let raptor_rows = if crate::raptor::available() { 6 } else { 0 };
-        let block_rows = crate::lookup::block_rows().max(raptor_rows).min(pb);
+        let block_rows = crate::lookup::block_rows().min(pb);
         let verify_bytes = {
             let linear = layers_w.iter().filter(|l| matches!(l.mixer, Mixer::Linear { .. })).count();
             let state = (k_conv - 1) * (2 * kh + vh) * sd + vh * sd * sd;
@@ -1134,7 +1194,6 @@ impl Qwen4VkExec {
                 .saturating_sub((512 << 20) + mtp_gtt),
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         });
-        let (n_exp_total, n_used) = cpu.n_expert_used();
         let n_l = layers_w.len();
         let mut pi = PlanInputs::new(
             layers_w
@@ -1146,13 +1205,24 @@ impl Qwen4VkExec {
         );
         pi.min_slots = pi.min_slots.max(n_used);
         let gpu = ctx.device_name();
-        if !ctx.is_integrated()
+        let auto_rdna4 = !ctx.is_integrated()
             && (gpu.contains("RX 90") || gpu.to_ascii_lowercase().contains("gfx12"))
             && env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").is_none()
             && env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB").is_none()
-            && !std::env::var("OCAK_QWEN4_AUTO_PLACE").is_ok_and(|s| s == "0")
+            && !std::env::var("OCAK_QWEN4_AUTO_PLACE").is_ok_and(|s| s == "0");
+        let plain_rdna4 =
+            auto_rdna4 && std::env::var_os("OCAK_DISABLE_MTP").is_some() && std::env::var("OCAK_PROMPT_LOOKUP").is_ok_and(|s| s == "0");
+        if auto_rdna4 {
+            pi.prefer_resident(n_used, plain_rdna4);
+        }
+        // Fixed-reservation diagnostics may only lower the cache ceiling.
+        // Apply after placement preferences and before the final live-budget check.
+        if let Some(cap) = std::env::var("RAPTOR_CACHE_CEILING")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n >= pi.min_slots)
         {
-            pi.prefer_resident(n_used);
+            pi.max_slots = pi.max_slots.min(cap);
         }
         let n_host = pi.host_set.iter().filter(|&&x| x).count();
         let (mut place, cached_plan) = pi.plan(vram_budget);
@@ -1361,6 +1431,7 @@ impl Qwen4VkExec {
             stage,
             stage2,
             direct_host,
+            plain_rdna4,
             max_ctx,
             cap,
             pb,
@@ -1415,7 +1486,23 @@ impl Qwen4VkExec {
         // caches and movable expert weights to account for later changes in placement.
         ex.fixed_weights = uploaded.saturating_sub(ex.context_bytes() + ex.expert_bytes());
         if let Some(m) = &mtp_file {
-            match ex.attach_mtp(m) {
+            // Give the target priority. In a tight live budget shrink only the optional
+            // head cache before sacrificing a full verification group on every spilled layer.
+            let per_slot = gtt_used.div_ceil(n_exp_total.max(1) as u64);
+            let mut slots = head_slots;
+            if head_override.is_none() && defer_cache && crate::draft_gate::automatic() {
+                if let Some(free) = dgpu_free(&ex.ctx) {
+                    let (base, _) = mtp_memory(m, mtp_cap0, 0);
+                    let slice = (mtp_base_vram + mtp_kv_fixed).saturating_sub(base) / head_slots.max(1) as u64;
+                    let target = per_slot * (n_used * (1 + verify_depth)) as u64;
+                    let available = free.saturating_sub(verify_bytes + base + target);
+                    slots = affordable_slots(head_slots, available, slice);
+                    if slots < n_used {
+                        slots = 0;
+                    }
+                }
+            }
+            match ex.attach_mtp(m, slots) {
                 Ok(()) => eprintln!("ocak: qwen4exp MTP head attached ({})", m.path.display()),
                 Err(e) => eprintln!("ocak: qwen4exp MTP head not usable: {e}"),
             }
@@ -1429,7 +1516,7 @@ impl Qwen4VkExec {
                 ex.gs.pi.max_slots = 0;
             }
             if let Some(free) = dgpu_free(&ex.ctx) {
-                let per_slot = gtt_used / n_exp_total.max(1) as u64;
+                let per_slot = gtt_used.div_ceil(n_exp_total.max(1) as u64);
                 ex.gs.pi.max_slots = affordable_slots(ex.gs.pi.max_slots, free, per_slot);
             }
             ex.replan(vram_budget)?;
@@ -2199,7 +2286,7 @@ impl Qwen4VkExec {
     }
 
     /// Uploads the MTP head from `mg` (see `Qwen4Exec::load_mtp`); its experts go to host-visible memory.
-    fn attach_mtp(&mut self, mg: &Arc<GgufFile>) -> Result<(), EngineError> {
+    fn attach_mtp(&mut self, mg: &Arc<GgufFile>, slots: usize) -> Result<(), EngineError> {
         let w = self
             .cpu
             .load_mtp(mg)
@@ -2207,6 +2294,7 @@ impl Qwen4VkExec {
         let ctx = Arc::clone(&self.ctx);
         let (n, hc, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, idx_kpool) = self.cpu.idx_params();
+        let before = ctx.device_buffer_bytes();
         let mtp_cap = MTP_CAP0.min(self.max_ctx.max(256));
         let n_pages = mtp_cap.div_ceil(16) + 1;
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
@@ -2255,11 +2343,7 @@ impl Qwen4VkExec {
             down.m as u64 * down.row_bytes,
         );
         let n_exp_total = f.router.info.ne[1] as usize;
-        let slots = std::env::var("OCAK_QWEN4_MTP_CACHE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(48usize);
-        let cache = if slots >= 8 {
+        let cache = if slots > 0 {
             crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots)
         } else {
             None
@@ -2304,6 +2388,7 @@ impl Qwen4VkExec {
             hrows: zeros(&ctx, MTP_WARM_ROWS * hc * n)?,
             erows: zeros(&ctx, MTP_WARM_ROWS * n)?,
             amax: zeros(&ctx, 4)?,
+            device_bytes_at_load: ctx.device_buffer_bytes().saturating_sub(before),
         });
         Ok(())
     }
@@ -2603,7 +2688,7 @@ impl Qwen4VkExec {
             .collect();
         self.vbt = tokens.len();
         self.vlogits_out = logits;
-        let r = self.run_inputs(&inputs, pos0, true);
+        let r = self.run_inputs(&inputs, pos0, true, None);
         self.vbt = 0;
         r.map(|_| true)
     }
@@ -3532,21 +3617,21 @@ impl Qwen4VkExec {
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
     /// state of the last token are produced when `want_logits`.
     fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
-        let inputs: Vec<Inp> = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, &t)| Inp {
-                emb: self.cpu.embed_row(t),
-                hist_tok: t,
-                rope: [(pos0 as i64 + i as i64 + self.delta) as i32; 3],
-            })
-            .collect();
-        self.run_inputs(&inputs, pos0, want_logits)
+        let inputs: Vec<_> = tokens.iter().enumerate().map(|(i, &t)| self.text_input(t, pos0 + i)).collect();
+        self.run_inputs(&inputs, pos0, want_logits, None)
+    }
+
+    fn text_input(&self, token: u32, pos: usize) -> Inp {
+        Inp {
+            emb: self.cpu.embed_row(token),
+            hist_tok: token,
+            rope: [(pos as i64 + self.delta) as i32; 3],
+        }
     }
 
     /// Runs up to `PB` inputs (token embeddings or image embeddings) starting at cache position `pos0` through all
     /// layers; the logits and final hidden state of the last one are produced when `want_logits`.
-    fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+    fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool, greedy: Option<&mut u32>) -> Result<(), EngineError> {
         // Positions up to a few drafted tokens past the chunk may be written (verify, MTP slots). Multi-slot rows
         // live in their own sequences' caches (`forward_multi_slot` sizes those).
         let multi = !self.rows.is_empty();
@@ -3595,7 +3680,8 @@ impl Qwen4VkExec {
             None
         } else {
             let hist: Vec<(u32, [i32; 3])> = tokens.iter().map(|inp| (inp.hist_tok, inp.rope)).collect();
-            self.cpu.begin_inputs_batch(&hist, pos0)?
+            self.cpu
+                .begin_inputs_batch(&hist, pos0, self.plain_rdna4 && std::env::var_os("OCAK_PLE_PARALLEL").is_none())?
         };
         laps[0] = t_start.elapsed().as_secs_f64(); // CPU: PLE gather, embeddings
                                                    // Decode-sized chunks put their small inputs into the same command buffer; prefill chunks upload them first.
@@ -3651,7 +3737,7 @@ impl Qwen4VkExec {
         let split_at = std::env::var("OCAK_QWEN4_SPLIT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(10);
+            .unwrap_or(if self.plain_rdna4 { 5 } else { 10 });
         let split_every = std::env::var("OCAK_QWEN4_PREFILL_SPLIT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -3781,6 +3867,25 @@ impl Qwen4VkExec {
                         None
                     };
                     self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi);
+                    // Only the last prefill chunk can benefit. The list is still
+                    // live, and the copy queue cannot reuse this set until the
+                    // next split. Never stage extra bytes from host for seeding.
+                    if self.plain_rdna4 && want_logits && !multi && self.lent == 0 && n_exp <= 256 && bt >= 32 && self.copies_experts(e, bt)
+                    {
+                        if let (Some(cache), Some(st)) = (&e.cache, pre.or(self.stage.as_ref())) {
+                            rec.moe_cache_seed(&self.b.moe_list, &cache.state, &self.b.cache_misses, n_exp as u32, cache.slots);
+                            rec.barrier();
+                            cache.fill_from(
+                                &mut rec,
+                                &self.b.cache_misses,
+                                cache.slots,
+                                &[&st[0], &st[1], &st[2]],
+                                &[e.g_slice, e.u_slice, e.d_slice],
+                                0,
+                            );
+                            rec.barrier();
+                        }
+                    }
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
                             cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
@@ -3872,10 +3977,19 @@ impl Qwen4VkExec {
             if self.want_h {
                 self.h_last.resize(hw, 0.0);
             }
-            let mut reads: Vec<(&Buffer, u64, &mut [u8])> = vec![
-                (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
-                (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
-            ];
+            let mut reads: Vec<(&Buffer, u64, &mut [u8])> = if let Some(token) = greedy {
+                // The last routed layer has consumed top_ids. Its first word can
+                // carry the greedy result instead of downloading the vocabulary.
+                debug_assert!(bt == 1 && !self.want_h && collected_rows.is_none());
+                rec.argmax(&self.b.logits, 0, &self.b.top_ids, self.n_vocab as u32);
+                rec.barrier();
+                vec![(&self.b.top_ids, 0, bytemuck::bytes_of_mut(token))]
+            } else {
+                vec![
+                    (&self.b.mixed, 0, bytemuck::cast_slice_mut(&mut self.hidden)),
+                    (&self.b.logits, 0, bytemuck::cast_slice_mut(&mut self.logits)),
+                ]
+            };
             if let (Some((buf, _)), 1) = (&self.trace, bt) {
                 reads.push((buf, 0, bytemuck::cast_slice_mut(&mut tr_ids)));
             }
@@ -3963,6 +4077,63 @@ impl Qwen4VkExec {
 impl Executor for Qwen4VkExec {
     fn take_layer_loads(&mut self) -> Vec<crate::engine::profile::LayerLoad> {
         std::mem::take(&mut self.layer_loads)
+    }
+
+    fn expert_window(&self) -> Option<(usize, usize)> {
+        // Replanning, lending and allocation failures can all change this live
+        // minimum independently of the requested number of slots.
+        let slots = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.exp {
+                Some(e) if !e.in_gtt => None,
+                Some(e) => Some(e.cache.as_ref().map_or(0, |c| c.slots as usize)),
+                None => Some(0),
+            })
+            .min()?;
+        Some((slots, self.cpu.n_expert_used().1))
+    }
+
+    fn draft_memory(&self) -> crate::engine::profile::DraftMemory {
+        crate::engine::profile::DraftMemory {
+            native_policy: self.mtp.as_ref().map(|m| {
+                let window = self.expert_window();
+                let fixed = crate::draft_gate::fixed_depth();
+                let auto = crate::draft_gate::automatic();
+                crate::engine::profile::NativePolicy {
+                    mode: if fixed.is_some() {
+                        "Fixed"
+                    } else if auto {
+                        "Automatic"
+                    } else {
+                        "Legacy"
+                    },
+                    max_depth: if let Some(k) = fixed {
+                        k.min(self.ver_cap)
+                    } else if auto {
+                        crate::draft_gate::safe_depth(self.ver_cap, window)
+                    } else {
+                        self.ver_cap
+                    },
+                    cache_slots: window.map(|(slots, _)| slots),
+                    head_slots: m.layer.exp.as_ref().and_then(|e| e.cache.as_ref()).map_or(0, |c| c.slots as usize),
+                }
+            }),
+            mtp_device_bytes: self.mtp.as_ref().map(|m| m.device_bytes_at_load),
+            mtp_host_expert_bytes: self.mtp.as_ref().and_then(|m| m.layer.exp.as_ref()).map(|ex| {
+                [&ex.gate, &ex.up, &ex.down]
+                    .iter()
+                    .map(|w| w.buf.size() - w.buf.device_size())
+                    .sum()
+            }),
+            verify_device_bytes: self.ver.as_ref().map(|v| {
+                v.ple_snap.device_size()
+                    + v.vlogits.device_size()
+                    + v.vargmax.device_size()
+                    + v.snaps.iter().map(|(a, b)| a.device_size() + b.device_size()).sum::<u64>()
+            }),
+            ..Default::default()
+        }
     }
 
     fn allocation(&self) -> Option<crate::engine::Allocation> {
@@ -4165,7 +4336,7 @@ impl Executor for Qwen4VkExec {
                     rope: [r.rope; 3],
                 })
                 .collect();
-            let r = self.run_inputs(&inputs, 0, true);
+            let r = self.run_inputs(&inputs, 0, true, None);
             self.rows.clear();
             r?;
             out.extend(self.row_logits.chunks_exact(nv).take(group.len()).map(<[f32]>::to_vec));
@@ -4188,6 +4359,18 @@ impl Executor for Qwen4VkExec {
             }
         }
         Ok(())
+    }
+
+    fn forward_argmax(&mut self, token: u32, pos: usize, _page_table: &[u32]) -> Result<Option<u32>, EngineError> {
+        // The diagnostic needs full logits and hidden state. Return before
+        // advancing the recurrent state so the caller can take the usual path.
+        if std::env::var_os("OCAK_QWEN4_TOP").is_some() || self.collect_from.is_some() {
+            return Ok(None);
+        }
+        let input = self.text_input(token, pos);
+        let mut next = 0;
+        self.run_inputs(&[input], pos, true, Some(&mut next))?;
+        Ok(Some(next))
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -4446,7 +4629,7 @@ impl Executor for Qwen4VkExec {
                     rope: rope[i],
                 })
                 .collect();
-            self.run_inputs(&inputs, pos0 + at, end == embds.len() && out.logits)?;
+            self.run_inputs(&inputs, pos0 + at, end == embds.len() && out.logits, None)?;
             at = end;
         }
         Ok(())
@@ -4571,6 +4754,30 @@ mod tests {
         let mut idx: Vec<usize> = (0..b.len()).collect();
         idx.sort_by(|&x, &y| b[y].total_cmp(&b[x]));
         idx[..16].iter().map(|&i| (a[i] - b[i]).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    #[ignore = "requires OCAK_QWEN4_TEST_MODEL and an exclusive Vulkan GPU"]
+    fn greedy_readback_matches_logits_and_state() {
+        let mut ex = Qwen4VkExec::new(model().expect("Qwen4 test model"), 2048).unwrap();
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let prompt = [760, 6511, 314, 9338, 369, 11751, 13, 561];
+        let mut reference = Vec::new();
+        ex.reset_recurrent().unwrap();
+        for (pos, &token) in prompt.iter().enumerate() {
+            ex.forward(token, pos, &[], out).unwrap();
+            reference.push(argmax(ex.logits()) as u32);
+        }
+        let last = ex.logits().to_vec();
+        ex.reset_recurrent().unwrap();
+        for (pos, &token) in prompt[..prompt.len() - 1].iter().enumerate() {
+            assert_eq!(ex.forward_argmax(token, pos, &[]).unwrap(), Some(reference[pos]));
+        }
+        ex.forward(*prompt.last().unwrap(), prompt.len() - 1, &[], out).unwrap();
+        assert!(ex.logits() == last);
     }
 
     /// Verify chunks reproduce sequential single-token decoding, and restoring to a rollback point leaves the state a

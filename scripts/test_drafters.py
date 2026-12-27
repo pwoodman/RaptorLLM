@@ -31,7 +31,7 @@ class DrafterTests(unittest.TestCase):
                 d.measure(damaged, "code")
 
     def test_bad_measurement_cannot_relabel_another_pack(self):
-        src = next((d.ROOT / "models").glob("*/*/pack.raptor")).parent
+        src = d.ROOT / "models/muse-glimmer-1-5-30b/1.0.0"
         with TemporaryDirectory() as temp:
             folder = Path(temp) / "sample" / "1.0.0"
             folder.mkdir(parents=True)
@@ -42,6 +42,40 @@ class DrafterTests(unittest.TestCase):
                 file.write(b" ")
             with self.assertRaises(ValueError):
                 d.load(folder)
+
+    def test_new_qwen_report_requires_native_proposals(self):
+        source = d.ROOT / "models/qwen4-35b-a3b/1.0.0"
+        d.load(source)
+        with TemporaryDirectory() as temp:
+            folder = Path(temp) / source.parent.name / "1.0.1"
+            folder.mkdir(parents=True)
+            for name in ("details.json", "pack.raptor", "runs.jsonl"):
+                (folder / name).write_bytes((source / name).read_bytes())
+            with self.assertRaisesRegex(ValueError, "did not contribute"):
+                d.load(folder)
+            report = folder / "runs.jsonl"
+            header, *rows = map(json.loads, report.read_text(encoding="utf-8").splitlines())
+            for r in rows:
+                r["draft_sources"] = {"native": {"proposed": r["drafted"]}}
+            def save():
+                report.write_text("\n".join(map(json.dumps, [header, *rows])), encoding="utf-8")
+            save()
+            d.load(folder)
+            rows[-1]["draft_sources"]["native"]["proposed"] = 0
+            save()
+            with self.assertRaisesRegex(ValueError, "did not contribute"):
+                d.load(folder)
+
+    def test_rejects_failed_results_before_publication(self):
+        entry = d.load(next((d.ROOT / "models").glob("*/*/pack.raptor")).parent)
+        for task, field in [(t, "matched") for t in d.TASKS] + [("copy", "correct")]:
+            bad = copy.deepcopy(entry)
+            bad[task][field] = False
+            with patch.object(d.subprocess, "check_output") as lookup, patch.object(d.subprocess, "run") as publish:
+                with self.assertRaises(ValueError):
+                    d.publish([entry, bad], "0" * 40)
+                lookup.assert_not_called()
+                publish.assert_not_called()
 
     def test_preserves_installer_and_never_reuses_changed_version(self):
         entry = d.load(next((d.ROOT / "models").glob("*/*/pack.raptor")).parent)

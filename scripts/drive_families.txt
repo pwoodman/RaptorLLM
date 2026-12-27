@@ -1,0 +1,491 @@
+[code train]
+clamp|Rust function to clamp an i64 to a symmetric limit
+ledger|SQL running balance over ledger(id, delta)
+escape|Python function escaping HTML ampersands before angle brackets
+index|TypeScript function to index a list of profiles by id
+rotate|C++ function rotating a vector left by k
+ratio|Go function returning division result and a zero divisor error
+ellipse|CSS class for single line ellipsis
+cursor|JavaScript async generator for cursor pagination
+[code dev]
+paths|Python function yielding path components in reverse
+chunks|Rust iterator of nonempty four byte slices
+overdue|SQL select overdue invoices by comparing due date with current date
+remove|TypeScript generic type to omit readonly fields
+pivot|C++ partition predicate for even integers
+invariant|C# function to parse invariant decimals
+once|Go snippet initializing a global map using sync.Once
+offset|JavaScript function formatting a timezone offset
+[code test]
+bisect|Python insert x into the sorted list xs preserving order
+dedup|Python function deduplicating words in insertion order
+counter|Python return the two most frequent letters in s
+flatten|Python flatten exactly one level of lists in rows
+partial|Python bind exponent 2 to pow using a lambda
+context|Python context manager that temporarily changes directory
+transpose|Python zip two sequences strictly and report mismatched lengths
+cache|Python memoize a recursive Fibonacci function
+evenodd|Python split a list by even and odd index
+parse|Python parse a CSV string with a header to dictionaries
+decimal|Python round d to cents using half-up rounding
+stem|Python get a file stem from a pathlib Path
+stream|Python read a binary stream in blocks until EOF
+suffix|Python remove only a trailing newline from line
+groupby|Python group sorted values into runs with their lengths
+queueing|Python implement a rolling window of the last three items
+any|Python test whether any record in records is missing an id key
+prod|Python dot product of two equal length vectors
+replace|Python substitute runs of tabs with one space using re
+days|Python count whole days between ISO date strings
+borrow|Rust function returning the longer of two string slices
+result|Rust collect an iterator of Result values stopping at first error
+split|Rust parse a string of the form key=value at the first equals sign
+saturate|Rust decrement a u8 without underflow
+reverse|Rust reverse Unicode scalar values of a string
+collect|Rust partition integers by sign using iterators
+chars|Rust find the byte index of the third character in a string
+enum|Rust enum representing point and rectangle shapes
+trait|Rust trait for objects with an area method
+convert|Rust TryFrom implementation converting i32 to a positive Count
+box|Rust recursive list type using Box
+sum|Rust sum optional integers ignoring None
+countmap|Rust update word frequencies with a HashMap entry
+swap|Rust swap two mutable integers
+read|Rust read lines from a BufRead while propagating errors
+joinwords|Rust join a slice of string references with commas
+parsepair|Rust parse two whitespace-separated i32 values into a tuple
+chain|Rust concatenate two slices lazily
+bytes|Rust convert a four-byte array from big endian to u32
+retain|Rust remove empty strings in place from a vector
+rank|SQL rank players(name,score) allowing ties without gaps
+distinct|SQL count distinct visitors per URL in hits(url,visitor)
+orphan|SQL find orders with no corresponding customer using NOT EXISTS
+lead|SQL select previous reading for each row of samples(ts,value)
+coalesce|SQL replace null nicknames in users with the login column
+unionall|SQL append rows from archive to current preserving duplicates
+age|SQL select the oldest row in pets(name,birth_date)
+rollup|SQL subtotal sales by city and category with ROLLUP
+recursive|SQL recursive CTE returning numbers one through ten
+text|SQL extract domain names after the at sign in contacts(email) in SQLite
+conditional|SQL count paid and unpaid bills with conditional aggregation
+unique|SQL create a unique index on lower(email) in members
+dategroup|PostgreSQL calculate monthly revenue from receipts(ts,total)
+percent|SQL compute each row's share of total points in scores
+case|SQL label stock(qty) as low below five and ok otherwise
+mapped|TypeScript map all properties of T to getter methods
+guard|TypeScript type guard for arrays containing only strings
+pluck|TypeScript generic function to read a property by key
+tuple|TypeScript infer the first element of a readonly tuple
+nullable|TypeScript type removing null and undefined from T
+promises|TypeScript unwrap the resolved type of an async function
+overload|TypeScript overload signatures for doubling numbers or repeating strings
+nested|TypeScript recursive type for nested arrays of T
+path|TypeScript template literal type for routes beginning with a slash
+exhaust|TypeScript helper asserting an unreachable never value
+abort|JavaScript cancel a fetch after two seconds
+sort|JavaScript sort filenames with locale-aware numeric ordering
+shuffle|JavaScript Fisher Yates shuffle function
+setdiff|JavaScript return the difference of two Sets
+rgb|JavaScript convert a byte to two lowercase hex digits
+url|JavaScript set a query parameter without removing existing ones
+emitter|Node.js forward an event between EventEmitters
+proxy|JavaScript Proxy returning zero for missing properties
+wait|JavaScript function resolving a Promise on the next animation frame
+copy|JavaScript deep copy a Map with structuredClone
+grid|CSS two column grid with a fixed sidebar and elastic content
+visuallyhidden|CSS class for screen-reader-only labels
+dark|CSS switch background color based on dark mode preference
+aspect|CSS keep video thumbnails square and crop to fill
+sticky|CSS make a table header stick at the top while scrolling
+anchor|HTML link opening a document in a new tab with noopener
+meter|HTML progress indicator at 40 percent
+group|HTML group radio buttons under a visible legend
+summary|HTML collapsible section with a summary
+source|HTML picture element with WebP and PNG fallback
+gcd|C++ Euclidean greatest common divisor function
+odd|C++ erase odd values from a vector with erase_if
+merge|C++ merge two sorted ranges into an output vector
+constexpr|C++ constexpr factorial function
+minmax|C++ return the minimum and maximum iterator of a vector
+span|C++ function summing a span of doubles
+stack|C++ implement a queue using two stacks
+move|C++ move a unique pointer into a vector
+worker|Go launch workers with a WaitGroup
+select|Go await a channel or a context cancellation
+rune|Go count runes in a UTF-8 string
+buffer|Go write two strings into a strings.Builder
+mutex|Go struct with a thread safe increment method
+unwrap|Go wrap an error with the filename for later inspection
+linq|C# LINQ group orders by customer and sum totals
+record|C# immutable record for latitude and longitude
+dispose|C# open a file for writing with automatic disposal
+range|C# return a span without its first and last element
+event|C# declare and raise a property changed event
+compare|C# case insensitive equality comparer for a dictionary
+stridevalue|Python list(range(8))[1::3] has which values? Output only the Python list using a space after each comma.|[1, 4, 7]
+modulo|What does Python print(-7 % 3) output? Give just the integer.|2
+coercion|What does JavaScript typeof null evaluate to? Give the lowercase word only.|object
+bitcount|What is the return value of Rust 31u8.count_ones()? Digits only.|5
+truth|In SQL, what truth value does NULL = NULL return? Give the standard uppercase truth value.|UNKNOWN
+[cli train]
+gitroot|Git print absolute repository root
+jsonsort|jq sort an array of jobs by duration in jobs.json
+disk|PowerShell report free space on all filesystem drives
+tail|Bash follow updates to events.log
+count|Windows cmd.exe count lines of data.txt
+dockerps|Docker list only names of running containers
+hist|Bash show counts of unique words in text.txt
+pkg|npm display the dependency tree at depth zero
+[cli dev]
+githead|Git print the symbolic name of HEAD
+jsonselect|jq select rows with a nonempty tags array in rows.json
+service|PowerShell group services by current status
+recent|Bash list regular files changed in the last day
+compare|Windows cmd.exe compare two text files a.txt and b.txt
+logs|Docker show the last 40 lines of logs from worker
+cpu|Bash print CPU architecture
+version|npm show package version for the current project
+[cli test]
+author|Git list commit authors ordered by commit count
+blame|Git identify revisions responsible for lines 5 to 15 of app.py
+tree|Git list tracked filenames recursively at tag v1
+ancestor|Git find merge base between main and feature
+ahead|Git count commits on topic absent from main
+check|Git report whitespace errors in unstaged changes
+logfile|Git follow history of a renamed file index.html
+refs|Git list annotated tags with their dates
+ignore|Git explain which ignore rule matches cache.bin
+attr|Git check the eol attribute for main.rs
+describe|Git generate a human-readable name for HEAD using tags
+stash|Git display stats of latest stash
+status|Git show machine-readable status including branch
+objects|Git show the size of blob HEAD:README.md
+reflog|Git show latest ten local HEAD movements
+show|Git display README.md from two commits ago
+binary|Git show sizes of loose and packed objects
+range|Git compare patch series main..v1 and main..v2
+logdate|Git print ISO date of last commit
+submodules|Git report recursive submodule status
+pscpu|PowerShell print top five processes by accumulated CPU time
+pssize|PowerShell calculate combined size of CSV files in this directory
+pslast|PowerShell read last line of report.log
+psmodule|PowerShell list installed versions of module Pester
+psfind|PowerShell find all literal matches of a.b in note.txt
+pspath|PowerShell resolve a relative path to its absolute location
+psjson|PowerShell read the title field from item.json
+psdate|PowerShell display today in yyyyMMdd format
+pscsv|PowerShell import grades.csv and average column Score
+psdrive|PowerShell return the volume label for drive C
+psalias|PowerShell show aliases of Get-ChildItem
+psrename|PowerShell preview renaming notes.txt to memo.txt with WhatIf
+pszip|PowerShell compress reports folder into bundle.zip
+psuptime|PowerShell print time of last system boot
+pscmd|PowerShell find all cmdlets with verb Measure
+psxml|PowerShell select XML nodes matching //item in list.xml
+psread|PowerShell count words in story.txt
+psfmt|PowerShell format Get-Date as UTC sortable time
+pshost|PowerShell print computer name
+psdiff|PowerShell show lines unique to either left.txt or right.txt
+bashdups|Bash print duplicate lines from names.txt
+bashcsv|Bash extract second field from simple colon-delimited data
+bashglob|Bash enable globbing of hidden files in current shell
+bashnull|Bash set LABEL to Ready only if unset or empty
+bashsum|Bash awk sum the third column of values.txt
+bashnum|Bash display story.txt with numbered nonempty lines
+bashrev|Bash print lines of story.txt in reverse line order
+bashhead|Bash print first 80 bytes of data.bin
+bashext|Bash print filename without extension from variable file
+bashdir|Bash resolve parent directory of the current script
+bashsplit|Bash split large.txt into 500-line pieces
+bashmap|Bash read lines of ids.txt into array ids without newlines
+bashwhich|Bash determine whether rg exists on PATH
+bashfind|Bash list empty directories below assets
+bashjoin|Bash combine a.txt and b.txt side by side separated by commas
+bashfmt|Bash printf number 37 with leading zeroes to width six
+bashcount|Bash count case insensitive occurrences of word cat in f
+bashsize|Bash list the ten largest files in the current directory
+bashsort|Bash sort IP-like four part version numbers in versions.txt
+bashutc|Bash output the current Unix timestamp
+bashchar|Bash convert lowercase letters to uppercase on stdin
+bashlinelen|Bash print length of the longest line in book.txt
+bashfile|Bash check whether a path in variable P is a readable directory
+bashrelative|Bash print a path to target relative to src using realpath
+bashbrace|Bash use brace expansion to list odd numbers from 1 through 11
+jqavg|jq average an array of numbers in samples.json
+jqmap|jq turn an object into an array of key value pairs
+jqnest|jq recursively find all string values in config.json
+jqmerge|jq merge a.json and b.json preferring b
+jqcsv|jq format rows of fields title and amount as CSV
+jqcompact|jq compact formatted input into one line per object
+jqfilter|jq discard null object fields
+jqarray|jq turn newline-separated strings on stdin into an array
+jqby|jq group an array by department
+jqpath|jq print paths to all numeric leaves
+jqtype|jq report the type of the root value
+jqjoin|jq concatenate the names array with semicolons
+jqdup|jq deduplicate objects by id
+jqfloor|jq round each number down in an array
+jqrange|jq generate an array containing numbers zero through eight without input
+cmdpath|Windows cmd.exe show all executable matches of git on PATH
+cmdtree|Windows cmd.exe list directory tree with filenames using ASCII lines
+cmddrive|Windows cmd.exe display current drive volume label
+cmdtitle|Windows cmd.exe set console window title to Build review
+cmdspace|Windows cmd.exe echo the current working directory
+dockerlayers|Docker list layers of image alpine with full commands
+dockerstats|Docker show a single resource usage snapshot
+dockersize|Docker report disk space used by images and volumes
+dockermount|Docker inspect mounts of container web
+dockerbuilt|Docker show the creation date of image demo
+kubecontext|kubectl show current context
+kubeev|kubectl sort events by creation time in namespace lab
+kubever|kubectl display client version as YAML
+kubewait|kubectl wait up to thirty seconds for pod app to be ready
+kubescale|kubectl show desired replicas of deployment web
+cargo|Cargo list workspace members as metadata without dependencies
+cargoexpand|Cargo show duplicate dependency versions
+npmwhy|npm explain why lodash is installed
+pip|Python CLI show installed package metadata for numpy
+pythonenv|Python CLI print the path of the running interpreter
+basename|In Bash, what does basename /usr/share/fonts output? Return the output only.|fonts
+redirect|In Bash, which two-character redirection operator appends stdout to a file? Operator only.|>>
+index|What does jq length return for input [0,1,null]? Give the number only.|3
+gitmark|Git revision suffix for the second parent of a merge. Return just the caret and digit.|^2
+cmdexpand|In cmd.exe how is environment variable TEMP expanded with percent signs? Return the expression alone.|%TEMP%
+[website train]
+tab|Playwright JS select the Overview tab by role
+load|Playwright JS wait for the DOMContentLoaded event
+dropdown|Playwright JS select dropdown option with value small
+refresh|Playwright JS reload the page bypassing waits for images
+mask|Playwright JS hide a private label in a screenshot using a mask
+row|Playwright JS count rows of a table named Prices
+url|Playwright JS read the current URL
+request|Playwright JS wait for a GET response ending in /items
+[website dev]
+menu|Playwright JS open the context menu of the element with id file
+frame|Playwright JS list the URLs of all frames
+copy|Playwright JS double-click the third card
+toast|Playwright JS wait for a status message containing Exported
+taborder|Playwright JS move keyboard focus backward once
+video|Playwright JS pause all videos with page.evaluate
+trace|Playwright JS start context tracing with screenshots
+styles|Playwright JS read computed display property of main
+[website test]
+drag|Playwright JS drag the item with id orange onto the basket
+pdf|Playwright JS save an A4 PDF of the loaded page
+names|Playwright JS collect accessible button text using allTextContents
+shadow|Playwright JS locate a nested text label inside an open shadow root
+fields|Playwright JS clear a field with placeholder Last name
+numeric|Playwright JS enter digits 123 slowly in the code textbox
+mouse|Playwright JS move the mouse to the center of a canvas bounding box
+accept|Playwright JS accept the next confirmation dialog
+file|Playwright JS attach two files to input type file
+newwindow|Playwright JS close every tab except page in its browser context
+expectcount|Playwright JS expect exactly four listitems
+disabled|Playwright JS wait until Publish is enabled using expect
+target|Playwright JS click the last matching link opening a new window
+reload|Playwright JS navigate back twice
+motion|Playwright JS emulate reduced motion preference
+theme|Playwright JS emulate dark color scheme
+screen|Playwright JS change the viewport to tablet portrait
+location|Playwright JS emulate a location at zero latitude and longitude
+media|Playwright JS switch to print media
+screenreader|Playwright JS take an ARIA snapshot of the navigation landmark
+selectall|Playwright JS select all text in the editor textbox
+console|Playwright JS log only page console warnings
+error|Playwright JS collect uncaught page exceptions in an array
+fail|Playwright JS listen for network failures and print URLs
+offline|Playwright JS simulate an offline context
+header|Playwright JS set an extra request header X-Preview to yes
+block|Playwright JS skip loading font resources
+stub|Playwright JS mock a response to /weather with a sunny forecast
+unroute|Playwright JS remove all previously installed request routes
+dialog|Playwright JS answer a prompt with a nickname
+attribute|Playwright JS get href of the canonical link
+label|Playwright JS verify the accessible name of a searchbox is Filter
+loadstate|Playwright JS wait until the URL matches the receipt route
+match|Playwright JS combine two locator alternatives with or
+empty|Playwright JS assert the cart region has no text
+position|Playwright JS check a footer intersects the viewport
+multiselect|Playwright JS assert a select has two selected values
+options|Playwright JS print labels of all options inside a select
+tag|Playwright JS inject a style sheet that disables transitions
+downloadpath|Playwright JS inspect the suggested filename of a Download object
+workers|Playwright JS print the current worker URLs
+newpage|Playwright JS open an empty tab in the same context
+base64|Playwright JS save a JPEG of a single heading as bytes
+clock|Playwright JS install a clock fixed at midnight UTC
+retry|Playwright JS use expect.poll to await a completed task count
+handlers|Playwright JS dismiss recurring tutorial overlays via a locator handler
+scroll|Playwright JS scroll horizontally by one viewport width
+uncheck|Playwright JS clear a checked checkbox named Alerts
+preview|Playwright JS test click actionability without actually clicking
+mobile|Playwright JS tap a touchscreen at 30,50
+shift|Playwright JS shift click the second gallery image
+range|Playwright JS advance a focused slider by two steps
+visible|Playwright JS count visible cards ignoring display none
+title|Playwright JS read text by title attribute Tooltip
+testid|Playwright JS find a locator by custom test id invoice-card
+size|Playwright JS get scrollable document height
+bold|Playwright JS assert computed font weight equals 700
+classname|Playwright JS expect a class list to include selected
+urlhash|Playwright JS set the fragment to section3 without reloading
+clipboard|Playwright JS grant clipboard write permission for the test origin
+selecttext|Playwright JS read the current selection as a string
+locale|Playwright JS read the document language attribute
+onload|Playwright JS register a handler for frame navigation
+reset|Playwright JS reset a form with id contact in the page
+response|Playwright JS print the HTTP status from a navigation result
+scale|Playwright JS capture a whole page screenshot at CSS pixel scale
+viewport|Playwright JS return the current viewport dimensions
+storage|Playwright JS read localStorage item theme
+performance|Playwright JS list resource timing entry names
+emit|Playwright JS dispatch a custom refresh event on main
+dom|Playwright JS wait until a grid has more than two children
+cookie|Playwright JS add a test cookie named variant with value B for example.org
+opacity|Playwright JS wait for overlay opacity to reach zero
+tooltip|Playwright JS assert that a tooltip contains keyboard instructions
+state|Playwright JS test whether a textbox is editable
+audio|Playwright JS mute the first audio element
+active|Playwright JS read the tag name of the focused element
+svg|Playwright JS read the viewBox of the first SVG
+width|Playwright JS check that no horizontal scrollbar is needed
+widget|Playwright JS access a chart frame by its URL pattern
+controls|Website HTML element for expandable grouping using native disclosure behavior. Tag only.|details
+skip|Website skip link targets main with id content. Return only the href.|#content
+autocomplete|Website input for a postal code. Give only the standard autocomplete token.|postal-code
+lang|Website uses Arabic. Return only the usual HTML dir value.|rtl
+status|Website returns HTTP 204. Give its two-word reason phrase only.|No Content
+relative|Website at https://example.org/app/ has a form with action /orders. Give the submitted URL only.|https://example.org/orders
+focus|Website uses positive tabindex 2 and 1 followed by 0. Which value comes first in tab order? Number only.|1
+heading|Website heading one level below h3. Give its tag name only.|h4
+list|Website HTML ordered list of three items starting at 8. Give only the last displayed number.|10
+layout|Website grid has 3 equal columns and two 10px gaps in 320px. Give column width in px as digits.|100
+box|Website content-box width is 40px plus 5px padding both sides and no border. Give total width in digits.|50
+zoom|Website root font size is 20px. How many pixels is 1.5rem? Digits only.|30
+escape|Website HTML entity for a literal less-than sign. Named entity only.|&lt;
+path|Website URL https://example.org/a/b?x=7#top. Give only the pathname.|/a/b
+http|Website form omits method. Give the default HTTP method in uppercase.|GET
+cache|Website conditional request finds the resource unchanged. Give only the HTTP status code.|304
+button|Website form button should perform no submission. Give its explicit type value only.|button
+landmark|Website main navigation area. Give the short native HTML tag name only.|nav
+viewportunit|Website full viewport height in classic CSS viewport units. Value only.|100vh
+aria|Website element has aria-hidden=true. Is it exposed in the accessibility tree? Reply yes or no.|no
+[agent train]
+aggregate|Merge results [2,4] and [4,5] into a sorted unique array under items.
+conflict|Two tools disagree on a date. Return a JSON object requesting independent verification.
+compress|Summarize log of ten equal successes using fields status and repetitions.
+default|Set the page field to the default integer 1 when a tool argument is omitted.
+convert|Convert three minutes of tool timeout into a field timeout_seconds.
+reorder|Plan tool calls to write a draft then edit then review with explicit step numbers.
+validate|Flag a negative radius supplied to a drawing tool using field invalid_parameter.
+route|Choose the image processor or the text parser for a PNG attachment using field route.
+[agent dev]
+chunks|Split a 30-record tool request into two ranges of 15 using inclusive one-based endpoints.
+rate|A tool has 12 results and 9 successes. Report the fraction successful as success_rate.
+fallback|Primary parser failed. Select alternate parser plain in field fallback.
+partial|Tool returned two items and a cursor. Report whether results are partial in field partial.
+overlap|Return the intersection of free calendar intervals 1 to 5 and 3 to 6 using start and end.
+unit|Normalize a tool distance of 120 cm to field meters.
+annotate|A tool entry has confidence 0.25. Label it low in field confidence.
+deadline|Task budget is 30 seconds and first call took 12. Report remaining_seconds.
+[agent test]
+deduplicate|Two calls share operation ID A. The first already succeeded. Should the second run? Use run.|{"run":false}
+projection|Project just the owner from issue with owner Mira and priority 2.|{"owner":"Mira"}
+allowlist|Of tools build and post only build is permitted. Identify the blocked tool in denied.|{"denied":"post"}
+timeout|The deadline elapsed with no result. Set status to timeout and value to null.|{"status":"timeout","value":null}
+budget|A tool costs 7 credits per use. How many whole calls fit 23 credits? Use calls.|{"calls":3}
+units|An agent is given 1 KiB. Return the equivalent number of bytes under bytes.|{"bytes":1024}
+calendar|Convert tomorrow relative to 2026-02-28 to ISO date in date.|{"date":"2026-03-01"}
+ordering|Order tasks b priority 2 and a priority 9 highest first under queue.|{"queue":["a","b"]}
+rollback|Stages 1 and 2 committed before stage 3 failed. List committed stages in rollback order under undo.|{"undo":[2,1]}
+expiry|An entry expires at tick 50 and now is tick 51. Report stale.|{"stale":true}
+capacity|Worker limit 4 and 7 independent jobs. Report minimum number of waves.|{"waves":2}
+required|Tool requires from and to. Only from supplied. List absent keys under missing.|{"missing":["to"]}
+optional|Omit optional empty note when preparing payload for id 8. Return just payload fields.|{"id":8}
+limit|Tool output limit is ten words and reply has eleven. Report overflow in words.|{"overflow":1}
+aliases|Canonicalize tool alias ls_docs to list_documents under method.|{"method":"list_documents"}
+offset|A sequence starts at 21 with zero-based offset 4. Give the item number in item.|{"item":25}
+interval|Poll every 5 seconds after second 2. Report third poll time in seconds under at.|{"at":17}
+cycle|Task X needs Y and Y needs X. Does a dependency cycle exist? Use cycle.|{"cycle":true}
+parallel|A depends on B. C is independent. List tasks ready initially in sorted order in ready.|{"ready":["B","C"]}
+window|Meeting ends at 14:30. Add 15 minutes for cleanup and return finish in HH:MM.|{"finish":"14:45"}
+quorum|Three positive votes out of five. Is a strict majority reached? Use majority.|{"majority":true}
+consensus|Tools return red, green and green. Give the mode in color.|{"color":"green"}
+clipping|Constrain target temperature 28 to allowed interval 15 through 25 in target.|{"target":25}
+empty|Search succeeded with no matches. Return empty array results and total count total.|{"results":[],"total":0}
+remainingwork|Agent cancellation during work leaves 3 pending of 8. Report completed count under finished.|{"finished":5}
+batch|Tool returns batches of 20 items. How many items on last page for 84 items? Use last_size.|{"last_size":4}
+rename|Translate incoming field userId with integer value 17 to snake case.|{"user_id":17}
+comparison|Tool latency changed from 80 to 50 ms. Report savings as saved_ms.|{"saved_ms":30}
+exponential|First backoff is 3 seconds and doubles each time. Give fourth interval in wait.|{"wait":24}
+language|Agent converted a French document to English. Use two-letter language codes in source and target.|{"source":"fr","target":"en"}
+nested|Unwrap a response where data contains count 3. Return only the inner object.|{"count":3}
+precedence|Local option mode quiet overrides global mode loud. Return effective mode.|{"mode":"quiet"}
+sort|Return result ids b7,a4,c2 in ascending numeric suffix order in ids.|{"ids":["c2","a4","b7"]}
+range|Tool accepts 0 through 10 inclusive. Is input 10 allowed? Use valid.|{"valid":true}
+status|Report the HTTP class of 503 using class with value server_error or client_error.|{"class":"server_error"}
+emptyarg|An agent invocation with no parameters requires an empty object under arguments.|{"arguments":{}}
+unknown|A tool response lacks optional price. Represent it as unknown using a null price.|{"price":null}
+drift|Tool version 3 is required and 2 installed. Return upgrade flag.|{"upgrade":true}
+matrix|Arrange four tasks A B C D in two rows filled left to right under rows.|{"rows":[["A","B"],["C","D"]]}
+frequency|Count each outcome in ok error ok ok error using outcome names as keys.|{"ok":3,"error":2}
+encoding|Tool expects text with line break between A and B. Put it in text.|{"text":"A\nB"}
+boolean|Coerce tool configuration string false into field enabled of boolean type.|{"enabled":false}
+siblings|Extract file extensions of book.pdf and notes.md in order without dots under formats.|{"formats":["pdf","md"]}
+threshold|A sensor at 40 triggers only above 40. Report triggered.|{"triggered":false}
+schema|A tool requires a nonempty list. Is an empty list accepted? Use accepted.|{"accepted":false}
+truncation|Clip result ABCDE to three characters in preview.|{"preview":"ABC"}
+filter|Keep nonnegative scores from -2,0,7 in scores.|{"scores":[0,7]}
+month|Which quarter contains October? Use numeric quarter.|{"quarter":4}
+prioritydate|Which deadline is earlier, build at 15:00 or lint at 12:00? Give its task name in first.|{"first":"lint"}
+shift|Clock reads 07:00 UTC. Convert to UTC plus 3 in local as HH:MM.|{"local":"10:00"}
+split|Separate location NY-042 into region and a string code retaining zeros.|{"region":"NY","code":"042"}
+latency|Calls run in parallel for 4 and 9 seconds. Give elapsed seconds in elapsed.|{"elapsed":9}
+choose|Select lowest cost qualifying plan. A costs 2 with 1 GB, B costs 5 with 4 GB, need 2 GB. Use plan.|{"plan":"B"}
+hour|Turn 1:05 PM into 24-hour HH:MM under time.|{"time":"13:05"}
+fraction|Out of 20 slots 15 are occupied. Give remaining percentage as integer free_pct.|{"free_pct":25}
+weighted|Two units cost 4 each and one costs 7. Report average unit cost under average.|{"average":5}
+checkpoint|Steps numbered from 1. Last successful step is 6. Give restart step under resume.|{"resume":7}
+delimiter|Join tool path elements docs and guide with a slash in path.|{"path":"docs/guide"}
+case|Normalize region name eu-west to uppercase in region.|{"region":"EU-WEST"}
+increment|Task uses zero based indices. Convert fourth item to index.|{"index":3}
+flatten|Flatten two batches [1,2] and [2,3] preserving repeats under data.|{"data":[1,2,2,3]}
+partition|Separate results A passed and B failed into arrays pass and fail.|{"pass":["A"],"fail":["B"]}
+subtract|Requested resources a b c. Tool returned a c. Give unresolved identifiers under pending.|{"pending":["b"]}
+pagination|An empty next-cursor ends paging. Give the has_more flag for that case.|{"has_more":false}
+priority|Emergency work preempts routine work. Current job routine and new job emergency. Return preempt flag.|{"preempt":true}
+localize|Convert missing_file error code to words with spaces and lowercase in message.|{"message":"missing file"}
+minimize|Tool returns a full document but agent needs the third character of gamma. Return letter.|{"letter":"m"}
+padding|Format page number 6 to three digits as a string under page.|{"page":"006"}
+lookup|Table R maps to read and W maps to write. Resolve R under action.|{"action":"read"}
+mask|Report code ABCD hiding everything except final character with asterisks under masked.|{"masked":"***D"}
+adjacency|Tool graph edges p to q and p to r. List children of p in order under children.|{"children":["q","r"]}
+terminal|Job transitioned waiting to running to done. Give final state under state.|{"state":"done"}
+severity|Agent log shows info, warning and error. Give highest severity in level.|{"level":"error"}
+percent|Task progress moves from 20 percent to 45 percent. Report change in percentage points under delta.|{"delta":25}
+dimensions|Tool resized 800 by 600 image to half width and half height. Use w and h.|{"w":400,"h":300}
+casefold|An agent must compare labels Leaf and leaf ignoring case. Report equal boolean.|{"equal":true}
+budgettime|Budget 8 seconds. Calls require 5 then 4 seconds serially. Report fits.|{"fits":false}
+grant|Read permission only. Does granting it authorize changing a document? Use can_edit.|{"can_edit":false}
+min|Find earliest event among offsets 8,3,7. Return offset.|{"offset":3}
+repeat|Tool schedule runs twice daily for three days. Give runs.|{"runs":6}
+jsonpath|Write a JSON Pointer to first element of items under pointer.|{"pointer":"/items/0"}
+args|Make tool call resize using integer width 80 and height 60. Use name and arguments.|{"name":"resize","arguments":{"width":80,"height":60}}
+rpc|Give JSON-RPC success response for id 4 returning integer 12.|{"jsonrpc":"2.0","id":4,"result":12}
+dictionary|Invert the one-to-one map red to r and blue to b.|{"r":"red","b":"blue"}
+normalize|Remove leading and trailing spaces from tool label '  ready  ' in label.|{"label":"ready"}
+ordinal|Report rank of score 70 among 90,70,60 highest first using rank starting at one.|{"rank":2}
+format|Convert 2 hours to ISO duration under duration.|{"duration":"PT2H"}
+nest|Wrap job name lint inside an object named job using field name.|{"job":{"name":"lint"}}
+keyorder|Give object keys z,a,b in alphabetical order as array keys.|{"keys":["a","b","z"]}
+logical|Task needs either cache or network. Both absent. Return runnable.|{"runnable":false}
+windows|Agent compares report.txt and image.svg. Give the vector graphic filename under vector.|{"vector":"image.svg"}
+simultaneous|Edits target disjoint files and share no state. Report conflict boolean.|{"conflict":false}
+tally|A run reports 3 warnings and 1 error. Count non-error findings under warnings_only.|{"warnings_only":3}
+cost|Task budget 12 dollars and actual spend 15. Return signed balance.|{"balance":-3}
+product|Three input types and four output types. Give number of possible conversions under pairs.|{"pairs":12}
+round|Round observed latency 13.8 to nearest millisecond in ms.|{"ms":14}
+duration|A timer began at 10:50 and ended 11:05. Report total minutes.|{"minutes":15}
+cachekey|Tool keys are lowercased names plus hyphen and numeric version. Build key for Lint v2.|{"key":"lint-2"}
+cycleindex|Round robin workers A B C start at A. Give fifth assignment under worker.|{"worker":"B"}
+last|Keep most recent two events from oldest-first A B C D in recent.|{"recent":["C","D"]}

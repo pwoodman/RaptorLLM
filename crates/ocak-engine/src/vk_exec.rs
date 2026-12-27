@@ -560,6 +560,18 @@ impl Executor for VkExec {
             .collect()
     }
 
+    fn draft_memory(&self) -> crate::engine::profile::DraftMemory {
+        crate::engine::profile::DraftMemory {
+            verify_device_bytes: self.rec_snaps.as_ref().filter(|snaps| !snaps.is_empty()).map(|snaps| {
+                snaps
+                    .iter()
+                    .map(|(a, b)| a.device_size() + b.as_ref().map_or(0, Buffer::device_size))
+                    .sum()
+            }),
+            ..Default::default()
+        }
+    }
+
     fn allocation(&self) -> Option<crate::engine::Allocation> {
         let kv = if self.kv_gtt { 0 } else { self.kv.iter().map(Buffer::size).sum() };
         Some(crate::engine::Allocation {

@@ -579,14 +579,14 @@ pub(crate) async fn chat_completions(
         && (prompt.trim_end().ends_with("<think>") || prompt.trim_end().ends_with("<|channel>thought"));
     let started_in_think = (fam == ocak_tok::TemplateFamily::Xing && enable_thinking) || think_opened || jinja_opened;
     // Muse Glimmer & OpenAI Harmony (gpt-oss): the reply is a series of addressed/channel messages; a prompt ending in `<|message|>` already opened one.
-    let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
     let harmony_opened = (dialect == tools::ToolDialect::Harmony).then(|| prompt.trim_end().ends_with("<|message|>"));
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
-        tool_choice.prefill_for(dialect).unwrap_or_default()
+        tool_choice.prefill_reply(dialect, &mut prompt)
     } else {
         String::new()
     };
+    let muse_opened = (dialect == tools::ToolDialect::Atem).then(|| prompt.trim_end().ends_with("<|message|>"));
     // When a forced named Hermes tool has `strict: true`, constrain the arguments JSON with SchemaGrammar.
     let strict_schema = if !call_prefix.is_empty() && json_schema.is_none() {
         tools::strict_forced_schema(dialect, &tool_choice, &tool_defs)
@@ -609,7 +609,7 @@ pub(crate) async fn chat_completions(
     }
     let mut limit = req.max_completion_tokens.or(req.max_tokens).unwrap_or(usize::MAX);
     if req.protect_context {
-        let Some(tokens) = cached_token_count(entry.path.clone(), prompt.clone(), true).await else {
+        let Some(tokens) = st.input_count(&entry, prompt.clone(), true).await else {
             return oai_error(StatusCode::BAD_REQUEST, "Cannot check the prompt size for this model");
         };
         let extra: usize = images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
@@ -818,7 +818,7 @@ pub(crate) async fn chat_completions(
                             "prompt_tokens": gr.timings.prompt_n,
                             "completion_tokens": gr.timings.predicted_n,
                             "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n,
-                            "prompt_tokens_details": {
+                            "prompt_tokens_details": {"dropped_tokens":gr.timings.dropped_tokens,
                                 "cached_tokens": gr.timings.cache_n.min(gr.timings.prompt_n)
                             }
                         }
@@ -934,7 +934,7 @@ pub(crate) async fn chat_completions(
             "prompt_tokens": prompt_n,
             "completion_tokens": completion_n,
             "total_tokens": prompt_n + completion_n,
-            "prompt_tokens_details": {
+            "prompt_tokens_details": {"dropped_tokens":gr.timings.dropped_tokens,
                 "cached_tokens": gr.timings.cache_n.min(prompt_n)
             }
         },
@@ -945,6 +945,8 @@ pub(crate) async fn chat_completions(
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CompReq {
+    #[serde(default)]
+    pub(crate) protect_context: bool,
     pub(crate) model: String,
     /// A string, or a list whose first string is used (n > 1 prompts are not batched).
     pub(crate) prompt: Value,
@@ -990,10 +992,21 @@ pub(crate) async fn completions(
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     trace.ready(st.active_profile(|p| p.load_id));
+    let max_tokens = if req.protect_context {
+        let Some(n) = st.input_count(&entry, prompt.clone(), false).await else {
+            return oai_error(StatusCode::BAD_REQUEST, "Cannot count the complete input");
+        };
+        match protected_limit(st.max_ctx_of(&entry.id), n, req.max_tokens) {
+            Ok(n) => n,
+            Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
+        }
+    } else {
+        req.max_tokens
+    };
     let greq = GenRequest {
         prompt: prompt.into(),
         parse_special: false,
-        max_tokens: req.max_tokens,
+        max_tokens,
         // Plain completions keep their historical greedy default when no temperature is given.
         sampler: SamplerParams {
             seed: sampler_seed(req.seed),
@@ -1050,7 +1063,10 @@ pub(crate) async fn completions(
             match done_rx.await {
                 Ok(Ok(gr)) if gr.finish_reason != FinishReason::Cancelled => {
                     trace.finish(std::slice::from_ref(&gr), finish(gr.finish_reason));
-                    let _ = tx.send(Ok(Event::default().data(chunk("", Some(finish(gr.finish_reason)))))).await;
+                    let final_chunk = json!({"id":id,"object":"text_completion","created":created,"model":model_id,
+                        "choices":[{"index":0,"text":"","logprobs":null,"finish_reason":finish(gr.finish_reason)}],
+                        "timings":gr.timings});
+                    let _ = tx.send(Ok(Event::default().data(final_chunk.to_string()))).await;
                 }
                 other => {
                     if let Ok(Ok(gr)) = &other {
@@ -1094,7 +1110,7 @@ pub(crate) async fn completions(
                     "prompt_tokens": gr.timings.prompt_n,
                     "completion_tokens": gr.timings.predicted_n,
                     "total_tokens": gr.timings.prompt_n + gr.timings.predicted_n,
-                    "prompt_tokens_details": {
+                    "prompt_tokens_details": {"dropped_tokens":gr.timings.dropped_tokens,
                         "cached_tokens": gr.timings.cache_n.min(gr.timings.prompt_n)
                     }
                 },

@@ -18,7 +18,7 @@ layout(set = 0, binding = 1) coherent buffer State { uint state[]; };
 layout(set = 0, binding = 2) writeonly buffer SlotIds { uint slot_ids[]; };
 layout(set = 0, binding = 3) writeonly buffer Misses { uint misses[]; };
 // id_off: the call maps ids[id_off ..< id_off + n_used] and writes slot_ids at the same indices.
-layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; uint id_off; } pc;
+layout(push_constant) uniform PC { uint n_used; uint n_expert; uint n_slots; uint id_off; uint bonus; } pc;
 shared uint red_st[2][32];
 shared uint red_id[2][32];
 shared uint pending[128];
@@ -26,7 +26,7 @@ shared uint req_ids[128];
 shared uint touched[128];
 shared uint has_miss;
 shared uint has_dup;
-const uint LRFU_BONUS = 4u;
+
 const uint LRFU_MAX_BONUS = 16u;
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -52,7 +52,7 @@ void main() {
         uint t = state[tbl + my_e];
         if (t != 0u) {
             uint s = t - 1u;
-            touched[s] = 1u;
+            atomicOr(touched[s], 1u);
             slot_ids[pc.id_off + tid] = s;
         } else {
             pending[tid] = 1u;
@@ -61,11 +61,11 @@ void main() {
     }
     memoryBarrierShared();
     barrier();
-    // Single writer per touched slot: boost priority by LRFU_BONUS (capped at clk + LRFU_MAX_BONUS),
+    // Single writer per touched slot: boost priority by pc.bonus (capped at clk + LRFU_MAX_BONUS),
     // preventing one-shot rare experts from evicting frequently used ones while still aging out stale slots.
     uint my_stp = (tid < pc.n_slots) ? state[stp + tid] : 0xFFFFFFFFu;
     if (tid < pc.n_slots && touched[tid] != 0u) {
-        state[stp + tid] = min(max(my_stp, clk) + LRFU_BONUS, clk + LRFU_MAX_BONUS);
+        state[stp + tid] = min(max(my_stp, clk) + pc.bonus, clk + LRFU_MAX_BONUS);
         my_stp = 0xFFFFFFFFu;
     }
     uint nm = 0u;

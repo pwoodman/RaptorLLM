@@ -251,6 +251,24 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Seed an empty expert cache using the counts at the start of a grouped
+    /// prefill list. Follow with a barrier and a fill from the staged weights.
+    /// A populated cache produces an empty copy list. Decode counters are unchanged.
+    pub fn moe_cache_seed(&mut self, list: &Buffer, state: &Buffer, misses: &Buffer, experts: u32, slots: u32) {
+        assert!((1..=256).contains(&experts) && (1..=128).contains(&slots));
+        assert!(list.size() >= 4 * experts as u64);
+        assert!(state.size() >= 4 * (3 + experts + 2 * slots) as u64);
+        assert!(misses.size() >= 4 * (1 + 2 * slots) as u64);
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_cache_seed,
+            &[list.buf, state.buf, misses.buf],
+            bytemuck::cast_slice(&[experts, slots]),
+            1,
+            1,
+            1,
+        );
+    }
+
     /// Maps one layer use's routed `ids` to slots of that layer's expert cache (LRU, see moe_cache_resolve.comp
     /// for the `state` layout, which needs `1 + n_expert + 2 * n_slots + 2` u32s) and lists the misses in `misses`
     /// (`1 + 2 * n_used` u32s).
@@ -281,7 +299,16 @@ impl<'a> Recorder<'a> {
         n_slots: u32,
     ) {
         assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 128);
-        let pc = [n_used, n_expert, n_slots, id_off];
+        // Calibrate eviction without changing routing. Zero is strict LRU.
+        static BONUS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let bonus = *BONUS.get_or_init(|| {
+            std::env::var("OCAK_CACHE_BONUS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n| n <= 16)
+                .unwrap_or(4)
+        });
+        let pc = [n_used, n_expert, n_slots, id_off, bonus];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_cache_resolve,
             &[ids.buf, state.buf, slot_ids.buf, misses.buf],
@@ -305,16 +332,18 @@ impl<'a> Recorder<'a> {
         dn_vec4: u32,
         n_used: u32,
     ) {
-        const CHUNKS: u32 = 32;
-        let pc = [gu_vec4, dn_vec4, CHUNKS];
+        // One workgroup per 4 KiB until there is enough parallelism to
+        // saturate the link. Small slices no longer launch 32 groups per ID.
+        let chunks = gu_vec4.max(dn_vec4).div_ceil(256).clamp(1, 32);
+        let pc = [gu_vec4, dn_vec4, chunks];
         let mut saved = std::mem::take(&mut self.q8_cache);
         saved.retain(|e| e.0 != dst_gu.buf && e.0 != dst_dn.buf);
         self.dispatch_raw(
             &self.ctx.pipelines.moe_cache_fill,
             &[misses.buf, src_gu.buf, dst_gu.buf, src_dn.buf, dst_dn.buf],
             bytemuck::cast_slice(&pc),
+            chunks,
             n_used,
-            CHUNKS,
             1,
         );
         self.q8_cache = saved;

@@ -10,6 +10,7 @@ pub(super) struct SoloState {
     has_images: bool,
     cache_keys: Vec<u32>,
     pub(super) prompt_len: usize,
+    pub(super) dropped: usize,
     pub(super) cache_n: usize,
     pub(super) prefill_eval_n: usize,
     pub(super) prompt_ms: f64,
@@ -29,8 +30,10 @@ pub(super) struct SoloState {
     mtp_pos: usize,
     /// `None`: no hidden row to draft from yet, the first step runs without a draft.
     hidden: Option<Vec<f32>>,
+    pub(super) counts: DraftBreakdown,
     mtp_drafted: usize,
     mtp_accepted: usize,
+    drafting: profile::DraftProfile,
     use_dflash: bool,
     /// Turn-start or end-of-prompt snapshot for the next turn.
     pending_snap: Option<(Vec<u32>, Vec<u8>)>,
@@ -82,6 +85,73 @@ pub(super) const LOOKUP_MAX_DRAFTS_ADAPTIVE: usize = 7;
 /// Sliding-window executors allow up to seven lookup drafts plus the current input.
 const MAX_VERIFY_SPAN: usize = LOOKUP_MAX_DRAFTS_ADAPTIVE + 1;
 
+/// Report complete verification batches together, without formatting anything on the hot path.
+struct DecodeProgress {
+    started: Instant,
+    last: usize,
+    totals: [usize; 4],
+}
+impl DecodeProgress {
+    fn record(&mut self, total: usize, current: [usize; 4]) {
+        let n = total - self.last;
+        if n < 32 {
+            return;
+        }
+        let [proposed, accepted, lookups, hits] = std::array::from_fn(|i| current[i].saturating_sub(self.totals[i]));
+        let mut suffix = String::new();
+        for (label, good, all) in [("draft", accepted, proposed), ("lookup", hits, lookups)] {
+            if all > 0 {
+                suffix += &format!(" {label} {good}/{all} ({:.0}%)", 100. * good as f64 / all as f64);
+            }
+        }
+        eprintln!(
+            "[speed] decode: {:.1} tok/s (avg over last {n} tok, {total} total){suffix}",
+            n as f64 / self.started.elapsed().as_secs_f64()
+        );
+        self.totals = current;
+        self.last = total;
+        self.started = Instant::now();
+    }
+}
+
+/// Prefer a long exact match, then a learned proposal with measured headroom.
+/// None leaves the native head or the ordinary prompt lookup in control.
+fn choose_span(
+    tokens: &[u32],
+    prompt_len: usize,
+    room: usize,
+    block_rows: usize,
+    predict: impl FnOnce(usize) -> Option<Vec<u32>>,
+    cap: usize,
+) -> Option<(Vec<u32>, bool)> {
+    if block_rows > 0 {
+        if let Some(span) = crate::lookup::block_draft(tokens, prompt_len, block_rows.min(room)) {
+            return Some((span.to_vec(), false));
+        }
+    }
+    let n = cap.min(room.saturating_sub(1));
+    predict(n).map(|draft| (draft, true))
+}
+
+fn emit_token(
+    stop: &mut StopFilter,
+    text: &mut String,
+    token: u32,
+    piece: &str,
+    send: &mut impl FnMut(u32, &str) -> bool,
+) -> Option<FinishReason> {
+    let (visible, stopped) = stop.push(piece);
+    text.push_str(&visible);
+    let keep = send(token, &visible);
+    if stopped {
+        Some(FinishReason::Stop)
+    } else if !keep {
+        Some(FinishReason::Cancelled)
+    } else {
+        None
+    }
+}
+
 impl NativeEngine {
     /// Generates completion tokens with Radix KV prefix reuse and calls `on_chunk` for each decoded UTF-8 piece.
     /// Returning `false` from `on_chunk` cancels generation cleanly.
@@ -104,6 +174,19 @@ impl NativeEngine {
         res
     }
 
+    /// Paired measurements on the same loaded target. Pretokenized input must include any BOS.
+    /// Leave native speculation enabled in both arms and restore Drive even on generation errors.
+    pub fn benchmark_generation(&mut self, req: &GenRequest, ids: Option<&[u32]>, drive: bool) -> Result<GenResult, EngineError> {
+        self.clear_kv();
+        let _ = self.exec.set_rope_delta(0);
+        let saved = if drive { None } else { self.raptor.take() };
+        let result = self.generate_impl(req, ids, |_, _| true, None).map(|g| self.finished(g));
+        if !drive {
+            self.raptor = saved;
+        }
+        result
+    }
+
     /// `generate` that moves to a slot as soon as `yield_now` returns true (asked between tokens), so that a request
     /// arriving during a long answer does not wait for its end. Nothing is evaluated again and the output does not
     /// change. Only for models where `can_hand_over` is true; others, and image requests, run to the end.
@@ -112,7 +195,7 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         if !self.can_hand_over() || !req.images.is_empty() {
-            return self.generate(req, on_chunk).map(Generated::Done);
+            return self.generate(req, on_chunk).map(Box::new).map(Generated::Done);
         }
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
@@ -201,6 +284,7 @@ impl NativeEngine {
             has_images: false,
             cache_keys: Vec::new(),
             prompt_len: slot.prompt_len,
+            dropped: slot.dropped,
             cache_n: slot.cache_n,
             prefill_eval_n: slot.prefill_eval_n,
             prompt_ms: slot.prompt_ms,
@@ -219,8 +303,10 @@ impl NativeEngine {
             use_mtp,
             mtp_pos,
             hidden: None,
+            counts: slot.counts,
             mtp_drafted: slot.mtp_drafted,
             mtp_accepted: slot.mtp_accepted,
+            drafting: slot.drafting,
             use_dflash: false,
             pending_snap: slot.park_snap.take().flatten(),
         };
@@ -238,7 +324,7 @@ impl NativeEngine {
 
     pub(super) fn finished(&mut self, g: Generated) -> GenResult {
         match g {
-            Generated::Done(r) => r,
+            Generated::Done(r) => *r,
             Generated::Slot(s) => self.close_slot(*s),
         }
     }
@@ -282,58 +368,13 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str) -> bool,
     {
-        let mut tokens = match prompt_tokens {
-            Some(t) => t.to_vec(),
-            None => self.tokenizer.encode(&req.prompt, true, req.parse_special),
-        };
-        if tokens.is_empty() {
-            if let Some(b) = self.tokenizer.bos() {
-                tokens.push(b);
-            } else {
-                tokens.push(0);
-            }
-        }
-        self.check_tokens(&tokens)?;
-        if self.cfg.canvas.is_some() {
-            Self::check_canvas_request(req)?;
-        }
-        // Each image marker later expands to its patch tokens, so trim against the context left after them (the
-        // markers of dropped turns are not kept, but the expansion check below rejects a prompt that lost one).
-        let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
-        let trim_ctx = self.max_ctx.saturating_sub(image_extra).max(1);
-        // A canvas needs its whole length, however few tokens are wanted.
-        let reserve = trim_reserve(req.max_tokens, self.max_ctx).max(self.cfg.canvas.as_ref().map_or(0, |c| c.len));
-        let (mut tokens, dropped) = self.fit_prompt_tokens_smart(&tokens, reserve, trim_ctx);
-        if dropped > 0 {
-            eprintln!(
-                "ocak: prompt trimmed from {} to {} tokens (max_ctx {})",
-                dropped + tokens.len(),
-                tokens.len(),
-                trim_ctx
-            );
-        }
-        let spans = if req.images.is_empty() {
-            Vec::new()
-        } else {
-            self.expand_image_tokens(&mut tokens, &req.images)?
-        };
+        let PromptInput {
+            tokens,
+            spans,
+            cache_keys,
+            dropped,
+        } = self.prepare_prompt(req, prompt_tokens)?;
         let has_images = !spans.is_empty();
-        // Radix-cache keys: the pad tokens of an image are replaced by ids derived from the image content (above
-        // the vocabulary), so two prompts share KV pages only when their pictures are the same.
-        let cache_keys: Vec<u32> = if has_images {
-            self.image_cache_keys(&tokens, &spans, &req.images)
-        } else {
-            Vec::new()
-        };
-        if let Some(path) = self.kv_cache_path.clone() {
-            let keys = if has_images { &cache_keys } else { &tokens };
-            match self.load_kv_cache(&path, keys) {
-                Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
-                Ok(_) => {}
-                Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
-            }
-        }
-
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
         let (cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
@@ -368,6 +409,12 @@ impl NativeEngine {
             m.reset();
         }
         let _ = self.exec.take_layer_taps();
+        let mut drafting = profile::DraftProfile::default();
+        if std::env::var("RAPTOR_STEP_TRACE").is_ok_and(|v| v == "1") {
+            let mut trace = Box::<profile::DecodeTrace>::default();
+            trace.before_layers = self.exec.expert_cache_layers();
+            drafting.trace = Some(trace);
+        }
         let t_prefill = Instant::now();
         let prompt_len = tokens.len();
         if prompt_len > 0 {
@@ -386,6 +433,7 @@ impl NativeEngine {
             }
             self.linear_cached.clear();
             self.linear_snap = None;
+            self.linear_edit = None;
         }
         let mut mtp_pos = 0usize;
         if has_images {
@@ -395,6 +443,7 @@ impl NativeEngine {
                 Ok(Some((seg_start, rows))) if rows.len() == prompt_len - seg_start && prompt_len - seg_start >= 2 => {
                     let win_start = prompt_len.saturating_sub(256).max(seg_start);
                     let tail_rows = &rows[win_start - seg_start..];
+                    let warm_start = drafting.trace.as_ref().map(|_| Instant::now());
                     let n_rows = prompt_len - 1 - win_start;
                     if self.native_mtp {
                         if let Ok(n) = self
@@ -403,6 +452,9 @@ impl NativeEngine {
                         {
                             mtp_pos += n;
                         }
+                    }
+                    if let (Some(trace), Some(start)) = (&mut drafting.trace, warm_start) {
+                        trace.warmup_ms = start.elapsed().as_secs_f64() * 1000.;
                     }
                 }
                 Ok(_) => {}
@@ -424,6 +476,12 @@ impl NativeEngine {
             // Linear-state models without recurrent snapshots (Qwen4) keep one state per request, taken just before
             // the final assistant turn: the next chat turn re-renders that turn, but not the text before it.
             let linear_snap_at = self.linear_snap_point(&tokens, cache_n, has_images);
+            let edit_at = linear_snap_at
+                .filter(|_| self.cfg.arch == "qwen4exp")
+                .and_then(|k| prefix::edit_checkpoint(k, cache_n, self.exec.prefill_chunk_tokens()));
+            if let Some(k) = edit_at {
+                bounds.push(k);
+            }
             if let Some(k) = linear_snap_at {
                 bounds.push(k);
                 bounds.sort_unstable();
@@ -474,9 +532,16 @@ impl NativeEngine {
                     if snap_points.contains(&seg_end) {
                         self.store_snapshot(&tokens, seg_end);
                     }
-                    if linear_snap_at == Some(seg_end) {
+                    if linear_snap_at == Some(seg_end) || edit_at == Some(seg_end) {
                         match self.exec.export_linear_state() {
-                            Ok(b) => mid_snap = b.map(|b| (tokens[..seg_end].to_vec(), b)),
+                            Ok(b) => {
+                                let snap = b.map(|b| (tokens[..seg_end].to_vec(), b));
+                                if edit_at == Some(seg_end) {
+                                    self.linear_edit = snap;
+                                } else {
+                                    mid_snap = snap;
+                                }
+                            }
                             Err(e) => {
                                 self.pager.release(&pages);
                                 return Err(e);
@@ -487,6 +552,7 @@ impl NativeEngine {
                 seg_start = seg_end;
             }
             if collect_mtp && rows_ok && tail_rows.len() == prompt_len - win_start {
+                let warm_start = drafting.trace.as_ref().map(|_| Instant::now());
                 let n_rows = prompt_len - 1 - win_start;
                 if let Some(m) = self.mtp.as_mut() {
                     if let Ok(n) = m.warmup_kv_batch(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos) {
@@ -499,6 +565,9 @@ impl NativeEngine {
                     {
                         mtp_pos += n;
                     }
+                }
+                if let (Some(trace), Some(start)) = (&mut drafting.trace, warm_start) {
+                    trace.warmup_ms = start.elapsed().as_secs_f64() * 1000.;
                 }
             }
         }
@@ -544,6 +613,9 @@ impl NativeEngine {
         #[cfg(not(feature = "vulkan"))]
         let use_dflash = false;
         let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        if let Some(trace) = &mut drafting.trace {
+            trace.prefill_layers = self.exec.expert_cache_layers();
+        }
         let prefill_eval_n = prompt_len - cache_n;
         if Self::live_stats_enabled() {
             let secs = prompt_ms / 1000.0;
@@ -591,6 +663,7 @@ impl NativeEngine {
             has_images,
             cache_keys,
             prompt_len,
+            dropped,
             cache_n,
             prefill_eval_n,
             prompt_ms,
@@ -609,13 +682,15 @@ impl NativeEngine {
             use_mtp,
             mtp_pos,
             hidden: Some(hidden),
+            counts: Default::default(),
             mtp_drafted: 0,
             mtp_accepted: 0,
+            drafting,
             use_dflash,
             pending_snap,
         };
         if self.cfg.canvas.is_some() {
-            return self.decode_canvas(req, st, on_chunk).map(Generated::Done);
+            return self.decode_canvas(req, st, on_chunk).map(Box::new).map(Generated::Done);
         }
         self.decode_solo(req, st, on_chunk, yield_now)
     }
@@ -638,6 +713,7 @@ impl NativeEngine {
             has_images,
             cache_keys,
             prompt_len,
+            dropped,
             cache_n,
             prefill_eval_n,
             prompt_ms,
@@ -656,8 +732,10 @@ impl NativeEngine {
             use_mtp,
             mut mtp_pos,
             hidden,
+            mut counts,
             mut mtp_drafted,
             mut mtp_accepted,
+            mut drafting,
             mut use_dflash,
             pending_snap,
         } = st;
@@ -669,14 +747,11 @@ impl NativeEngine {
         if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
             df.gate.new_turn();
         }
-        let live_stats = Self::live_stats_enabled();
-        let mut stat_t0 = Instant::now();
-        let mut stat_n = 0usize;
-        let mut stat_total = 0usize;
-        let mut stat_drafted0 = mtp_drafted;
-        let mut stat_accepted0 = mtp_accepted;
-        let mut stat_lookup_d0 = 0usize;
-        let mut stat_lookup_a0 = 0usize;
+        let mut progress = Self::live_stats_enabled().then(|| DecodeProgress {
+            started: Instant::now(),
+            last: gen_tokens.len(),
+            totals: [mtp_drafted, mtp_accepted, 0, 0],
+        });
         let mut finish = FinishReason::Length;
         // Set when the recurrent state ran past the kept tokens and could not be rolled back (an early exit right
         // after a verify): the end state then must not be offered for in-place reuse.
@@ -735,6 +810,8 @@ impl NativeEngine {
         let mut block_retry = 0;
         // Keep the existing sampler, grammar, external drafter and image contracts.
         // The recurrent checkpoint path can only return argmax rows.
+        let route = self.raptor.as_ref().and_then(|d| d.route(&req.prompt, &self.tokenizer));
+        let constrained = route.is_some() && json_g.is_some();
         let mut drive_cap = if self.raptor.is_some()
             && self.prompt_lookup
             && !has_images
@@ -742,27 +819,52 @@ impl NativeEngine {
             && !use_dflash
             && !use_self
             && req.logprobs.is_none()
-            && !req.json_mode
+            && (!req.json_mode || constrained)
             && req.thinking.is_none()
-            && json_g.is_none()
             && think_gov.is_none()
         {
-            let rows = if verify_greedy && self.cfg.arch == "qwen4exp" {
-                block_rows
-            } else {
-                0
-            };
-            self.verify_cap.max(rows.saturating_sub(1)).min(5)
+            self.verify_cap.min(5)
         } else {
             0
         };
         let (mut drive_wait, mut drive_misses) = (0usize, 0u32);
+        let mut drive_gate = crate::draft_gate::DraftGate::default();
+        drive_gate.new_turn();
         let (mut drive_proposed, mut drive_kept) = (0usize, 0usize);
         // Drafts also where plain steps are faster (to compare the two).
         let self_always = ["OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT"]
             .iter()
             .any(|k| std::env::var(k).is_ok_and(|v| v == "always"));
         let lookup_cap = self.draft_cap.min(self.verify_cap);
+        // Experiments are bounded by the already reserved verifier. Never allocate
+        // more snapshots or activate a source that the request disabled.
+        let fixed = crate::draft_gate::fixed_depth()
+            .filter(|_| self.native_mtp && use_mtp && verify_greedy && !has_images)
+            .map(|k| k.min(n_drafts));
+        let ranked = use_lookup
+            && self.prompt_lookup
+            && !has_images
+            && verify_greedy
+            && !use_self
+            && !use_draft
+            && !use_dflash
+            && std::env::var("RAPTOR_RANKED_LOOKUP").is_ok_and(|s| s == "1");
+        let mut suffix = None;
+        let auto = crate::draft_gate::automatic()
+            && (use_mtp || use_lookup)
+            && fixed.is_none()
+            && !has_images
+            && !use_draft
+            && !use_dflash
+            && !use_self
+            && !constrained
+            && block_rows == 0
+            && !ranked
+            && (self.native_mtp || self.mtp.is_none());
+        let mut native_cost = crate::draft_gate::DepthGate::default();
+        let mut lookup_cost = crate::draft_gate::DepthGate::default();
+        let mut drive_cost = crate::draft_gate::DepthGate::default();
+        let mut previous: Option<(Instant, DraftBreakdown)> = None;
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         self.lookup_gate.new_turn();
         self.self_gate.new_turn();
@@ -774,6 +876,36 @@ impl NativeEngine {
         let mut yield_now = yield_now;
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
+            if let Some(trace) = &mut drafting.trace {
+                trace.finish(counts, false);
+            }
+            // A completed nonterminal step advanced one anchor plus its emitted prefix.
+            // Measure only once, after all rollback and catch-up work.
+            if let Some((started, before)) = previous.take() {
+                let secs = started.elapsed().as_secs_f64();
+                if counts.native.proposed > before.native.proposed {
+                    let emitted = counts.native.emitted - before.native.emitted;
+                    native_cost.observe(counts.native.proposed - before.native.proposed, emitted, secs);
+                    // The competing path for a pack is native prediction when available.
+                    drive_cost.observe(0, 0, secs / (1 + emitted) as f64);
+                } else if counts.lookup.proposed > before.lookup.proposed {
+                    lookup_cost.observe(
+                        counts.lookup.proposed - before.lookup.proposed,
+                        counts.lookup.emitted - before.lookup.emitted,
+                        secs,
+                    );
+                } else if counts.drive.proposed > before.drive.proposed {
+                    drive_cost.observe(
+                        counts.drive.proposed - before.drive.proposed,
+                        counts.drive.emitted - before.drive.emitted,
+                        secs,
+                    );
+                } else if counts.other.proposed == before.other.proposed {
+                    native_cost.observe(0, 0, secs);
+                    lookup_cost.observe(0, 0, secs);
+                    drive_cost.observe(0, 0, secs);
+                }
+            }
             // Not before the first token: the request that waits would only delay it.
             if !gen_tokens.is_empty() && yield_now.is_some_and(|y| y()) {
                 if !self.cfg.is_hybrid {
@@ -831,46 +963,16 @@ impl NativeEngine {
             }
             let piece = detok.push(bytes);
             first_token_at.get_or_insert_with(Instant::now);
+            if let Some(trace) = &mut drafting.trace {
+                trace.emitted_target();
+            }
             gen_tokens.push(next_tok);
-            stat_n += 1;
-            stat_total += 1;
-            if live_stats && stat_n >= 32 {
-                let el = stat_t0.elapsed().as_secs_f64();
-                let dd = mtp_drafted.saturating_sub(stat_drafted0);
-                let da = mtp_accepted.saturating_sub(stat_accepted0);
-                stat_drafted0 = mtp_drafted;
-                stat_accepted0 = mtp_accepted;
-                let mut suf = String::new();
-                if dd > 0 {
-                    suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
-                }
-                let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
-                let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
-                stat_lookup_d0 = lk_total_drafted;
-                stat_lookup_a0 = lk_total_accepted;
-                if ld > 0 {
-                    suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
-                }
-                eprintln!(
-                    "[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}",
-                    stat_n as f64 / el,
-                    stat_n,
-                    stat_total,
-                    suf
-                );
-                stat_t0 = Instant::now();
-                stat_n = 0;
+            if let Some(progress) = &mut progress {
+                progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
             }
             tokens.push(next_tok);
-            let (emit, stopped) = stopf.push(&piece);
-            full_text.push_str(&emit);
-            if stopped {
-                let _ = on_chunk(next_tok, &emit);
-                finish = FinishReason::Stop;
-                break;
-            }
-            if !on_chunk(next_tok, &emit) {
-                finish = FinishReason::Cancelled;
+            if let Some(reason) = emit_token(&mut stopf, &mut full_text, next_tok, &piece, &mut on_chunk) {
+                finish = reason;
                 break;
             }
             if gen_tokens.len() >= req.max_tokens {
@@ -920,6 +1022,7 @@ impl NativeEngine {
                 }
                 logits_buf.copy_from_slice(self.exec.logits());
                 eval_len = shifted.len();
+                suffix = None;
                 tokens = shifted;
                 continue 'gen;
             }
@@ -932,19 +1035,26 @@ impl NativeEngine {
             // with a periodic probe to notice when acceptance recovers.
             mtp_step += 1;
             let ema_thresh = if self.native_mtp { 0.65 } else { 0.5 };
-            let want = if chain_ema >= ema_thresh || mtp_step % 16 == 0 {
-                n_drafts
-            } else {
-                1
-            };
-            let nd = want
-                .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
+            let t_step = Instant::now();
+            if auto {
+                previous = Some((t_step, counts));
+            }
+            let room = req
+                .max_tokens
+                .saturating_sub(gen_tokens.len() + 1)
                 .min(self.max_ctx.saturating_sub(tokens.len() + 1));
+            let fallback = fixed.unwrap_or_else(|| crate::draft_gate::chain_depth(n_drafts, chain_ema, ema_thresh, mtp_step));
+            let window = if auto && self.native_mtp { self.exec.expert_window() } else { None };
+            let limit = crate::draft_gate::safe_depth(n_drafts.min(room), window);
+            let nd = if auto && self.native_mtp && use_mtp && !no_hidden && room >= 3 && req.max_tokens >= 16 {
+                native_cost.choose(limit, fallback, pos, true)
+            } else {
+                fallback.min(limit)
+            };
             // A first draft already written to the drafter KV by the multi-draft path when that path
             // falls through (chain or verify unavailable): the 2-token path reuses it instead of
             // drafting the same pair again at the next slot.
             let mut pre_draft: Option<u32> = None;
-            let t_step = Instant::now();
             // Drafting with DFlash only while it is faster than going without (`DraftGate`).
             #[cfg(feature = "vulkan")]
             let dflash_now = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
@@ -963,27 +1073,103 @@ impl NativeEngine {
                 }
             };
             let mtp_now = use_mtp && !std::mem::take(&mut no_hidden);
-            let block = if block_rows > 0 && gen_tokens.len() >= block_retry && (mtp_now || use_lookup) {
-                let rows = block_rows.min(req.max_tokens - gen_tokens.len()).min(self.max_ctx - tokens.len());
-                crate::lookup::block_draft(&tokens, prompt_len, rows)
+            let mut decision = drafting.trace.as_mut().and_then(|trace| trace.begin(t_step, tokens.len(), counts));
+            if let Some(d) = &mut decision {
+                if mtp_now && nd > 0 {
+                    d.eligible.push(if self.native_mtp { "native" } else { "other" });
+                    d.requested = nd;
+                    d.reason = "unavailable";
+                } else if use_mtp {
+                    d.reason = if !mtp_now {
+                        "no_hidden"
+                    } else if room == 0 {
+                        "budget"
+                    } else if limit == 0 {
+                        "expert_cache"
+                    } else {
+                        "cost_gate"
+                    };
+                }
+                if lookup_now {
+                    d.eligible.push(if use_draft || drafter_now { "other" } else { "lookup" });
+                } else if use_lookup {
+                    d.reason = "cooldown";
+                }
+            }
+            let mut span = if (mtp_now || use_lookup || constrained) && (block_rows > 0 || drive_cap >= 2) {
+                let room = (req.max_tokens - gen_tokens.len()).min(self.max_ctx - tokens.len());
+                let rows = if gen_tokens.len() >= block_retry { block_rows } else { 0 };
+                let drive = self
+                    .raptor
+                    .as_ref()
+                    .filter(|_| drive_cap >= 2 && gen_tokens.len() >= drive_wait && drive_gate.draft_now());
+                if let Some(d) = &mut decision {
+                    if rows >= 64 && room >= 64 && !d.eligible.contains(&"lookup") {
+                        d.eligible.push("lookup");
+                    }
+                    if drive.is_some() && room > 1 {
+                        d.eligible.push("drive");
+                    }
+                }
+                choose_span(
+                    &tokens,
+                    prompt_len,
+                    room,
+                    rows,
+                    |cap| {
+                        let d = drive?;
+                        let native = mtp_now.then_some((counts.native.accepted, counts.native.proposed));
+                        let Some(route) = &route else {
+                            return d.propose(&tokens, cap, native);
+                        };
+                        if cap == 0 || native.is_some_and(|(hits, trials)| trials < 4 || hits * 4 >= trials * 3) {
+                            return None;
+                        }
+                        let mut ids = d.predict(&tokens, route, cap, &self.tokenizer)?;
+                        if let Some(g) = &json_g {
+                            ids.truncate(g.valid_prefix(&self.tokenizer, &ids));
+                        }
+                        (!ids.is_empty()).then_some(ids)
+                    },
+                    drive_cap,
+                )
             } else {
                 None
             };
-            let prediction = if drive_cap >= 2 && block.is_none() && gen_tokens.len() >= drive_wait && (mtp_now || use_lookup) {
-                let cap = drive_cap.min(req.max_tokens - gen_tokens.len()).min(self.max_ctx - tokens.len());
-                self.raptor.as_ref().and_then(|d| d.propose(&tokens, cap))
-            } else {
-                None
-            };
-            let from_drive = prediction.is_some();
-            let wide = block.is_some() || from_drive;
+            if auto {
+                if let Some((ids, true)) = &mut span {
+                    let cap = crate::draft_gate::safe_depth(ids.len(), window);
+                    ids.truncate(drive_cost.choose(cap, cap, pos, false));
+                    if ids.is_empty() {
+                        span = None;
+                    }
+                }
+            }
+            if let Some(d) = &mut decision {
+                if block_rows > 0 || drive_cap >= 2 {
+                    d.lookup_ms = t_step.elapsed().as_secs_f64() * 1000.;
+                }
+                if let Some((ids, drive)) = &span {
+                    d.requested = if *drive {
+                        drive_cap.min(
+                            (req.max_tokens - gen_tokens.len())
+                                .min(self.max_ctx - tokens.len())
+                                .saturating_sub(1),
+                        )
+                    } else {
+                        ids.len()
+                    };
+                }
+            }
+            let from_drive = matches!(span, Some((_, true)));
+            let wide = span.is_some();
             let lookup_now = lookup_now || wide;
             if (mtp_now && nd >= 2) || lookup_now {
                 let t0 = Instant::now();
-                let mut drafts: Vec<u32> = Vec::with_capacity(nd);
+                let mut drafts: Vec<u32> = if lookup_now { Vec::new() } else { Vec::with_capacity(nd) };
                 let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
-                if let Some(span) = block.or(prediction.as_deref()) {
-                    drafts.extend_from_slice(span);
+                if let Some((proposal, _)) = span {
+                    drafts = proposal;
                     // Flush pending MTP pairs and record the current pair before switching to lookup.
                     if mtp_now && self.dr_draft(&hidden_buf, next_tok, mtp_pos).is_some() {
                         mtp_pos += 1;
@@ -1031,19 +1217,57 @@ impl NativeEngine {
                     if !drafter_now {
                         drafts = match self.draft.as_mut() {
                             Some(d) => d.draft_tokens(&tokens, k),
-                            None => match lookup_draft(&tokens, k) {
-                                (d, len) if self.lookup_gate.worth(len) => d,
-                                _ => Vec::new(),
-                            },
+                            None => {
+                                let (mut ids, len) = if ranked && k > 0 {
+                                    suffix.get_or_insert_with(crate::lookup::SuffixIndex::new).propose(&tokens, k)
+                                } else {
+                                    lookup_draft(&tokens, k)
+                                };
+                                let mut worth = self.lookup_gate.worth(len);
+                                if auto && worth && !ids.is_empty() {
+                                    let keep = lookup_cost.choose(ids.len(), ids.len(), pos, false);
+                                    worth = keep > 0;
+                                    if worth {
+                                        ids.truncate(keep);
+                                    }
+                                }
+                                if let Some(d) = &mut decision {
+                                    d.requested = k;
+                                    d.lookup_ms += t0.elapsed().as_secs_f64() * 1000.;
+                                    d.reason = if k == 0 {
+                                        "budget"
+                                    } else if ids.is_empty() {
+                                        "no_match"
+                                    } else if !worth {
+                                        "cost_gate"
+                                    } else {
+                                        "unavailable"
+                                    };
+                                }
+                                if worth {
+                                    ids
+                                } else {
+                                    Vec::new()
+                                }
+                            }
                         };
                     }
                 } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
                     mtp_pos += 1;
                     drafts.push(d);
+                    if let Some(event) = &mut decision {
+                        event.position_ms.push(t0.elapsed().as_secs_f64() * 1000.);
+                    }
                     while drafts.len() < nd {
+                        let start = decision.as_ref().map(|_| Instant::now());
                         // Speculative drafter KV slot (overwritten by the true pair if accepted).
                         match self.dr_chain(*drafts.last().unwrap(), mtp_pos + drafts.len() - 1) {
-                            Some(d) => drafts.push(d),
+                            Some(d) => {
+                                if let (Some(event), Some(start)) = (&mut decision, start) {
+                                    event.position_ms.push(start.elapsed().as_secs_f64() * 1000.);
+                                }
+                                drafts.push(d)
+                            }
                             None => break,
                         }
                     }
@@ -1072,19 +1296,50 @@ impl NativeEngine {
                             .map(|o| o.map(|(ls, hs)| (Vec::new(), ls, hs)))
                     };
                     match res {
-                        Ok(Some((v, mut ls, hs))) => {
-                            ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
+                        Ok(Some((v, mut ls, mut hs))) => {
+                            let source = if from_drive {
+                                &mut counts.drive
+                            } else if wide || (lookup_now && !drafter_now && !use_draft) {
+                                &mut counts.lookup
+                            } else {
+                                counts.mtp(!lookup_now && self.native_mtp)
+                            };
+                            ms_v2 += source.verified(nd, t2);
+                            let profile_source = if from_drive {
+                                &mut drafting.drive
+                            } else if wide {
+                                &mut drafting.lookup
+                            } else if !lookup_now {
+                                &mut drafting.mtp
+                            } else if self_now {
+                                &mut drafting.self_draft
+                            } else if dflash_now {
+                                &mut drafting.dflash
+                            } else if use_draft {
+                                &mut drafting.model
+                            } else {
+                                &mut drafting.lookup
+                            };
+                            let mut step = profile_source.verified(t_step, t2, nd);
                             mtp_drafted += nd;
                             if from_drive {
                                 drive_proposed += nd;
                                 self.raptor.as_mut().unwrap().stats.proposed += nd as u64;
                             }
-                            if lookup_now {
+                            if lookup_now && !from_drive && !drafter_now && !use_draft {
                                 lk_total_drafted += nd;
                             }
                             let mut acc = 0usize;
                             // Token chosen at position acc (argmax, rejection-sampled against DFlash Q, or target sample).
-                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> (u32, bool) {
+                            let pick = |ls: &mut Vec<Vec<f32>>,
+                                        i: usize,
+                                        sampler: &mut crate::sampler::Sampler,
+                                        gate: Option<&JsonGate>,
+                                        verification_tok: &Tokenizer|
+                             -> (u32, bool) {
+                                if let Some(g) = gate {
+                                    g.mask_logits(verification_tok, &mut ls[i]);
+                                }
                                 if verify_greedy {
                                     (v[i], v[i] == drafts[i])
                                 } else if i < draft_dists.len() {
@@ -1094,13 +1349,14 @@ impl NativeEngine {
                                     (tok, tok == drafts[i])
                                 }
                             };
-                            let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler);
+                            let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler, json_g.as_ref(), &self.tokenizer);
                             while acc < nd && accepted {
                                 if acc >= 1 && !wide {
                                     chain_ema = 0.9 * chain_ema + 0.1;
                                 }
                                 let dt = drafts[acc];
                                 mtp_accepted += 1;
+                                source.accepted += 1;
                                 if from_drive {
                                     drive_kept += 1;
                                     self.raptor.as_mut().unwrap().stats.accepted += 1;
@@ -1108,59 +1364,34 @@ impl NativeEngine {
                                 eval_len = pos + 2 + acc;
                                 if self.tokenizer.is_eog(dt) {
                                     // The verify ran the EOG (row acc + 1) but it is not kept: back to row acc.
+                                    let restore = Instant::now();
                                     linear_dirty |= !self.rollback_verify(acc);
+                                    source.restored(restore);
                                     finish = FinishReason::Stop;
                                     break 'gen;
                                 }
                                 sampler.accept(dt);
                                 let b2 = self.tokenizer.token_bytes_ref(dt);
+                                if let Some(g) = &mut json_g {
+                                    g.observe(dt, b2);
+                                }
                                 let p2 = detok.push(b2);
+                                step.accept();
                                 gen_tokens.push(dt);
-                                stat_n += 1;
-                                stat_total += 1;
-                                // Report a completed block together, including its verification time.
-                                if live_stats && !wide && stat_n >= 32 {
-                                    let el = stat_t0.elapsed().as_secs_f64();
-                                    let dd = mtp_drafted.saturating_sub(stat_drafted0);
-                                    let da = mtp_accepted.saturating_sub(stat_accepted0);
-                                    stat_drafted0 = mtp_drafted;
-                                    stat_accepted0 = mtp_accepted;
-                                    let mut suf = String::new();
-                                    if dd > 0 {
-                                        suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
+                                source.emitted += 1;
+                                if !wide {
+                                    if let Some(progress) = &mut progress {
+                                        progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
                                     }
-                                    let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
-                                    let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
-                                    stat_lookup_d0 = lk_total_drafted;
-                                    stat_lookup_a0 = lk_total_accepted;
-                                    if ld > 0 {
-                                        suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
-                                    }
-                                    eprintln!(
-                                        "[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}",
-                                        stat_n as f64 / el,
-                                        stat_n,
-                                        stat_total,
-                                        suf
-                                    );
-                                    stat_t0 = Instant::now();
-                                    stat_n = 0;
                                 }
                                 tokens.push(dt);
-                                let (emit, stopped) = stopf.push(&p2);
-                                full_text.push_str(&emit);
-                                let early = if stopped {
-                                    let _ = on_chunk(dt, &emit);
-                                    Some(FinishReason::Stop)
-                                } else if !on_chunk(dt, &emit) {
-                                    Some(FinishReason::Cancelled)
-                                } else {
-                                    None
-                                };
+                                let early = emit_token(&mut stopf, &mut full_text, dt, &p2, &mut on_chunk);
                                 if let Some(f) = early {
                                     // Rows after this draft (acc + 1) were verified but are not kept.
                                     if acc + 1 < nd {
+                                        let restore = Instant::now();
                                         linear_dirty |= !self.rollback_verify(acc + 1);
+                                        source.restored(restore);
                                     }
                                     finish = f;
                                     break 'gen;
@@ -1170,11 +1401,13 @@ impl NativeEngine {
                                 }
                                 acc += 1;
                                 if acc < nd {
-                                    (chosen, accepted) = pick(&mut ls, acc, &mut sampler);
+                                    (chosen, accepted) = pick(&mut ls, acc, &mut sampler, json_g.as_ref(), &self.tokenizer);
                                 }
                             }
                             if lookup_now {
-                                lk_total_accepted += acc;
+                                if !from_drive && !drafter_now && !use_draft {
+                                    lk_total_accepted += acc;
+                                }
                                 if from_drive {
                                     // Bad matches cost more on MoE because rejection may need replay.
                                     if acc * 2 < nd {
@@ -1254,7 +1487,7 @@ impl NativeEngine {
                                     self.pager.release(&pages);
                                     return Err(e);
                                 }
-                                ms_rej += t3.elapsed().as_secs_f64() * 1000.0;
+                                ms_rej += source.restored(t3);
                             }
                             if wide && mtp_now && mtp_fill_gaps && acc > 0 {
                                 if let Ok(n) = self.exec.mtp_warm(&hs[..acc], &drafts[..acc], mtp_pos) {
@@ -1267,9 +1500,15 @@ impl NativeEngine {
                                 forced_tok = Some(if acc < nd { chosen } else { v[nd] });
                             } else {
                                 // Sampled, all drafts accepted: sample the last row next iteration.
-                                logits_buf.copy_from_slice(&ls[nd]);
+                                logits_buf = std::mem::take(&mut ls[nd]);
                             }
-                            hidden_buf = hs[acc].clone();
+                            hidden_buf = std::mem::take(&mut hs[acc]);
+                            // Include rejection, restore and MTP catch-up in the price of a pack step.
+                            if from_drive {
+                                drive_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                            } else {
+                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                            }
                             if lookup_now && !wide && !drafter_now && !use_draft {
                                 self.lookup_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
                             }
@@ -1292,7 +1531,7 @@ impl NativeEngine {
                 }
             }
             // Real 2-token batched speculative MTP verify when greedy + MTP drafter available
-            if mtp_now && gen_tokens.len() + 1 < req.max_tokens && tokens.len() + 1 < self.max_ctx {
+            if mtp_now && nd > 0 {
                 let t0 = Instant::now();
                 let draft_tok = pre_draft.or_else(|| {
                     let dt = self.dr_draft(&hidden_buf, next_tok, mtp_pos)?;
@@ -1301,7 +1540,12 @@ impl NativeEngine {
                 });
                 ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
                 if let Some(dt) = draft_tok {
-                    mtp_drafted += 1;
+                    if let Some(d) = &mut decision {
+                        if pre_draft.is_none() {
+                            d.position_ms.push(t0.elapsed().as_secs_f64() * 1000.);
+                        }
+                    }
+                    let source = counts.mtp(self.native_mtp);
                     if let Err(e) = ensure_page(&mut self.pager, &mut pages, pos + 1) {
                         self.pager.release(&pages);
                         return Err(e);
@@ -1311,59 +1555,33 @@ impl NativeEngine {
                     if verify_greedy {
                         match self.exec.forward_verify2_argmax([next_tok, dt], pos, &pages) {
                             Ok(Some(([v1, v2], [h0, h1]))) => {
-                                ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
+                                mtp_drafted += 1;
+                                ms_v2 += source.verified(1, t2);
+                                let mut step = drafting.mtp.verified(t_step, t2, 1);
                                 if v1 == dt {
                                     mtp_accepted += 1;
+                                    source.accepted += 1;
                                     eval_len = pos + 2;
                                     if self.tokenizer.is_eog(dt) {
                                         // The verify ran the EOG but it is not kept: back to the state after next_tok.
+                                        let restore = Instant::now();
                                         linear_dirty |= !self.rollback_verify(0);
+                                        source.restored(restore);
                                         finish = FinishReason::Stop;
                                         break;
                                     }
                                     sampler.accept(dt);
                                     let b2 = self.tokenizer.token_bytes_ref(dt);
                                     let p2 = detok.push(b2);
+                                    step.accept();
                                     gen_tokens.push(dt);
-                                    stat_n += 1;
-                                    stat_total += 1;
-                                    if live_stats && stat_n >= 32 {
-                                        let el = stat_t0.elapsed().as_secs_f64();
-                                        let dd = mtp_drafted.saturating_sub(stat_drafted0);
-                                        let da = mtp_accepted.saturating_sub(stat_accepted0);
-                                        stat_drafted0 = mtp_drafted;
-                                        stat_accepted0 = mtp_accepted;
-                                        let mut suf = String::new();
-                                        if dd > 0 {
-                                            suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
-                                        }
-                                        let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
-                                        let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
-                                        stat_lookup_d0 = lk_total_drafted;
-                                        stat_lookup_a0 = lk_total_accepted;
-                                        if ld > 0 {
-                                            suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
-                                        }
-                                        eprintln!(
-                                            "[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}",
-                                            stat_n as f64 / el,
-                                            stat_n,
-                                            stat_total,
-                                            suf
-                                        );
-                                        stat_t0 = Instant::now();
-                                        stat_n = 0;
+                                    source.emitted += 1;
+                                    if let Some(progress) = &mut progress {
+                                        progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
                                     }
                                     tokens.push(dt);
-                                    let (emit, stopped) = stopf.push(&p2);
-                                    full_text.push_str(&emit);
-                                    if stopped {
-                                        let _ = on_chunk(dt, &emit);
-                                        finish = FinishReason::Stop;
-                                        break;
-                                    }
-                                    if !on_chunk(dt, &emit) {
-                                        finish = FinishReason::Cancelled;
+                                    if let Some(reason) = emit_token(&mut stopf, &mut full_text, dt, &p2, &mut on_chunk) {
+                                        finish = reason;
                                         break;
                                     }
                                     forced_tok = Some(v2);
@@ -1380,10 +1598,11 @@ impl NativeEngine {
                                         self.pager.release(&pages);
                                         return Err(e);
                                     }
-                                    ms_rej += t3.elapsed().as_secs_f64() * 1000.0;
+                                    ms_rej += source.restored(t3);
                                     forced_tok = Some(v1);
                                     hidden_buf = h0;
                                 }
+                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 1 + usize::from(v1 == dt));
                                 continue;
                             }
                             Ok(None) => {}
@@ -1395,60 +1614,34 @@ impl NativeEngine {
                     }
                     match self.exec.forward_verify2([next_tok, dt], pos, &pages) {
                         Ok(Some(([mut l0, l1], [h0, h1]))) => {
-                            ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
+                            mtp_drafted += 1;
+                            ms_v2 += source.verified(1, t2);
+                            let mut step = drafting.mtp.verified(t_step, t2, 1);
                             let v1 = sampler.sample(&mut l0);
                             if v1 == dt {
                                 // ACCEPTED! Emit draft token immediately and carry forward (l1, h1)!
                                 mtp_accepted += 1;
+                                source.accepted += 1;
                                 eval_len = pos + 2;
                                 if self.tokenizer.is_eog(dt) {
+                                    let restore = Instant::now();
                                     linear_dirty |= !self.rollback_verify(0);
+                                    source.restored(restore);
                                     finish = FinishReason::Stop;
                                     break;
                                 }
                                 sampler.accept(dt);
                                 let b2 = self.tokenizer.token_bytes_ref(dt);
                                 let p2 = detok.push(b2);
+                                step.accept();
                                 gen_tokens.push(dt);
-                                stat_n += 1;
-                                stat_total += 1;
-                                if live_stats && stat_n >= 32 {
-                                    let el = stat_t0.elapsed().as_secs_f64();
-                                    let dd = mtp_drafted.saturating_sub(stat_drafted0);
-                                    let da = mtp_accepted.saturating_sub(stat_accepted0);
-                                    stat_drafted0 = mtp_drafted;
-                                    stat_accepted0 = mtp_accepted;
-                                    let mut suf = String::new();
-                                    if dd > 0 {
-                                        suf += &format!(" draft {}/{} ({:.0}%)", da, dd, 100.0 * da as f64 / dd as f64);
-                                    }
-                                    let ld = lk_total_drafted.saturating_sub(stat_lookup_d0);
-                                    let la = lk_total_accepted.saturating_sub(stat_lookup_a0);
-                                    stat_lookup_d0 = lk_total_drafted;
-                                    stat_lookup_a0 = lk_total_accepted;
-                                    if ld > 0 {
-                                        suf += &format!(" lookup {}/{} ({:.0}%)", la, ld, 100.0 * la as f64 / ld as f64);
-                                    }
-                                    eprintln!(
-                                        "[speed] decode: {:.1} tok/s (avg over last {} tok, {} total){}",
-                                        stat_n as f64 / el,
-                                        stat_n,
-                                        stat_total,
-                                        suf
-                                    );
-                                    stat_t0 = Instant::now();
-                                    stat_n = 0;
+                                source.emitted += 1;
+                                if let Some(progress) = &mut progress {
+                                    progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
                                 }
                                 tokens.push(dt);
-                                let (emit, stopped) = stopf.push(&p2);
-                                full_text.push_str(&emit);
-                                if stopped {
-                                    let _ = on_chunk(dt, &emit);
-                                    finish = FinishReason::Stop;
-                                    break;
-                                }
-                                if !on_chunk(dt, &emit) {
-                                    finish = FinishReason::Cancelled;
+                                if let Some(reason) = emit_token(&mut stopf, &mut full_text, dt, &p2, &mut on_chunk) {
+                                    finish = reason;
                                     break;
                                 }
                                 logits_buf = l1;
@@ -1456,6 +1649,7 @@ impl NativeEngine {
                                     mtp_pos += 1;
                                 }
                                 hidden_buf = h1;
+                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 2);
                                 continue;
                             } else {
                                 // REJECTED: restore exact post-next_tok recurrent state (zero re-forward!)
@@ -1465,9 +1659,10 @@ impl NativeEngine {
                                     self.pager.release(&pages);
                                     return Err(e);
                                 }
-                                ms_rej += t3.elapsed().as_secs_f64() * 1000.0;
+                                ms_rej += source.restored(t3);
                                 forced_tok = Some(v1);
                                 hidden_buf = h0;
+                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
                                 continue;
                             }
                         }
@@ -1484,6 +1679,7 @@ impl NativeEngine {
                 self.pager.release(&pages);
                 return Err(e);
             }
+            let _plain = drafting.plain.step(t_step);
             if pure_greedy {
                 if let Some(tok) = self.exec.forward_argmax(next_tok, pos, &pages).inspect_err(|_e| {
                     self.pager.release(&pages);
@@ -1491,6 +1687,7 @@ impl NativeEngine {
                     eval_len = pos + 1;
                     forced_tok = Some(tok);
                     self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
+                    drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
                     self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
                     #[cfg(feature = "vulkan")]
                     if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
@@ -1514,6 +1711,7 @@ impl NativeEngine {
             eval_len = pos + 1;
             logits_buf.copy_from_slice(self.exec.logits());
             self.lookup_gate.plain_step(t_step.elapsed().as_secs_f64());
+            drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
             self.self_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
             #[cfg(feature = "vulkan")]
             if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
@@ -1525,6 +1723,12 @@ impl NativeEngine {
             }
         }
 
+        if let Some(trace) = &mut drafting.trace {
+            trace.finish(counts, true);
+            if handed_over.is_some() {
+                trace.handoff();
+            }
+        }
         // The last steps went without drafts: the drafter gets them now, or it could not reuse this prefix next turn.
         #[cfg(feature = "vulkan")]
         if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
@@ -1550,6 +1754,7 @@ impl NativeEngine {
                     .linear_snap
                     .take()
                     .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.starts_with(st));
+                self.linear_edit = None;
                 park_snap = Some(pending_snap.or(keep));
             }
             let mtp_ok = rec_slot.is_some() && use_mtp && !hidden_buf.is_empty() && self.slot_mtp_ok(req);
@@ -1568,6 +1773,7 @@ impl NativeEngine {
                 full_text,
                 finish,
                 prompt_len,
+                dropped,
                 cache_n,
                 prefill_eval_n,
                 prompt_ms,
@@ -1587,11 +1793,14 @@ impl NativeEngine {
                 solo_mtp_pos: use_mtp.then_some(mtp_pos),
                 mtp_h: if mtp_ok { hidden_buf } else { Vec::new() },
                 mtp_pos: if mtp_ok { mtp_pos } else { 0 },
+                mtp_gate: if mtp_ok { super::slots::slot_gate() } else { None },
                 mtp_ema: 0.80,
                 mtp_step: 0,
                 forced_tok,
+                counts,
                 mtp_drafted,
                 mtp_accepted,
+                drafting,
                 park_snap,
             })));
         }
@@ -1632,7 +1841,14 @@ impl NativeEngine {
                 .take()
                 .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && tokens.len() >= st.len() && tokens[..st.len()] == st[..]);
             if eval_len.saturating_sub(prompt_len) <= 256 || self.cfg.arch != "inkling2_loop" {
-                self.linear_snap = pending_snap.or(keep);
+                // Repeated suffix edits resume at the earlier point. Retain
+                // it when the regenerated assistant boundary replaces it.
+                if self.cfg.arch == "qwen4exp" && self.linear_edit.is_none() && pending_snap.is_some() {
+                    self.linear_edit = keep;
+                    self.linear_snap = pending_snap;
+                } else {
+                    self.linear_snap = pending_snap.or(keep);
+                }
             }
         }
         self.pager.release(&pages);
@@ -1660,7 +1876,9 @@ impl NativeEngine {
             );
         }
         let timings = Timings {
+            drafts: counts,
             prompt_n: prompt_len,
+            dropped_tokens: dropped,
             cache_n,
             prompt_ms,
             prompt_per_second: if prompt_ms > 0.0 {
@@ -1679,7 +1897,8 @@ impl NativeEngine {
             mtp_accepted,
         };
 
-        Ok(Generated::Done(GenResult {
+        Ok(Generated::Done(Box::new(GenResult {
+            drafting: Box::new(drafting),
             first_token_at,
             text: full_text,
             tokens: gen_tokens,
@@ -1687,6 +1906,6 @@ impl NativeEngine {
             finish_reason: finish,
             stop_sequence: stopf.matched().map(str::to_string),
             timings,
-        }))
+        })))
     }
 }

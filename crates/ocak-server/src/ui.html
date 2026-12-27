@@ -556,7 +556,7 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const gi = b => (b / (1024 ** 3)).toFixed(2) + ' GiB';
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
 };
 
 // ---------------- icons (constant markup) ----------------
@@ -920,13 +920,13 @@ function deleteButton(m) {
   let armed = null;
   b.onclick = async () => {
     if (!armed) {
-      b.textContent = 'Delete ' + gi(m.size_bytes) + '?'; b.classList.add('armed');
+      b.textContent = 'Delete ' + (m.parts || 1) + ' file(s), ' + gi(m.size_bytes) + '? ' + (m.path || m.id); b.classList.add('armed');
       armed = setTimeout(() => { armed = null; b.textContent = 'Delete'; b.classList.remove('armed'); }, 4000);
       return;
     }
     clearTimeout(armed); armed = null; b.disabled = true; b.textContent = 'Deleting…';
     try {
-      const r = await fetch('/v1/ocak/models/' + encodeURIComponent(m.id), { method: 'DELETE', headers: authHeaders() });
+      const r = await fetch('/v1/ocak/models/' + encodeURIComponent(m.id), { method: 'DELETE', headers: authHeaders({ 'If-Match': '"' + m.revision + '"' }) });
       if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error((j.error && j.error.message) || 'HTTP ' + r.status); }
       $('status').textContent = m.id + ' deleted';
       toast(m.id + ' deleted');
@@ -1210,48 +1210,70 @@ function stripChatForStore(c) {
   };
   return { ...c, messages: (c.messages || []).map(strip) };
 }
+// One ordered writer per chat. Offline deletes survive closing the tab.
+const chatWrites = new Map();
+const pendingDeletes = new Set(store.get('ocak_pending_deletes', []));
+function queueChatWrite(id, write) {
+  const task = (chatWrites.get(id) || Promise.resolve()).then(write).catch(e => {
+    toast('History sync failed. ' + e.message, true);
+  }).finally(() => { if (chatWrites.get(id) === task) chatWrites.delete(id); });
+  chatWrites.set(id, task);
+  return task;
+}
 function syncChatToServer(c) {
-  if (!c || !c.id || !c.messages || !c.messages.length) return;
-  fetch('/v1/ocak/chats/' + encodeURIComponent(c.id), {
-    method: 'PUT',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(stripChatForStore(c)),
-  }).catch(() => {});
+  if (!c?.messages?.length || !c.id || pendingDeletes.has(c.id)) return;
+  return queueChatWrite(c.id, async () => {
+    if (pendingDeletes.has(c.id) || !chats.includes(c)) return;
+    const response = await fetch('/v1/ocak/chats/' + encodeURIComponent(c.id), {
+      method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(stripChatForStore(c)),
+    });
+    if (!response.ok) throw new Error(response.status === 409 ? 'This chat changed elsewhere. Reload to reconcile.' : 'Save pending. Retry when connected.');
+    c.revision = (await response.json()).revision;
+    saveChats(false);
+  });
 }
 function deleteChatOnServer(id) {
-  if (!id) return;
-  fetch('/v1/ocak/chats/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeaders() }).catch(() => {});
+  pendingDeletes.add(id);
+  if (!store.set('ocak_pending_deletes', [...pendingDeletes])) toast('Keep this tab open until deletion syncs. Local storage is full.', true);
+  return queueChatWrite(id, async () => {
+    const response = await fetch('/v1/ocak/chats/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeaders() });
+    if (!response.ok) throw new Error('Delete pending. Retry when connected.');
+    pendingDeletes.delete(id);
+    store.set('ocak_pending_deletes', [...pendingDeletes]);
+  });
 }
 async function loadServerChats() {
   try {
+    await Promise.all([...pendingDeletes].map(deleteChatOnServer));
     const r = await fetch('/v1/ocak/chats', { headers: authHeaders() });
-    if (!r.ok) return;
+    if (!r.ok) throw new Error('Unable to read server history.');
     const remote = await r.json();
-    if (!Array.isArray(remote)) return;
-    const byId = new Map();
-    for (const c of chats) if (c && c.id) byId.set(c.id, c);
+    const byId = new Map(chats.filter(c => c?.id && !pendingDeletes.has(c.id)).map(c => [c.id, c]));
+    const known = new Set();
     const toPush = [];
     for (const rc of remote) {
-      if (!rc || !rc.id || !Array.isArray(rc.messages) || !rc.messages.length) continue;
+      if (!rc?.id || pendingDeletes.has(rc.id)) continue;
+      known.add(rc.id);
+      if (rc.deleted) { byId.delete(rc.id); continue; }
+      if (!rc.messages?.length || chatWrites.has(rc.id)) continue;
       for (const m of rc.messages) if (m.streaming) { m.streaming = false; m.finish = m.finish || 'cancelled'; }
       const local = byId.get(rc.id);
-      if (!local || (rc.updated || 0) > (local.updated || 0)) {
+      if (!local || (rc.revision || 0) > (local.revision || 0) || (rc.updated || 0) > (local.updated || 0)) {
         byId.set(rc.id, rc);
-      } else if ((local.updated || 0) > (rc.updated || 0)) {
-        toPush.push(local);
-      }
+      } else if ((local.updated || 0) > (rc.updated || 0)) toPush.push(local);
     }
-    const remoteIds = new Set(remote.map(x => x && x.id).filter(Boolean));
-    for (const c of chats) if (c && c.id && c.messages && c.messages.length && !remoteIds.has(c.id)) toPush.push(c);
     chats = [...byId.values()].sort((a, b) => (b.updated || 0) - (a.updated || 0)).slice(0, 200);
-    if (!current() && chats.length) currentId = chats[0].id;
+    for (const c of chats) if (!known.has(c.id) && !c.revision) toPush.push(c);
+    if (!current()) currentId = chats[0]?.id || null;
     saveChats(false);
     renderList(); renderThread(); renderContextMeter();
-    for (const c of toPush.slice(0, 25)) syncChatToServer(c);
-  } catch {}
+    for (const c of toPush) syncChatToServer(c);
+  } catch (e) { toast('History sync failed. ' + e.message, true); }
 }
+window.addEventListener('online', loadServerChats);
 function saveChats(syncCurrent = true) {
-  store.set('ocak_chats', chats.slice(0, 200).map(stripChatForStore));
+  if (!store.set('ocak_chats', chats.slice(0, 200).map(stripChatForStore))) toast('Could not save a local copy of chat history.', true);
   store.set('ocak_current_chat', currentId);
   if (syncCurrent) {
     const c = current();

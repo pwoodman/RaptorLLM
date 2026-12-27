@@ -80,8 +80,16 @@ pub trait Executor: Send {
     fn take_layer_loads(&mut self) -> Vec<crate::engine::profile::LayerLoad> {
         Vec::new()
     }
+    fn draft_memory(&self) -> crate::engine::profile::DraftMemory {
+        Default::default()
+    }
     /// Device buffer accounting where supported by the executor.
     fn allocation(&self) -> Option<crate::engine::Allocation> {
+        None
+    }
+    /// Actual minimum target cache capacity and routed experts per row.
+    /// Host metadata only, so a decode decision never issues a device readback.
+    fn expert_window(&self) -> Option<(usize, usize)> {
         None
     }
     /// Running totals of the routed-expert VRAM caches (None without one); reads a few words of GPU state per layer.

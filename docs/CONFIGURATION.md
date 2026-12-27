@@ -88,6 +88,40 @@ temperature 0.7, top-p 0.95, top-k 40, the rest off. Models served through the l
 additionally get `c`, `cache-type-k`, `cache-type-v`, `fa`, `n-gpu-layers`, `n-cpu-moe` and `ub`
 passed to `llama-server`.
 
+## Automatic drafting and expert caches
+
+The CLI and desktop app use the same automatic policy. Load a model and start a
+chat. No calibration file, extra checkpoint or tuning command is required.
+The engine uses native multi-token prediction (MTP) where available, checks
+repeated text for prompt lookup on eligible models, and can use a compatible
+Drive pack when supplied. The target still verifies each proposal. Sampling,
+routing, weight formats and KV precision keep their existing settings.
+
+On Qwen4 Vulkan, placement uses the device budget. The default prediction head
+cache targets six times the number of experts routed per token, up to 128 or the
+expert count. On a discrete GPU with a live budget, it can shrink before allocation
+to leave room for the verifier and target caches. During decoding, the smallest
+active host-backed layer cache limits speculative width. Each verification needs
+one row for the known token. With eight experts per row, 16 slots allow one
+prediction and 24 allow two. A smaller active cache can force plain decoding.
+If any layer has no cache, the policy allows at most one prediction. Fully
+resident experts impose no extra limit.
+
+The controller estimates time per useful token from completed steps, including
+recovery after a rejection. It tracks acceptance separately at each position.
+On longer answers it samples safe native widths over the first 12 eligible
+steps and probes periodically. It requires three cost observations per compared
+width and a 5% estimated advantage to switch. Very short native requests (under
+16 requested tokens) keep the acceptance heuristic within the cache limit.
+Estimates stay local to each request and reset across 2,048-token context bands.
+Lookup and Drive can shorten or skip a proposal. Existing eligibility rules for
+images, constraints, other assistants and simultaneous requests still apply.
+
+Check the CLI load message or Studio's Deep Dive for the Qwen4 native policy,
+draft limit and cache sizes. The depth counts show actual verification steps.
+The limit can change as the device replans memory. Explicit source disables
+and cache overrides still apply.
+
 ## Environment variables
 
 ### Common
@@ -126,7 +160,9 @@ passed to `llama-server`.
 | `OCAK_XING_MLA_UNABS=0` | Xing on Vulkan: keep prefill attention absorbed. By default a prefill chunk of 256+ tokens decompresses each 4096-key range of the latent cache into per-head keys and values (a transposed copy of `attn_k_b`, ~85 MiB of VRAM for 40 layers, and `attn_v_b`) and runs plain multi-head attention over 192 + 128 dims per key instead of 576 + 512. RX 6700 XT, Xing 4.0 IQ3_M prefill: 646 -> 683 tok/s at 256 tokens, 906 -> 1023 at 512, 805 -> 985 at 1k, 603 -> 854 at 4k, 272 -> 519 at 16k; decode and expert placement unchanged. Needs `VK_VALVE_shader_mixed_float_dot_product` (else always absorbed); HIP is unchanged. Different rounding from the absorbed path (decompressed keys and values in fp16, latent rows quantized to int8 for the matmuls): logits against the fp32 CPU path, 256-1024-token prompts, KL 0.003-0.014 against 0.003-0.010 absorbed, same top-1 token. |
 | `OCAK_EXPERT_CACHE` | Routed-experts models whose experts do not all fit in VRAM: target number of experts (of 128) each host-resident layer keeps in a VRAM LRU cache for decoding. Default: `24` for Inkling, `32` for Qwen3-MoE and Gemma 4 MoE, `16` for Xing (64 experts per layer; the target is in experts of that layer, capped at 3/8 of them); `0` disables; values above 48 are capped (a cache that big leaves no layer resident and no VRAM headroom). The cache is paid for by keeping fewer layers fully resident (same total VRAM, minus some headroom), and decoding reads cached experts from VRAM instead of over PCIe. Output is identical to the uncached run with the same layers resident. Sweep on a 12 GB RX 6700 XT, 1.4k-token prompt, decode / prefill tok/s at targets 0 (off) / 16 / 24 / 32 / 40 / 48: Qwen3-30B-A3B Q4_K_M 33 / 45 / 50 / 60 / 64 / 69 decode and 457 / 416 / 389 / 375 / 353 / 329 prefill; Gemma 4 26B-A4B (MTP on) 37 / 36 / 55 / 70 / 74 / 74 and 466 / 426 / 403 / 393 / 373 / 355; Inkling 2 Mini Q4_K_XL (to 40) 26 / 31 / 35 / 36 / 37 and 647 / 751 / 710 / 529 / 489 (past 24 the prefill chunk shrinks from 2048 to 1024). The defaults are the best total time for a 2k prompt with a 400-token reply (Qwen3: 16.5 s off, 12.0 s at 32; Gemma 4: 15.2 -> 10.8; Inkling: 18.5 -> 14.2), and still ahead for an 8k prompt with a 300-token reply. Xing 4.0 IQ3_XXS (target 0 / 8 / 12 / 16 / 20 / 24): decode 37.6 / 39.5 / 40.1 / 40.6 / 40.9 / 40.9 tok/s, prefill 849 / 856 / 849 / 840 / 831 / 823, so only about +8% (its routing is less reusable and 30 of 38 layers were already resident). The HIP backend has the same expert cache for Inkling, Xing, Qwen3-MoE, and Gemma 4 MoE: Inkling decode 22.9 -> 29.0 tok/s on a short prompt and 16.2 -> 18.8 after a 1.6k prompt (prefill 210 -> 171), Xing 42.5 -> 44.8 (23.3 -> 23.9 after a 1.6k prompt, prefill unchanged); output is identical. Raise it for long replies, lower it (or use `0`) for long prompts with short answers. The host-memory footprint grows by about one layer per layer demoted (0.34 GiB for Qwen3-30B-A3B, 0.57 GiB for Inkling). `OCAK_EXPERT_TRACE` records the routing these caches are tuned on. |
 | `OCAK_PROMPT_LOOKUP=0` | Turn off prompt-lookup speculative decoding, which models without an MTP drafter use by default: tokens that followed an earlier occurrence of the current `[6, 4, 3]`-gram are drafted (`3` tokens on recurrent/hybrid models incl. Nemotron-H Mamba-2, adaptive `3 -> 5 -> 7` tokens on pure-attention Vulkan models) and verified in one batched pass (lossless; backs off while drafts are rejected). Steps are timed: where a verify costs much more than a plain step (MoE models with experts in host memory), only longer matches are drafted. |
-| `OCAK_MTP_DRAFTS=1..3` | Draft tokens per speculative step (default 2). |
+| `OCAK_MTP_DRAFTS=1..3` | Maximum native draft depth (default 2 on Qwen4). The engine may select a shorter prefix or plain decoding. |
+| `RAPTOR_ADAPTIVE=0` | Use the previous acceptance heuristics and the previous default head cache target of 48 slots. Leave unset for automatic selection. |
+| `RAPTOR_FIXED_DEPTH=1..3` | Diagnostic override for greedy solo native text generation, bounded by the reserved verifier and remaining tokens. Bypasses the adaptive cache limit. Leave unset for normal use. |
 | `OCAK_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |
 | `OCAK_SEED=N` | Fixed sampling seed (default: random per request). |
 | `LLAMA_CPP_DIR` | llama.cpp checkout used for the `llama-server` bridge and, at build time, the parity oracle (default `~/llama.cpp`). |
@@ -145,7 +181,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_QMV_INT8=0` | on | Disable the int8 decode matvecs (K-quants, IQ formats, NVFP4, PTQ1_0, Q8_0, Q5_0, Q4_0). |
 | `OCAK_QMMT_MIN` | 9 (Intel Arc: 64) | Smallest batch that uses tiled matmuls. |
 | `OCAK_QMV_ROWS` | AMD with an int8 dot product: 1 | Matvecs for 2 to 16 tokens at once (checking drafts, concurrent chats) take 4 rows per subgroup. `0`: one row, and tiled matmuls from `OCAK_QMMT_MIN` tokens on. |
-| `OCAK_VK_COOP` | auto on supported RX 9000 / gfx12 | Set `0` to disable Vulkan cooperative matrices. The dense int8 path uses them for batches of at least 32 with Q8_0, Q4_K, Q5_K, IQ4_XS, IQ3_S and IQ3_XXS weights and 32-value activation scales. Requires a shader compiler with `GL_KHR_cooperative_matrix` and a driver supporting signed 16Ã—16Ã—16 INT8 products, INT32 accumulators and full wave32 subgroups. Other cases keep the existing kernels. |
+| `OCAK_VK_COOP` | auto on supported RX 9000 / gfx12 | Set `0` to disable Vulkan cooperative matrices. The dense int8 tiled path uses them for batches of at least 9 (after small-batch matvec selection) with Q8_0, Q4_K, Q5_K, IQ4_XS, IQ3_S and IQ3_XXS weights and 32-value activation scales. Requires a shader compiler with `GL_KHR_cooperative_matrix` and a driver supporting signed 16Ã—16Ã—16 INT8 products, INT32 accumulators and full wave32 subgroups. Other cases keep the existing kernels. |
 | `OCAK_QMM_TN16` | auto on RDNA3+ except Windows RX 9000 | Tile width for conventional dense int8 prefill without a minimum term. `1` uses TN=16 (BN=256) and `0` uses TN=8 (BN=128). The narrower tile improved IQ3 throughput on the Windows RX 9060 XT. |
 | `OCAK_QMM_SPLITK` | 160 | Split-K workgroup target for small-`m` tiled int8 matmuls. |
 | `OCAK_IDX_SLICE` | 128 | Qwen4 `idx_score` scratch slice size in token rows (clamped `16..=16384`), bounding long-context score scratch to ~17 MiB at 128k. |
@@ -196,7 +232,8 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_NEMOCHONK_WARM_CPU` | NemoChonk on Vulkan (Unix): `0` disables the background `madvise(MADV_WILLNEED)` page-cache warm-up of CPU-mmap MoE layers after load (on by default to avoid cold random NVMe faults on short-prompt decode). |
 | `OCAK_EXPERT_CACHE` (Qwen4) | For Qwen4 the cache is sized from the VRAM left after the resident layers (up to 128 experts per host layer, each host layer gets the same number); `0` disables. `OCAK_EXPERT_CACHE_BYPASS=1` keeps the placement but skips the cache (to check that the cache is lossless). |
 | `OCAK_QWEN4_LAYERS` | Qwen4 (CPU and Vulkan): run only the first N layers (diagnostic, to compare hidden states with `OCAK_QWEN4_TOP=1`). |
-| `OCAK_QWEN4_MTP` | Qwen4 on Vulkan: the MTP head from `mtp-<model>.gguf` (carried inside the model file, else next to it as `mtp-` plus the model's file name, which for a split model is its first part; or `OCAK_MTP_FROM`, which wins) drives self-speculative decoding, on by default when the file exists; `0` turns it off. `OCAK_MTP_DRAFTS` (1-3, default 2 for Qwen4, adaptive with a 0.65 second-draft EMA threshold so low-acceptance prose backs off to 1 draft) sets the max drafts per step: with the updated head Unsloth published on 2026-12-07 (built into its UD-IQ4_XS file) and the default VRAM budget on a 12 GB card, adaptive 1-vs-2 drafting reaches 79-84 tok/s on prose/code and 109 tok/s on counting while matching 1 draft on low-acceptance story text (72.6 vs 72.5 tok/s); with expert VRAM pinned to 3000 or 1500 MB, `OCAK_MTP_DRAFTS=1` stays ahead. `OCAK_QWEN4_MTP_CACHE` is the head's VRAM expert cache (default 48 experts). Costs about 0.7 GiB of VRAM (fewer expert-cache slots). Measured against plain decoding: +12-20% on prose/code, up to +55% on predictable text. |
+| `OCAK_QWEN4_MTP` | Qwen4 on Vulkan: the MTP head from `mtp-<model>.gguf` (carried inside the model file, else next to it as `mtp-` plus the model's file name, which for a split model is its first part; or `OCAK_MTP_FROM`, which wins) drives self-speculative decoding, on by default when the file exists; `0` turns it off. See [automatic drafting](#automatic-drafting-and-expert-caches) for depth selection. |
+| `OCAK_QWEN4_MTP_CACHE=N` | Override the prediction head cache target in expert slots. Zero or fewer than one routed group disables the head cache. |
 | `OCAK_QWEN4_PREFILL_SPLIT` | Qwen4 on Vulkan: prefill chunks submit their command buffer every this many layers (default 8) instead of once per chunk. A whole chunk in one submission can run past the kernel's GPU hang timeout (amdgpu: 2 s by default) on long prompts and mid-range cards; the split costs no measurable prefill speed. |
 | `OCAK_QWEN4_SPLIT` | Qwen4 on Vulkan: decode-sized steps (1-4 tokens) submit the command buffer after this many layers (default 10; `0` = one submit at the end) and keep recording the rest, so the GPU starts while the CPU is still recording (about +4% decode). Their small inputs are recorded into the command buffer instead of separate upload submits. |
 | `OCAK_VK_SPLIT` | Vulkan decode (one token per step, every model except Qwen4, which has `OCAK_QWEN4_SPLIT`): submit the command buffer after this layer and keep recording the rest, so the GPU starts while the CPU is still recording. Default 4 for models of at least 8 layers (+4-9% decode on 1.7B-4B dense models, +5% on Gemma 4 E2B / E4B); `0` = one submit at the end. |

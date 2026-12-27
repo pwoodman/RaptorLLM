@@ -20,6 +20,7 @@ fn draft_slot() -> super::ActiveSlot {
         full_text: String::new(),
         finish: super::FinishReason::Length,
         prompt_len: 1,
+        dropped: 0,
         cache_n: 0,
         prefill_eval_n: 1,
         prompt_ms: 0.0,
@@ -39,11 +40,14 @@ fn draft_slot() -> super::ActiveSlot {
         solo_mtp_pos: None,
         mtp_h: vec![1.0],
         mtp_pos: 7,
+        mtp_gate: None,
         mtp_ema: 0.8,
         mtp_step: 0,
         forced_tok: None,
+        counts: Default::default(),
         mtp_drafted: 0,
         mtp_accepted: 0,
+        drafting: Default::default(),
     }
 }
 
@@ -1239,7 +1243,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
                     )
                     .unwrap();
                 let got = match g {
-                    Generated::Done(r) => r,
+                    Generated::Done(r) => *r,
                     Generated::Slot(s) => {
                         let mut slots = vec![*s];
                         while !eng
@@ -1276,7 +1280,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             let mut g = eng.generate_yielding(req, &mut on, &|| calls.get() >= 6).unwrap();
             let got = loop {
                 let s = match g {
-                    Generated::Done(r) => break r,
+                    Generated::Done(r) => break *r,
                     Generated::Slot(s) => *s,
                 };
                 let mut slots = vec![s];
@@ -1507,4 +1511,18 @@ fn n_cpu_moe_derivation_report() {
             );
         }
     }
+}
+
+#[test]
+fn draft_breakdown_separates_sources() {
+    let mut counts = super::DraftBreakdown::default();
+    counts.lookup.verified(4, std::time::Instant::now());
+    counts.drive.verified(2, std::time::Instant::now());
+    counts.mtp(false).verified(3, std::time::Instant::now());
+    assert_eq!(counts.native.proposed, 0);
+    counts.mtp(true).verified(1, std::time::Instant::now());
+    assert_eq!(counts.native.proposed, 1);
+    assert_eq!(counts.drive.proposed, 2);
+    assert_eq!(counts.other.proposed, 3);
+    assert_eq!(counts.lookup.proposed, 4);
 }

@@ -2,7 +2,20 @@ import { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, Cpu, HardDrive, Layers, MemoryStick, ScanLine, Zap } from 'lucide-react'
 import { api, type Status } from './api'
 import { memory, type History, type Trace } from './telemetry'
-import { findings, generations, ms, pct, summarize, timeline, type Profile } from './diagnostics'
+import {
+  comparisonRuns,
+  draftNames,
+  draftSources,
+  stepComparison,
+  stepRate,
+  findings,
+  generations,
+  ms,
+  pct,
+  summarize,
+  timeline,
+  type Profile,
+} from './diagnostics'
 import { Placement } from './Placement'
 import './deep.css'
 
@@ -97,6 +110,222 @@ function Request({ row, previous }: { row: Trace; previous?: Trace }) {
         {timeline(row).length === 4 ? 'Other startup includes queueing, preparation and first sampling.' : ''}
       </p>
     </>
+  )
+}
+
+function delta(change: number) {
+  const value = Math.round(change * 1000) / 10
+  return value === 0 ? '0% difference' : Math.abs(value) + '%' + (value > 0 ? ' faster' : ' slower')
+}
+
+function CompareDecode({ row, history }: { row: Trace; history: History }) {
+  const [id, select] = useState('')
+  const options = useMemo(() => comparisonRuns(history, row), [history, row])
+  const baseline = options.find((r) => r.id === id)
+  if (!options.length) return null
+  return (
+    <div className="dd-baseline">
+      <label className="filters">
+        Compare decode
+        <select value={baseline?.id ?? ''} onChange={(e) => select(e.target.value)}>
+          <option value="">Select another run of this model</option>
+          {options.map((r) => (
+            <option key={r.id} value={r.id}>
+              {new Date(r.timestamp).toLocaleTimeString()} · Load #{r.load_id} ·{' '}
+              {draftSources(r)
+                .map((s) => draftNames[s])
+                .join(' + ') || 'No verified drafts'}{' '}
+              · {rate(r.gen_speed)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {baseline && (
+        <p>
+          <strong>{delta(row.gen_speed! / baseline.gen_speed! - 1)}</strong> · {rate(row.gen_speed)} vs{' '}
+          {rate(baseline.gen_speed)} overall. Comparison run had {number(baseline.prompt_tokens)} input,{' '}
+          {number(baseline.cached_tokens)} cached and {number(baseline.gen_tokens)} output tokens. Use the
+          same prompt, sampling, context and cache conditions to isolate the effect of drafting.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function Drafting({ active, row, history }: { active: Status['active']; row?: Trace; history: History }) {
+  const memory = active?.draft_memory
+  const policy = memory?.native_policy
+  const depths = row?.drafting?.mtp?.depths
+  const inactiveHead = memory?.mtp_device_bytes != null && !memory.mtp_loaded
+  const sources = draftSources(row)
+  const plain = row?.drafting?.plain
+  const accepted = sources.reduce((sum, k) => sum + row!.drafting![k]!.accepted, 0)
+  const model = memory?.model
+  const loaded = [
+    active?.raptor && 'Raptor Drive',
+    memory?.mtp_loaded && 'MTP',
+    model && 'Draft model',
+    memory?.dflash_device_bytes != null && 'DFlash',
+  ].filter(Boolean)
+  if (!memory && !row?.drafting && !active?.raptor) return null
+  return (
+    <section className="metric-panel dd-drafting">
+      <div className="metric-line">
+        <h2>Drafter &amp; MTP</h2>
+        <small>{loaded.length ? 'Loaded · ' + loaded.join(' + ') : 'Speculative decoding'}</small>
+      </div>
+      {policy && memory?.mtp_loaded && (
+        <div className="dd-sensors">
+          <span>
+            Native MTP <b>{policy.mode}</b>
+          </span>
+          <span>
+            Draft limit <b>{policy.max_depth}</b>
+          </span>
+          {policy.cache_slots != null && (
+            <span>
+              Minimum expert cache per layer <b>{policy.cache_slots} slots</b>
+            </span>
+          )}
+          <span>
+            Prediction head cache <b>{policy.head_slots} slots</b>
+          </span>
+        </div>
+      )}
+      {depths && depths.some(Boolean) && (
+        <p>
+          MTP steps at depths 1 / 2 / 3 &middot; <b>{depths.slice(0, 3).map((n) => number(n)).join(' / ')}</b>
+        </p>
+      )}
+      {inactiveHead && (
+        <p>
+          <strong>MTP is inactive.</strong> The head still holds memory for this load.
+          {memory.verify_device_bytes == null &&
+            ' No verification buffers were reported. Check available GPU memory before reloading.'}
+        </p>
+      )}
+      {row && sources.length > 0 ? (
+        <>
+          <p>
+            {number(accepted)} of {number(row.gen_tokens)} output tokens came from accepted drafts (
+            {pct(accepted, row.gen_tokens!)}).{' '}
+            {(row.choices ?? 0) > 1
+              ? 'Totals across all choices.'
+              : 'Selected run · ' + rate(row.gen_speed) + ' overall.'}
+          </p>
+          <div className="dd-draft-grid">
+            {sources.map((key) => {
+              const c = row.drafting![key]!
+              const comparison = stepComparison(row, key)
+              return (
+                <article key={key}>
+                  <div className="metric-line">
+                    <strong>{draftNames[key]}</strong>
+                    <b>{pct(c.accepted, c.proposed)} accepted</b>
+                  </div>
+                  <div className="dd-strip" aria-hidden="true">
+                    <i style={{ width: (100 * c.accepted) / c.proposed + '%' }} />
+                  </div>
+                  <dl className="dd-list">
+                    <dt>Accepted / proposed</dt>
+                    <dd>
+                      {number(c.accepted)} / {number(c.proposed)}
+                    </dd>
+                    <dt>Unused proposals</dt>
+                    <dd>{number(c.proposed - c.accepted)}</dd>
+                    <dt>Share of output</dt>
+                    <dd>{pct(c.accepted, row.gen_tokens!)}</dd>
+                    <dt>Verify steps</dt>
+                    <dd>
+                      {number(c.steps)} · {(1 + c.accepted / c.steps).toFixed(2)} tokens/step
+                    </dd>
+                    <dt>Draft &amp; setup</dt>
+                    <dd>{ms(c.setup_ms)}</dd>
+                    <dt>Verification</dt>
+                    <dd>{ms(c.verify_ms)}</dd>
+                    <dt>Whole steps</dt>
+                    <dd>
+                      {ms(c.step_ms)} · {rate(stepRate(c))}
+                    </dd>
+                  </dl>
+                  {comparison && (
+                    <p>
+                      <strong className={comparison.change < 0 ? 'dd-cost' : ''}>
+                        {delta(comparison.change)}
+                      </strong>{' '}
+                      vs {comparison.name} steps ({rate(comparison.baseline)})
+                    </p>
+                  )}
+                </article>
+              )
+            })}
+          </div>
+          <p>
+            {plain && (
+              <>
+                Plain decoding · {number(plain.steps)} steps at {rate(stepRate(plain))}.{' '}
+              </>
+            )}
+            Step times include setup, verification and recovery. Comparisons need five steps per path in a
+            single reply. Different parts of the reply can cost more to decode. Acceptance alone cannot
+            establish a speedup.
+          </p>
+        </>
+      ) : (
+        <p>
+          {!row
+            ? 'Generate a reply to measure draft acceptance and speed.'
+            : !row.drafting
+              ? 'This run has no drafting data.'
+              : inactiveHead
+                ? 'No draft tokens were verified in this run.'
+                : 'No draft tokens were verified in this run. Short, constrained or concurrent requests can skip drafting.'}
+        </p>
+      )}
+      {row?.drafting && <CompareDecode key={row.id} history={history} row={row} />}
+      {memory && (inactiveHead || loaded.length > 0 || memory.verify_device_bytes != null) && (
+        <>
+          <div className="dd-sensors">
+            {memory.drive_estimated_bytes != null && (
+              <span>
+                Drive rules · estimated RAM <b>{size(memory.drive_estimated_bytes)}</b>
+              </span>
+            )}
+            {(memory.mtp_loaded || memory.mtp_device_bytes != null) && (
+              <span>
+                MTP · device <b>{size(memory.mtp_device_bytes)}</b>
+              </span>
+            )}
+            {memory.mtp_host_expert_bytes != null && (
+              <span>
+                MTP experts · host <b>{size(memory.mtp_host_expert_bytes)}</b>
+              </span>
+            )}
+            {model && (
+              <span>
+                Draft model · {model.estimated ? 'estimated ' : ''}weights + KV
+                {model.scratch != null ? ' + scratch' : ''}{' '}
+                <b>{size(model.weights + model.kv + (model.scratch ?? 0))}</b>
+              </span>
+            )}
+            {memory.dflash_device_bytes != null && (
+              <span>
+                DFlash · device <b>{size(memory.dflash_device_bytes)}</b>
+              </span>
+            )}
+            {memory.verify_device_bytes != null && (
+              <span>
+                Shared verifier · device <b>{size(memory.verify_device_bytes)}</b>
+              </span>
+            )}
+          </div>
+          <p>
+            Memory for this load. Device figures cover tracked buffers at setup and can overlap engine totals.
+            Later cache growth and per-request allocations are excluded.
+          </p>
+        </>
+      )}
+    </section>
   )
 }
 
@@ -540,6 +769,7 @@ function Live({
           )}
         </section>
       </div>
+      <Drafting active={status.active} row={row} history={history} />
       <section className="metric-panel dd-advice">
         <div className="metric-line">
           <h2>

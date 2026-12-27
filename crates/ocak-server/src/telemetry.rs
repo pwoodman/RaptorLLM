@@ -1,4 +1,5 @@
-//! One record per authenticated inference request. No request bodies, text, paths or error messages.
+//! One record per inference request. No request bodies, text, paths or error messages.
+mod journal;
 use crate::AppState;
 use axum::{
     extract::{Request, State},
@@ -6,12 +7,12 @@ use axum::{
     response::Response,
     Json,
 };
+pub use journal::directory as history_directory;
 use ocak_engine::{FinishReason, GenRequest, GenResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io,
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex, MutexGuard},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -19,7 +20,6 @@ use std::{
 use uuid::Uuid;
 
 const LIMIT: usize = 25_000;
-const RETENTION: u64 = 30 * 86_400_000;
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -46,6 +46,7 @@ struct Row {
     ready_ms: Option<f64>,
     prompt_ms: Option<f64>,
     decode_ms: Option<f64>,
+    drafting: Option<Box<ocak_engine::engine::profile::DraftProfile>>,
     choices: Option<usize>,
     page_faults: Option<u64>,
     duration_ms: f64,
@@ -66,19 +67,22 @@ pub struct Summary {
     session: String,
     revision: u64,
     last_speed: Option<f64>,
+    persistent: bool,
 }
 
 #[derive(Default)]
 struct Log {
     rows: VecDeque<Arc<Row>>,
+    pending: VecDeque<Arc<Row>>,
+    storage_error: bool,
     revision: u64,
 }
 impl Log {
-    fn push(&mut self, row: Row) {
+    fn push(&mut self, row: Arc<Row>) {
         if self.rows.len() == LIMIT {
             self.rows.pop_front();
         }
-        self.rows.push_back(Arc::new(row));
+        self.rows.push_back(row);
         self.revision += 1;
     }
 }
@@ -94,62 +98,14 @@ enum WriteRequest {
     Flush(mpsc::Sender<io::Result<()>>),
 }
 
-// Snapshot references under the lock, then serialize and write on the journal thread.
-// A failed append may be partial, so retry with an atomic rewrite on the next wakeup.
-fn persist(path: &Path, log: &Mutex<Log>, saved: Option<u64>) -> io::Result<u64> {
-    let (revision, compact, rows) = {
-        let log = log.lock().unwrap();
-        let revision = log.revision;
-        if saved == Some(revision) || revision == 0 {
-            return Ok(revision);
-        }
-        let start = match saved {
-            Some(prev) if prev / 1024 == revision / 1024 => log.rows.len().saturating_sub((revision - prev) as usize),
-            _ => 0,
-        };
-        let cutoff = now().saturating_sub(RETENTION);
-        let rows: Vec<_> = log.rows.range(start..).filter(|r| r.timestamp >= cutoff).cloned().collect();
-        (revision, start == 0, rows)
-    };
-    let write_rows = |file: File| -> io::Result<()> {
-        let mut out = io::BufWriter::new(file);
-        for row in rows {
-            serde_json::to_writer(&mut out, row.as_ref())?;
-            writeln!(out)?;
-        }
-        out.flush()
-    };
-    if compact {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        let file = File::create_new(&tmp)?;
-        if let Err(err) = write_rows(file).and_then(|_| fs::rename(&tmp, path)) {
-            let _ = fs::remove_file(tmp);
-            return Err(err);
-        }
-    } else {
-        write_rows(OpenOptions::new().append(true).open(path)?)?;
-    }
-    Ok(revision)
-}
-
 impl History {
-    pub fn open(base: Option<&PathBuf>) -> Arc<Self> {
+    pub fn open(dir: Option<PathBuf>, legacy: &[PathBuf]) -> Arc<Self> {
         let log = Arc::new(Mutex::new(Log::default()));
-        let writer = base.and_then(|dir| {
-            let path = dir.join(".raptorllm-traces.jsonl");
-            let cutoff = now().saturating_sub(RETENTION);
-            if let Ok(f) = File::open(&path) {
-                let mut log = log.lock().unwrap();
-                for line in BufReader::new(f).lines().map_while(Result::ok) {
-                    if let Ok(row) = serde_json::from_str::<Row>(&line) {
-                        if row.timestamp >= cutoff {
-                            log.push(row);
-                        }
-                    }
-                }
+        let writer = dir.and_then(|dir| {
+            let mut journal = journal::Journal::new(dir);
+            if let Err(err) = journal.sync(&log, legacy) {
+                log.lock().unwrap().storage_error = true;
+                tracing::warn!(%err, "could not restore inference history");
             }
             // Coalesce notifications, never individual rows, when disk falls behind.
             let (tx, rx) = mpsc::sync_channel(1);
@@ -157,18 +113,18 @@ impl History {
             std::thread::Builder::new()
                 .name("trace-writer".into())
                 .spawn(move || {
-                    let mut saved = None;
                     for request in rx {
-                        let result = persist(&path, &log, saved);
-                        saved = result.as_ref().ok().copied();
+                        let result = journal.sync(&log, &[]);
+                        log.lock().unwrap().storage_error = result.is_err();
                         if let Err(err) = &result {
-                            tracing::warn!(%err, "could not persist inference trace");
+                            tracing::warn!(%err, "could not synchronize inference history");
                         }
                         if let WriteRequest::Flush(done) = request {
-                            let _ = done.send(result.map(|_| ()));
+                            let _ = done.send(result);
                         }
                     }
                 })
+                .map_err(|err| tracing::warn!(%err, "could not start trace writer"))
                 .ok()
                 .map(|_| tx)
         });
@@ -177,6 +133,14 @@ impl History {
             log,
             writer,
         })
+    }
+
+    fn refresh(&self) {
+        if let Some(tx) = &self.writer {
+            if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(WriteRequest::Changed) {
+                tracing::warn!("trace writer unavailable");
+            }
+        }
     }
 
     pub fn flush(&self) -> io::Result<()> {
@@ -191,6 +155,8 @@ impl History {
     }
 
     pub fn summary(&self, active: Option<&str>) -> Summary {
+        // Check for CLI and other server writes off the status request's hot path.
+        self.refresh();
         let log = self.log.lock().unwrap();
         let last_speed = active.and_then(|id| {
             log.rows
@@ -203,6 +169,7 @@ impl History {
             session: self.session.clone(),
             revision: log.revision,
             last_speed,
+            persistent: self.writer.is_some() && !log.storage_error,
         }
     }
 }
@@ -232,17 +199,18 @@ pub(crate) struct Page {
 }
 
 pub(crate) async fn list(State(st): State<Arc<AppState>>, axum::extract::Query(cursor): axum::extract::Query<Cursor>) -> Json<Page> {
-    let cutoff = now().saturating_sub(RETENTION);
+    let history = st.traces.clone();
+    let _ = tokio::task::spawn_blocking(move || history.flush()).await;
     let log = st.traces.log.lock().unwrap();
     // A stale cursor gets a full snapshot. Otherwise send only newly committed turns.
     let pos = cursor.after.as_ref().and_then(|id| log.rows.iter().rposition(|r| r.id == *id));
     let start = pos.map_or(0, |i| i + 1);
-    let rows: Vec<_> = log.rows.range(start..).filter(|r| r.timestamp >= cutoff).cloned().collect();
+    let rows: Vec<_> = log.rows.range(start..).cloned().collect();
     Json(Page {
         session: st.traces.session.clone(),
         after: cursor.after.filter(|_| pos.is_some()),
         limit: LIMIT,
-        since: cutoff,
+        since: 0,
         rows,
     })
 }
@@ -253,6 +221,7 @@ struct Pending {
     start: Instant,
     faults: Option<u64>,
     history: Arc<History>,
+    flush_on_drop: bool,
     row: Mutex<Row>,
 }
 
@@ -263,11 +232,22 @@ impl Drop for Pending {
         row.page_faults = self
             .faults
             .and_then(|before| ocak_engine::engine::profile::page_faults()?.checked_sub(before));
-        self.history.log.lock().unwrap().push(row);
-        if let Some(tx) = &self.history.writer {
-            if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(WriteRequest::Changed) {
-                tracing::warn!("trace writer unavailable");
+        let row = Arc::new(row);
+        let mut log = self.history.log.lock().unwrap();
+        log.push(row.clone());
+        if self.history.writer.is_some() {
+            if log.pending.len() == LIMIT {
+                log.pending.pop_front();
             }
+            log.pending.push_back(row);
+        }
+        drop(log);
+        if self.flush_on_drop {
+            if let Err(err) = self.history.flush() {
+                tracing::warn!(%err, "could not flush CLI inference history");
+            }
+        } else {
+            self.history.refresh();
         }
     }
 }
@@ -275,6 +255,24 @@ impl Drop for Pending {
 #[derive(Clone)]
 pub(crate) struct Trace(Arc<Pending>);
 impl Trace {
+    fn start(history: Arc<History>, source: &str, endpoint: &str, flush_on_drop: bool) -> Self {
+        Self(Arc::new(Pending {
+            start: Instant::now(),
+            faults: ocak_engine::engine::profile::page_faults(),
+            row: Mutex::new(Row {
+                session: history.session.clone(),
+                timestamp: now(),
+                id: Uuid::new_v4().to_string(),
+                endpoint: endpoint.into(),
+                source: source.into(),
+                status: "cancelled".into(),
+                ..Row::default()
+            }),
+            history,
+            flush_on_drop,
+        }))
+    }
+
     fn row(&self) -> MutexGuard<'_, Row> {
         self.0.row.lock().unwrap()
     }
@@ -376,6 +374,11 @@ impl Trace {
         r.prompt_tokens = Some(t.prompt_n);
         r.prompt_ms = Some(t.prompt_ms);
         r.decode_ms = Some(ms);
+        let mut drafting = Box::<ocak_engine::engine::profile::DraftProfile>::default();
+        for result in results {
+            drafting.merge(&result.drafting);
+        }
+        r.drafting = Some(drafting);
         r.choices = Some(results.len());
         r.cached_tokens = Some(t.cache_n.min(t.prompt_n));
         r.gen_tokens = Some(count);
@@ -394,25 +397,69 @@ impl Trace {
     }
 }
 
+/// Direct CLI requests have no HTTP middleware or server shutdown hook. Record
+/// errors on early return and flush the completed row before the process exits.
+pub struct CliTrace(Trace);
+
+impl CliTrace {
+    pub fn start(command: &'static str, path: &Path) -> Self {
+        static HISTORY: std::sync::OnceLock<Arc<History>> = std::sync::OnceLock::new();
+        let history = HISTORY.get_or_init(|| History::open(history_directory(), &[]));
+        Self::with_history(history.clone(), command, path)
+    }
+
+    fn with_history(history: Arc<History>, command: &str, path: &Path) -> Self {
+        let trace = Trace::start(history, "CLI", command, true);
+        let model = match ocak_gguf::split_name(path) {
+            Some((prefix, 1, count)) if count > 1 => prefix,
+            _ => path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        };
+        trace.request(&model, command == "run", None, None);
+        trace.error();
+        Self(trace)
+    }
+
+    pub fn model(&self, entry: &ocak_gguf::catalog::CatalogEntry) {
+        self.0.model(entry);
+    }
+
+    pub fn ready(&self) {
+        self.0.ready(None);
+    }
+
+    pub fn success(self) {
+        self.0.row().status = "success".into();
+    }
+
+    pub fn generate(
+        self,
+        engine: &mut ocak_engine::NativeEngine,
+        req: &GenRequest,
+        on_chunk: impl FnMut(u32, &str) -> bool,
+    ) -> Result<GenResult, ocak_engine::EngineError> {
+        self.0.params(req, engine.max_ctx());
+        self.0.row().seed = Some(req.sampler.seed.to_string());
+        let result = engine.generate(req, on_chunk)?;
+        let reason = match result.finish_reason {
+            FinishReason::Stop => "stop",
+            FinishReason::Length => "length",
+            FinishReason::Cancelled => "cancelled",
+        };
+        self.0.finish(std::slice::from_ref(&result), reason);
+        Ok(result)
+    }
+}
+
 pub(crate) async fn capture(State(st): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
     if req.method() != axum::http::Method::POST {
         return next.run(req).await;
     }
-    let chat = req.headers().get("x-raptor-source").is_some_and(|v| v == "chat");
-    let trace = Trace(Arc::new(Pending {
-        start: Instant::now(),
-        faults: ocak_engine::engine::profile::page_faults(),
-        history: st.traces.clone(),
-        row: Mutex::new(Row {
-            session: st.traces.session.clone(),
-            timestamp: now(),
-            id: Uuid::new_v4().to_string(),
-            endpoint: req.uri().path().to_string(),
-            source: if chat { "UI Chat" } else { "Local API" }.into(),
-            status: "cancelled".into(),
-            ..Row::default()
-        }),
-    }));
+    let source = match req.headers().get("x-raptor-source").and_then(|v| v.to_str().ok()) {
+        Some("chat") => "UI Chat",
+        Some("cli") => "CLI",
+        _ => "Local API",
+    };
+    let trace = Trace::start(st.traces.clone(), source, req.uri().path(), false);
     req.extensions_mut().insert(trace.clone());
     let response = next.run(req).await;
     let mut r = trace.row();
@@ -432,44 +479,74 @@ mod tests {
         body::{to_bytes, Body},
         http::Request,
     };
+    use std::fs;
     use tower::ServiceExt;
 
     #[test]
-    fn journal_survives_restart_and_compaction_without_duplicates() {
+    fn journal_merges_legacy_and_concurrent_writers_across_restarts() {
         let dir = std::env::temp_dir().join(format!("raptor-traces-{}", Uuid::new_v4()));
-        let history = History::open(Some(&dir));
-        let timestamp = now();
-        let record = |id: usize, timestamp| {
-            drop(Pending {
-                start: Instant::now(),
-                faults: None,
-                history: history.clone(),
-                row: Mutex::new(Row {
-                    id: id.to_string(),
-                    session: history.session.clone(),
-                    timestamp,
-                    ..Row::default()
-                }),
-            });
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(".raptorllm-traces.jsonl");
+        let old = Row {
+            id: "old".into(),
+            session: "previous-build".into(),
+            timestamp: now() - 31 * 86_400_000,
+            ..Row::default()
         };
-        record(0, timestamp - 31 * 86_400_000);
-        record(1, timestamp - 29 * 86_400_000);
+        fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
+        let open = || History::open(Some(dir.clone()), std::slice::from_ref(&dir));
+        let history = open();
+        let cli = History::open(Some(dir.clone()), &[]);
+        let trace = Trace::start(history.clone(), "UI Chat", "/v1/chat/completions", false);
+        trace.request("first", true, None, None);
+        drop(trace);
         history.flush().unwrap();
-        for i in 2..1100 {
-            record(i, timestamp);
+        let trace = CliTrace::with_history(cli, "run", Path::new("private-dir/second-00001-of-00002.gguf"));
+        trace.ready();
+        trace.success();
+        history.flush().unwrap();
+        assert_eq!(history.log.lock().unwrap().rows.len(), 3);
+        drop(Trace::start(history.clone(), "Local API", "/v1/completions", false));
+        history.flush().unwrap();
+        // A new model folder still sees the migrated journal. Importing again is idempotent.
+        for restored in [History::open(Some(dir.clone()), &[]), open()] {
+            assert_ne!(restored.session, history.session);
+            let log = restored.log.lock().unwrap();
+            assert_eq!(log.rows.len(), 4);
+            assert_eq!(log.rows[0].id, "old");
+            assert_eq!(log.rows[1].model, "first");
+            assert_eq!(log.rows[2].source, "CLI");
+            assert_eq!(log.rows[2].model, "second");
+            assert_eq!(log.rows[2].status, "success");
+            assert!(log.rows[2].http_status.is_none());
+            assert_eq!(log.rows[3].source, "Local API");
         }
-        history.flush().unwrap();
-        record(1100, timestamp);
-        history.flush().unwrap();
-        let restored = History::open(Some(&dir));
-        assert_ne!(restored.session, history.session);
+        fs::remove_file(legacy).unwrap();
+        fs::remove_file(dir.join("traces.jsonl")).unwrap();
+        fs::remove_file(dir.join("traces.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn compaction_keeps_other_writers_and_recovers_a_partial_last_line() {
+        let dir = std::env::temp_dir().join(format!("raptor-traces-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traces.jsonl");
+        // Blank lines exercise the compaction threshold without thousands of requests.
+        fs::write(&path, format!("{}{{", "\n".repeat(LIMIT + 1022))).unwrap();
+        let desktop = History::open(Some(dir.clone()), &[]);
+        let cli = History::open(Some(dir.clone()), &[]);
+        drop(CliTrace::with_history(cli, "run", Path::new("failed.gguf")));
+        drop(Trace::start(desktop.clone(), "UI Chat", "/v1/chat/completions", false));
+        desktop.flush().unwrap();
+        let restored = History::open(Some(dir.clone()), &[]);
         let log = restored.log.lock().unwrap();
-        assert_eq!(log.rows.len(), 1100);
-        for (i, row) in log.rows.iter().enumerate() {
-            assert_eq!(row.session, history.session);
-            assert_eq!(row.id, (i + 1).to_string());
-        }
-        fs::remove_file(dir.join(".raptorllm-traces.jsonl")).unwrap();
+        assert_eq!(log.rows.len(), 2);
+        assert_eq!(log.rows[0].status, "error");
+        assert_eq!(log.rows[1].source, "UI Chat");
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(dir.join("traces.lock")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 
@@ -513,6 +590,8 @@ mod tests {
                 .header("content-type", "application/json");
             if route == "/v1/chat/completions" {
                 req = req.header("x-raptor-source", "chat");
+            } else if route == "/v1/completions" {
+                req = req.header("x-raptor-source", "cli");
             }
             let resp = app.clone().oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
             assert_eq!(resp.status(), 404);
@@ -532,7 +611,8 @@ mod tests {
         let rows = data["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 6);
         assert_eq!(rows[0]["source"], "UI Chat");
-        assert_eq!(rows[1]["source"], "Local API");
+        assert_eq!(rows[1]["source"], "CLI");
+        assert_eq!(rows[2]["source"], "Local API");
         assert_eq!(rows[0]["temperature"], 0.25);
         assert_eq!(rows[0]["seed"], "-9223372036854775808");
         assert!(rows.iter().all(|r| r["status"] == "error" && r["http_status"] == 404));
@@ -546,12 +626,13 @@ mod tests {
 
     #[test]
     fn stream_commits_on_last_handle_and_merges_choices() {
-        let history = History::open(None);
+        let history = History::open(None, &[]);
         let start = Instant::now();
         let trace = Trace(Arc::new(Pending {
             start,
             faults: None,
             history: history.clone(),
+            flush_on_drop: false,
             row: Mutex::new(Row {
                 session: history.session.clone(),
                 model: "tiny".into(),
@@ -562,7 +643,8 @@ mod tests {
         let stream = trace.clone();
         drop(trace);
         assert_eq!(history.summary(None).revision, 0);
-        let result = GenResult {
+        let mut result = GenResult {
+            drafting: Default::default(),
             text: "private reply".into(),
             tokens: vec![],
             logprobs: vec![],
@@ -579,6 +661,12 @@ mod tests {
                 ..Default::default()
             },
         };
+        result.drafting.drive.steps = 1;
+        result.drafting.drive.proposed = 3;
+        result.drafting.drive.accepted = 2;
+        result.drafting.mtp.steps = 1;
+        result.drafting.mtp.proposed = 1;
+        result.drafting.mtp.verify_ms = 12.;
         stream.finish(&[result.clone(), result], "length");
         drop(stream);
         assert_eq!(history.summary(Some("tiny")).last_speed, Some(50.));
@@ -591,6 +679,15 @@ mod tests {
         assert_eq!(row.prompt_ms, Some(20.));
         assert_eq!(row.decode_ms, Some(200.));
         assert_eq!(row.choices, Some(2));
+        let mut json = serde_json::to_value(row.as_ref()).unwrap();
+        assert_eq!(json["drafting"]["drive"]["proposed"], 6);
+        assert_eq!(json["drafting"]["drive"]["accepted"], 4);
+        assert_eq!(json["drafting"]["mtp"]["verify_ms"], 24.);
+        assert!(json["drafting"].get("lookup").is_none());
+        let restored: Row = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(restored.drafting.unwrap().mtp.steps, 2);
+        json.as_object_mut().unwrap().remove("drafting");
+        assert!(serde_json::from_value::<Row>(json).unwrap().drafting.is_none());
         assert_eq!(row.prompt_tokens, Some(20));
         assert_eq!(row.cached_tokens, Some(16));
         assert_eq!(row.gen_tokens, Some(10));

@@ -214,6 +214,8 @@ pub struct MtpDrafter {
     tok_e_scratch: Vec<f32>,
     max_ctx: usize,
     #[cfg(feature = "vulkan")]
+    pub(crate) device_bytes: Option<u64>,
+    #[cfg(feature = "vulkan")]
     gpu: Option<MtpGpu>,
     #[cfg(feature = "hip")]
     hip: Option<MtpHip>,
@@ -281,6 +283,8 @@ impl MtpDrafter {
             cfg,
             g,
             #[cfg(feature = "vulkan")]
+            device_bytes: None,
+            #[cfg(feature = "vulkan")]
             gpu: None,
             #[cfg(feature = "hip")]
             hip: None,
@@ -297,6 +301,7 @@ impl MtpDrafter {
         head_k: u32,
         head_m: u32,
     ) -> Result<(), EngineError> {
+        let before = ctx.device_buffer_bytes();
         let up_mat = |ti: &TensorInfo| -> Result<MtpGpuMat, EngineError> {
             let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Backend(e.to_string()))?;
             let raw = self.g.tensor_data(ti);
@@ -390,12 +395,13 @@ impl MtpDrafter {
             argmax_out: mk(4)?,
             head_hadamard,
             warm: None,
-            ctx,
+            ctx: ctx.clone(),
             head_buf,
             head_ty,
             head_k,
             head_m,
         });
+        self.device_bytes = Some(ctx.device_buffer_bytes().saturating_sub(before));
         // The drafter now runs on the GPU with its own KV cache: drop the host one (2 * max_ctx
         // rows, ~512 MB at long context) so it is neither kept nor zeroed on every reset().
         self.kv = Vec::new();

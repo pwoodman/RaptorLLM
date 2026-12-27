@@ -1,0 +1,38 @@
+Python|from typing import List, Optional\n\ndef find_NAME(data: List[str], key: str) -> Optional[str]:
+Python|if __name__ == "__main__":\n    main()
+Python|import json\nfrom pathlib import Path\n\ndef load_NAME(path: Path) -> dict:
+Python|for index, value in enumerate(NAME):\n    print(index, value)
+Rust|impl std::fmt::Display for NAME {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+Rust|#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn test_NAME() {
+Rust|use std::collections::HashMap;\n\nfn index_NAME(input: &str) -> HashMap<String, usize> {
+Go|package main\n\nimport (\n    "fmt"\n    "strings"\n)\n\nfunc NAME(
+Go|package main\n\nimport (\n	"fmt"\n	"strings"\n)\n\nfunc NAME(
+Go|if err != nil {\n		return nil, err\n	}
+Java|import java.util.*;\n\npublic class NAME {\n    public static void main(String[] args) {
+Java|public class NAME {\n    public static void main(String[] args) {\n        System.out.println(
+C|#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\nint NAME(
+C|int main(int argc, char *argv[]) {\n    if (argc < 2) {
+C++|#include <iostream>\n#include <vector>\n#include <algorithm>\n\nusing namespace std;
+C++|#include <iostream>\n#include <string>\n#include <vector>\n\nint main() {
+C#|using System;\nusing System.Collections.Generic;\nusing System.Linq;\n\npublic class NAME
+TypeScript|export interface NAME {\n  id: string;\n  name: string;\n}
+JavaScript|document.addEventListener('DOMContentLoaded', () => {\n  const NAME = document.getElementById(
+HTML|<!DOCTYPE html>\n<html lang="en">\n<head>\n    <meta charset="UTF-8">\n    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+HTML|<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+Bash|#!/usr/bin/env bash\nset -euo pipefail\n\nNAME() {
+PowerShell|Get-ChildItem -Path $NAME -Recurse -File | Where-Object { $_.Extension -eq '.txt' }
+PowerShell|Get-Process | Where-Object { $_.CPU -gt 0 } | Sort-Object CPU -Descending | Select-Object -First 5
+Browser|await page.getByRole("button", { name: "NAME" }).click();
+Browser|await page.getByRole("textbox", { name: "NAME" }).fill("demo");
+Agent|<tool_call>\n{"name": "lookup_NAME", "arguments": {"query": "sample"}}\n</tool_call>
+Agent|<tool_call>\n{"name": "list_NAME", "arguments": {"limit": 10}}\n</tool_call>
+Agent|{"name": "get_NAME", "arguments": {"id": 7}}
+Agent|{"name":"list_NAME","arguments":{"limit":20}}
+Agent|{"name":"find_NAME","arguments":{"query":"example"}}
+Agent|{\n  "name": "list_NAME",\n  "arguments": {\n    "limit": 10\n  }\n}
+Agent|{\n  "name": "find_NAME",\n  "arguments": {\n    "query": "sample"\n  }\n}
+Agent|{\n    "name": "get_NAME",\n    "arguments": {\n        "id": 1\n    }\n}
+Computer|{"type": "computer_call", "action": {"type": "click", "x": 250, "y": 440, "button": "left"}}
+Computer|{"type": "computer_call", "action": {"type": "scroll", "x": 380, "y": 620, "scroll_y": 100}}
+Computer|{\n  "type": "computer_call",\n  "action": {\n    "type": "click",\n    "x": 800,\n    "y": 450,\n    "button": "left"\n  }\n}
+Computer|{\n  "type": "computer_call",\n  "action": {\n    "type": "keypress",\n    "keys": ["Alt", "Tab"]\n  }\n}

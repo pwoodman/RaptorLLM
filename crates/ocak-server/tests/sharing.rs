@@ -49,6 +49,7 @@ async fn guest(port: u16, path: &str, headers: &str, expected: u16) -> String {
 async fn guest_access_is_separate_revocable_and_explicit() {
     use StatusCode as S;
     let cfg = ServerConfig {
+        history_dir: None,
         models_dirs: vec![std::env::temp_dir().join(uuid::Uuid::new_v4().to_string())],
         api_key: Some("admin".into()),
         additional_api_keys: vec!["admin2".into()],

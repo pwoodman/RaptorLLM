@@ -328,6 +328,9 @@
 .filters select:hover {
   border-color: #62738a;
 }
+.metrics-heading .filters {
+  flex-wrap: wrap;
+}
 .metrics-heading .filters select:first-child {
   flex: none;
   max-width: none;
@@ -866,7 +869,7 @@
     width: 100%;
   }
   .metrics-heading .filters select:last-child {
-    min-width: 0;
+    min-width: min(160px, 100%);
     max-width: none;
     flex: 1;
   }

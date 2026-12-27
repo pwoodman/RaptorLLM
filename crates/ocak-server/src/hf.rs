@@ -166,10 +166,21 @@ fn dest_name(repo: &str, path: &str) -> String {
         .unwrap_or(repo)
         .trim_end_matches("-GGUF")
         .trim_end_matches("-gguf");
-    match base.strip_prefix("mmproj") {
+    let name = match base.strip_prefix("mmproj") {
         Some(rest) if !base.to_lowercase().contains(&model.to_lowercase()) => format!("mmproj-{model}{rest}"),
         _ => base,
+    };
+    // Preserve split suffixes and projector prefixes, while keeping distinct
+    // remote folders distinct even when downloaded in separate jobs.
+    if let Some((dir, _)) = path.rsplit_once('/') {
+        use sha2::{Digest, Sha256};
+        if safe_file_name(&name) {
+            let key = format!("{:x}", Sha256::digest(dir.as_bytes()));
+            let (prefix, rest) = name.strip_prefix("mmproj-").map_or(("", name.as_str()), |s| ("mmproj-", s));
+            return format!("{prefix}{}-{rest}", &key[..12]);
+        }
     }
+    name
 }
 
 /// A file name that is safe to create in the models directory on every platform: no separators or drive prefixes
@@ -320,6 +331,7 @@ pub(crate) struct Job {
 #[derive(Default)]
 pub(crate) struct Downloads {
     jobs: Mutex<Vec<Arc<Job>>>,
+    journal: Mutex<()>,
     next: AtomicU64,
     /// One download at a time: the others wait here.
     slot: Mutex<()>,
@@ -435,14 +447,23 @@ pub(crate) fn fit(st: &AppState, repo: &str, ctx: usize, free: ocak_engine::fit:
     Ok(json!({ "repo": repo, "ctx": ctx, "files": out }))
 }
 
-/// Free bytes on the file system holding `dir` (an existing ancestor). Unix only; elsewhere the space check is skipped
-/// (a full disk still fails the download with a write error).
-#[cfg(not(unix))]
-pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let existing = dir.ancestors().find(|p| p.is_dir())?;
+    let wide: Vec<_> = existing.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: the terminated path and writable output live through the call.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn free_bytes(_: &Path) -> Option<u64> {
     None
 }
 
-/// Free bytes on the file system holding `dir` (an existing ancestor).
 #[cfg(unix)]
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     let mut p = dir;
@@ -489,7 +510,7 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String], expected_d
                 return Err(format!("{path}: this file name cannot be saved safely"));
             }
             // Two files of different folders (`Q4/model.gguf`, `Q8/model.gguf`) would overwrite each other.
-            if files.iter().any(|f: &JobFile| f.name == name) {
+            if files.iter().any(|f: &JobFile| f.name.eq_ignore_ascii_case(&name)) {
                 return Err(format!("{path}: another chosen file would be saved under the same name ({name})"));
             }
             files.push(JobFile {
@@ -507,46 +528,88 @@ pub(crate) fn start(st: &Arc<AppState>, repo: &str, paths: &[String], expected_d
     launch(st, repo, files)
 }
 
+fn destination_key(path: &Path) -> PathBuf {
+    // Canonicalize the existing prefix only. Newly created directories must
+    // map to the same key as they did at admission time.
+    let mut key = path.to_owned();
+    for ancestor in path.ancestors().skip(1) {
+        if let Ok(real) = std::fs::canonicalize(ancestor) {
+            if let Ok(tail) = path.strip_prefix(ancestor) {
+                key = real.join(tail);
+            }
+            break;
+        }
+    }
+    if cfg!(windows) {
+        PathBuf::from(key.to_string_lossy().to_lowercase())
+    } else {
+        key
+    }
+}
+
+fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let device = |p: &Path| p.ancestors().find_map(|p| p.metadata().ok().map(|m| m.dev()));
+        device(a) == device(b)
+    }
+    #[cfg(not(unix))]
+    {
+        destination_key(a).components().next() == destination_key(b).components().next()
+    }
+}
+
+fn remaining(f: &JobFile) -> u64 {
+    // Existing final files stay in place until every staged shard verifies.
+    let part = part_path(&f.dest).metadata().map_or(0, |m| m.len());
+    if part > f.size {
+        f.size
+    } else {
+        f.size - part
+    }
+}
+
+fn check_space(dir: &Path, files: &[JobFile], reserved: u64) -> Result<(), String> {
+    let need = files.iter().fold(reserved, |sum, f| sum.saturating_add(remaining(f)));
+    if let Some(free) = free_bytes(dir) {
+        if need.saturating_add(1 << 30) > free {
+            return Err(format!(
+                "not enough disk space: {:.1} GB needed including queued transfers plus 1 GiB reserve, {:.1} GB free",
+                need as f64 / 1e9,
+                free as f64 / 1e9
+            ));
+        }
+    } else if cfg!(windows) {
+        return Err("Cannot check free space on the destination drive".into());
+    }
+    Ok(())
+}
+
 /// Queues a job for `files` (checked for free space and for a running download of the same file).
 fn launch(st: &Arc<AppState>, repo: &str, files: Vec<JobFile>) -> Result<Value, String> {
     // A resumed transfer stays on its original drive, even after a folder switch.
     let dir = files.first().and_then(|f| f.dest.parent()).ok_or("missing destination")?;
     let dl = &st.downloads;
-    // Bytes still to fetch (finished files and partial downloads count as done), against free space, with a margin.
-    let have = |f: &JobFile| {
-        if std::fs::metadata(&f.dest).ok().is_some_and(|m| m.len() == f.size) {
-            f.size
-        } else {
-            std::fs::metadata(part_path(&f.dest)).map(|m| m.len().min(f.size)).unwrap_or(0)
-        }
-    };
-    let need: u64 = files.iter().map(|f| f.size - have(f)).sum();
-    if let Some(free) = free_bytes(dir) {
-        if need + (1 << 30) > free {
-            return Err(format!(
-                "not enough disk space: {:.1} GB needed, {:.1} GB free",
-                need as f64 / 1e9,
-                free as f64 / 1e9
-            ));
-        }
-    }
-    {
-        let jobs = dl.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        // A cancelled job still winding down does not count: the new one waits for the download slot it holds.
-        let busy = |j: &Job| {
-            !j.cancel.load(Ordering::Relaxed)
-                && matches!(
-                    *j.state.lock().unwrap_or_else(|e| e.into_inner()),
-                    JobState::Queued | JobState::Running | JobState::Verifying
-                )
-        };
-        if jobs
-            .iter()
-            .any(|j| busy(j) && j.files.iter().any(|f| files.iter().any(|n| n.dest == f.dest)))
-        {
-            return Err("already downloading".into());
+    let mut jobs = dl.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reserved = 0u64;
+    for job in jobs.iter().filter(|j| {
+        !j.cancel.load(Ordering::Relaxed)
+            && matches!(
+                *j.state.lock().unwrap_or_else(|e| e.into_inner()),
+                JobState::Queued | JobState::Running | JobState::Verifying
+            )
+    }) {
+        for f in &job.files {
+            if files.iter().any(|n| destination_key(&n.dest) == destination_key(&f.dest)) {
+                return Err("already downloading".into());
+            }
+            if same_volume(&f.dest, dir) {
+                reserved = reserved.saturating_add(remaining(f));
+            }
         }
     }
+    check_space(dir, &files, reserved)?;
     let total = files.iter().map(|f| f.size).sum();
     let job = Arc::new(Job {
         id: dl.next.fetch_add(1, Ordering::Relaxed) + 1,
@@ -559,14 +622,16 @@ fn launch(st: &Arc<AppState>, repo: &str, files: Vec<JobFile>) -> Result<Value, 
         cancel: AtomicBool::new(false),
         current: Mutex::new(String::new()),
     });
-    dl.jobs.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&job));
+    jobs.push(Arc::clone(&job));
+    drop(jobs);
     persist(st);
     let st2 = Arc::clone(st);
     let j2 = Arc::clone(&job);
-    std::thread::Builder::new()
-        .name("hf-download".into())
-        .spawn(move || run(&st2, &j2))
-        .map_err(|e| e.to_string())?;
+    if let Err(e) = std::thread::Builder::new().name("hf-download".into()).spawn(move || run(&st2, &j2)) {
+        *job.state.lock().unwrap() = JobState::Failed(e.to_string());
+        persist(st);
+        return Err(e.to_string());
+    }
     Ok(job_json(&job))
 }
 
@@ -593,27 +658,43 @@ fn run(st: &Arc<AppState>, job: &Arc<Job>) {
         return;
     }
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
-    let mut base = 0u64;
-    for f in &job.files {
-        *job.current.lock().unwrap_or_else(|e| e.into_inner()) = f.name.clone();
-        let r = fetch(job, f, base);
-        if r.is_ok() {
-            base += f.size;
-            job.done.store(base, Ordering::Relaxed);
-        }
-        if let Err(e) = r {
-            let cancelled = job.cancel.load(Ordering::Relaxed);
-            *job.state.lock().unwrap_or_else(|e| e.into_inner()) = if cancelled { JobState::Cancelled } else { JobState::Failed(e) };
-            persist(st);
-            st.rescan();
-            return;
-        }
-    }
-    *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Done;
+    let result = stage_job(job).and_then(|files| {
+        let _load = st.load_lock.blocking_lock();
+        let _scan = st.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
+        publish_files(&files, &job.cancel)
+    });
+    *job.state.lock().unwrap_or_else(|e| e.into_inner()) = match result {
+        Ok(()) => JobState::Done,
+        Err(_) if job.cancel.load(Ordering::Relaxed) => JobState::Cancelled,
+        Err(e) => JobState::Failed(e),
+    };
     persist(st);
-    let n = st.rescan();
-    tracing::info!(repo = %job.repo, models = n, "download finished, catalog rescanned");
+    st.rescan();
 }
+
+fn stage_job(job: &Job) -> Result<Vec<&JobFile>, String> {
+    let mut base = 0;
+    let mut staged = Vec::new();
+    let dir = job.files.first().and_then(|f| f.dest.parent()).ok_or("missing destination")?;
+    publication::recover(dir).map_err(|e| e.to_string())?;
+    check_space(dir, &job.files, 0)?;
+    for f in &job.files {
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        *job.current.lock().unwrap_or_else(|e| e.into_inner()) = f.name.clone();
+        if fetch(job, f, base)? {
+            staged.push(f);
+        }
+        base += f.size;
+        job.done.store(base, Ordering::Relaxed);
+    }
+    Ok(staged)
+}
+
+mod publication;
+use publication::publish_files;
+pub(crate) use publication::recover_library;
 
 fn file_sha256(path: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
@@ -630,17 +711,19 @@ fn file_sha256(path: &Path) -> Option<String> {
     Some(format!("{:x}", h.finalize()))
 }
 
-/// Downloads one file to `<dest>.part` (resuming a partial one), checks size and SHA-256, renames it into place.
-fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
+/// Return true for a newly verified staging file. Never unlink the live model here.
+fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<bool, String> {
     use sha2::{Digest, Sha256};
-    if std::fs::metadata(&f.dest).ok().is_some_and(|m| m.len() == f.size) {
-        // Same size is not proof: a corrupt or different file of that size would never be fetched again. Hugging Face
-        // publishes the digest of GGUF files, so check it.
-        match &f.sha256 {
-            Some(want) if file_sha256(&f.dest).as_deref() != Some(want.as_str()) => {
-                let _ = std::fs::remove_file(&f.dest);
+    if f.dest.try_exists().map_err(|e| e.to_string())? {
+        let want = f
+            .sha256
+            .as_ref()
+            .ok_or("Cannot replace an existing file without a published checksum")?;
+        if f.dest.metadata().map_err(|e| e.to_string())?.len() == f.size {
+            let found = file_sha256(&f.dest).ok_or("Cannot verify existing model. Original retained")?;
+            if &found == want {
+                return Ok(false);
             }
-            _ => return Ok(()), // already downloaded
         }
     }
     if let Some(d) = f.dest.parent() {
@@ -778,13 +861,13 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
             return Err(format!("{}: checksum mismatch, the file was discarded", f.name));
         }
     }
-    // On disk before it gets its name, so a power loss cannot leave a damaged file that looks complete.
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&part) {
-        let _ = file.sync_all();
-    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| format!("Cannot sync staging file: {e}"))?;
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
-    std::fs::rename(&part, &f.dest).map_err(|e| format!("rename failed: {e}"))?;
-    Ok(())
+    Ok(true)
 }
 
 fn job_json(j: &Job) -> Value {
@@ -879,6 +962,7 @@ fn jobs_file(st: &AppState) -> Option<PathBuf> {
 
 /// Writes the job list next to the models (atomically), so a restart does not forget what was downloading.
 fn persist(st: &AppState) {
+    let _writer = st.downloads.journal.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = jobs_file(st) else { return };
     let jobs: Vec<Value> = st
         .downloads
@@ -1043,10 +1127,8 @@ mod tests {
             dest_name("unsloth/gemma-3-4b-it-GGUF", "mmproj-F16.gguf"),
             "mmproj-gemma-3-4b-it-F16.gguf"
         );
-        assert_eq!(
-            dest_name("unsloth/gemma-3-4b-it-GGUF", "sub/gemma-3-4b-it-Q4_K_M.gguf"),
-            "gemma-3-4b-it-Q4_K_M.gguf"
-        );
+        assert_ne!(dest_name("o/r", "Q4/test.gguf"), dest_name("o/r", "Q8/test.gguf"));
+        assert_eq!(split_part(&dest_name("o/r", "Q4/test-00001-of-00002.gguf")), Some((1, 2)));
         assert_eq!(dest_name("x/Foo-GGUF", "mmproj-Foo-f16.gguf"), "mmproj-Foo-f16.gguf");
         assert_eq!(enc("a b/ç"), "a%20b%2F%C3%A7");
     }
@@ -1056,6 +1138,75 @@ mod tests {
             models_dirs: vec![dir.to_path_buf()],
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn checksum_failure_keeps_existing_model() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("test.gguf");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(part_path(&dest), b"bad").unwrap();
+        let file = JobFile {
+            path: "test.gguf".into(),
+            name: "test.gguf".into(),
+            size: 3,
+            sha256: Some("0".repeat(64)),
+            dest: dest.clone(),
+        };
+        let job = Job {
+            id: 0,
+            repo: "test/model".into(),
+            files: vec![file],
+            total: 3,
+            done: 0.into(),
+            speed: 0.into(),
+            state: Mutex::new(JobState::Running),
+            cancel: false.into(),
+            current: Mutex::new(String::new()),
+        };
+        assert!(stage_job(&job).err().unwrap().contains("checksum mismatch"));
+        assert_eq!(std::fs::read(dest).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replacement_rolls_back_and_cancel_preserves_originals() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = (1..=2)
+            .map(|i| {
+                let name = format!("test-{i:05}-of-00002.gguf");
+                let dest = dir.join(&name);
+                std::fs::write(&dest, b"old").unwrap();
+                JobFile {
+                    path: name.clone(),
+                    name,
+                    dest,
+                    size: 3,
+                    sha256: None,
+                }
+            })
+            .collect();
+        let all = files.iter().collect::<Vec<_>>();
+        std::fs::write(part_path(&files[1].dest), b"new").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(publish_files(&all, &cancel).is_err());
+        for f in &files {
+            assert_eq!(std::fs::read(&f.dest).unwrap(), b"old");
+        }
+        assert_eq!(remaining(&files[1]), 0);
+        assert!(check_space(&dir, &files, u64::MAX).is_err());
+        std::fs::write(part_path(&files[0].dest), b"new").unwrap();
+        assert!(publish_files(&all, &AtomicBool::new(true)).is_err());
+        for f in &files {
+            assert_eq!(std::fs::read(&f.dest).unwrap(), b"old");
+        }
+        publish_files(&all, &cancel).unwrap();
+        for f in &files {
+            assert_eq!(std::fs::read(&f.dest).unwrap(), b"new");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1075,7 +1226,8 @@ mod tests {
         };
         {
             let _slot = st.downloads.slot.lock().unwrap();
-            let response = launch(&st, "o/r", vec![file]).unwrap();
+            let response = launch(&st, "o/r", vec![file.clone()]).unwrap();
+            assert_eq!(launch(&st, "o/r", vec![file]).unwrap_err(), "already downloading");
             assert_eq!(response["state"], "queued");
             assert_eq!(response["files"][0]["path"], "Q4/test.gguf");
         }

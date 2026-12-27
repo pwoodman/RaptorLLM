@@ -25,6 +25,7 @@ async fn choose_restart_reset_and_restore_original_job_destination() {
     let base = root.join("models");
     let custom = root.join("second drive");
     let cfg = ServerConfig {
+        history_dir: None,
         models_dirs: vec![base.clone()],
         presets_path: base.join("models-preset.ini"),
         api_key: None,

@@ -37,6 +37,12 @@ fn prefill_chunk(native: usize) -> usize {
     cap.map_or(native, |c: usize| c.clamp(1, native))
 }
 
+// Combine short queued prompts within one native token budget. Never
+// split a second prompt to fill leftover space or wait for arrivals.
+fn admit_next(remaining: usize, budget: usize, elapsed: std::time::Duration) -> bool {
+    remaining > 0 && remaining <= budget && elapsed < std::time::Duration::from_millis(50)
+}
+
 type JobParts = (
     GenRequest,
     Option<mpsc::Sender<String>>,
@@ -166,7 +172,7 @@ impl BatchCoordinator {
                     done_tx,
                 }))
             }
-            Ok(Generated::Done(gr)) => Ok(gr),
+            Ok(Generated::Done(gr)) => Ok(*gr),
             Err(e) => Err(e),
         };
         if let Ok(gr) = &res {
@@ -444,6 +450,15 @@ impl BatchCoordinator {
             // Continuous batching loop: admit newly arrived compatible jobs between every decode step!
             let mut pending: Vec<PendingJob> = Vec::new();
             let mut busy_at: Option<usize> = None;
+            // Extract slots slice temporarily for step_slots
+            let mut slots_tmp: Vec<ActiveSlot> = Vec::with_capacity(MAX_BATCH_SLOTS);
+            let mut metas: Vec<(
+                Option<mpsc::Sender<String>>,
+                oneshot::Sender<Result<GenResult, String>>,
+                Option<mpsc::UnboundedSender<TokenLogprob>>,
+                usize,
+                GenRequest,
+            )> = Vec::with_capacity(MAX_BATCH_SLOTS);
             while !live.is_empty() || !pending.is_empty() {
                 // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
                 while live.len() + pending.len() < MAX_BATCH_SLOTS {
@@ -481,7 +496,10 @@ impl BatchCoordinator {
                     // While other slots stream, evaluate this prompt in chunks between their decode steps.
                     if (!live.is_empty() || !pending.is_empty()) && active.engine.can_chunk_prefill(&greq) {
                         match active.engine.begin_slot_chunked(greq.clone()) {
-                            Ok(slot) => {
+                            Ok(mut slot) => {
+                                if !live.is_empty() {
+                                    slot.defer_drafter();
+                                }
                                 pending.push(PendingJob {
                                     slot,
                                     greq,
@@ -586,18 +604,19 @@ impl BatchCoordinator {
                     continue;
                 }
 
-                // Evaluate one chunk of the oldest pending prompt; when it completes the slot joins the decode
-                // batch right away (the executor still holds that prompt's last logits).
-                if !pending.is_empty() {
+                // Finish each slot while its own logits are still current.
+                let started = Instant::now();
+                let chunk = prefill_chunk(active.engine.prefill_chunk_hint());
+                let mut budget = chunk;
+                while !pending.is_empty() {
                     if pending[0].done_tx.is_closed() {
                         let pj = pending.remove(0);
                         active.engine.abort_pending(pj.slot);
                     } else {
-                        let adv = // One executor prefill chunk per decode step: long prompts no longer stall the slots that are already
-                        // streaming (head-of-line blocking), and the result is bit-identical to unchunked evaluation.
-                        active.engine.advance_prefill(&mut pending[0].slot, prefill_chunk(active.engine.prefill_chunk_hint()));
-                        match adv {
-                            Ok(false) => {}
+                        let remaining = pending[0].slot.remaining();
+                        budget = budget.saturating_sub(remaining);
+                        match active.engine.advance_prefill(&mut pending[0].slot, chunk) {
+                            Ok(false) => break,
                             Ok(true) => {
                                 let PendingJob {
                                     slot,
@@ -654,20 +673,17 @@ impl BatchCoordinator {
                             }
                         }
                     }
+                    if !pending
+                        .first()
+                        .is_some_and(|p| admit_next(p.slot.remaining(), budget, started.elapsed()))
+                    {
+                        break;
+                    }
                 }
                 if live.is_empty() {
                     continue; // only prompts still being evaluated: no decode step this round
                 }
 
-                // Extract slots slice temporarily for step_slots
-                let mut slots_tmp: Vec<ActiveSlot> = Vec::with_capacity(live.len());
-                let mut metas: Vec<(
-                    Option<mpsc::Sender<String>>,
-                    oneshot::Sender<Result<GenResult, String>>,
-                    Option<mpsc::UnboundedSender<TokenLogprob>>,
-                    usize,
-                    GenRequest,
-                )> = Vec::with_capacity(live.len());
                 for lj in live.drain(..) {
                     slots_tmp.push(lj.slot);
                     metas.push((lj.token_tx, lj.done_tx, lj.lp_tx, lj.lp_sent, lj.greq));
@@ -694,7 +710,7 @@ impl BatchCoordinator {
                 match step_res {
                     Ok(done_flags) => {
                         for ((slot, (token_tx, done_tx, lp_tx, mut lp_sent, greq)), is_done) in
-                            slots_tmp.into_iter().zip(metas).zip(done_flags)
+                            slots_tmp.drain(..).zip(metas.drain(..)).zip(done_flags)
                         {
                             if let Some(tx) = &lp_tx {
                                 for l in &slot.logprobs()[lp_sent..] {
@@ -724,7 +740,7 @@ impl BatchCoordinator {
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        for (slot, (_tx, done_tx, _lp, _n, _greq)) in slots_tmp.into_iter().zip(metas) {
+                        for (slot, (_tx, done_tx, _lp, _n, _greq)) in slots_tmp.drain(..).zip(metas.drain(..)) {
                             let _ = active.engine.close_slot(slot);
                             let _ = done_tx.send(Err(msg.clone()));
                         }
@@ -749,6 +765,15 @@ impl BatchCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_prompts_share_bounded_prefill_budget() {
+        use std::time::Duration;
+        assert!(admit_next(64, 64, Duration::ZERO));
+        assert!(!admit_next(65, 64, Duration::ZERO));
+        assert!(!admit_next(1, 0, Duration::ZERO));
+        assert!(!admit_next(1, 64, Duration::from_millis(50)));
+    }
 
     #[test]
     fn idle_timer_is_single_use() {

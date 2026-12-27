@@ -948,6 +948,7 @@ async fn image_chat_roundtrip(backend: BackendKind) {
 fn catalog_entry(id: &str, path: std::path::PathBuf) -> ocak_gguf::catalog::CatalogEntry {
     ocak_gguf::catalog::CatalogEntry {
         id: id.to_string(),
+        revision: String::new(),
         path,
         size_bytes: 0,
         arch: "gemma3".into(),
@@ -1052,6 +1053,42 @@ fn tiny_gguf(path: &std::path::Path) {
     b.extend_from_slice(&5u64.to_le_bytes());
     b.extend_from_slice(b"llama");
     std::fs::write(path, b).unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_catalog_entries_survive_delete_rescan_and_restart() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    for sub in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        tiny_gguf(&dir.join(sub).join("same.gguf"));
+    }
+    let cfg = ServerConfig {
+        models_dirs: vec![dir.clone()],
+        ..Default::default()
+    };
+    let st = AppState::new(cfg.clone());
+    let models = st.catalog();
+    let app = build_router(st.clone());
+    assert_ne!(models[0].id, models[1].id);
+    assert!(st.find_model("same").is_none());
+    assert_eq!(call(&app, "DELETE", "/v1/ocak/models/same", None).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        call(&app, "DELETE", &format!("/v1/ocak/models/{}", models[1].id), None).await.0,
+        StatusCode::OK
+    );
+    assert!(models[0].path.is_file());
+    assert!(!models[1].path.exists());
+    let reopened = AppState::new(cfg);
+    assert_eq!(reopened.catalog()[0].id, models[0].id);
+    std::fs::rename(&models[0].path, dir.join("previous")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    tiny_gguf(&models[0].path);
+    assert!(!reopened.current_entry(&models[0]));
+    assert_eq!(
+        call(&app, "DELETE", &format!("/v1/ocak/models/{}", models[0].id), None).await.0,
+        StatusCode::CONFLICT
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

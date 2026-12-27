@@ -1,5 +1,5 @@
 import type { Status } from './api'
-import type { History, Trace } from './telemetry'
+import type { DraftCounters, DraftSource, History, Trace } from './telemetry'
 
 export type Layer = {
   ms: number
@@ -184,4 +184,56 @@ export function findings(status: Status, profile?: Profile, row?: Trace) {
       ])
   }
   return notes
+}
+
+export const draftNames: Record<DraftSource, string> = {
+  drive: 'Raptor Drive',
+  mtp: 'MTP',
+  model: 'Draft model',
+  dflash: 'DFlash',
+  self_draft: 'Self-draft',
+  lookup: 'Prompt lookup',
+  plain: 'plain',
+}
+
+export function draftSources(row?: Trace) {
+  return (Object.keys(draftNames) as DraftSource[]).filter(
+    (source) => source !== 'plain' && row?.drafting?.[source]?.proposed,
+  )
+}
+
+// Each verified step advances one base token plus the emitted draft prefix.
+// Time the whole step, including misses, catch-up and rollback.
+export function stepRate(c?: DraftCounters) {
+  return c && c.steps && c.step_ms > 0 ? ((c.steps + c.accepted) * 1000) / c.step_ms : null
+}
+
+export function stepComparison(row: Trace, source: DraftSource) {
+  const stats = row.drafting
+  const current = stats?.[source]
+  const rate = stepRate(current)
+  if (!current || !rate || current.steps < 5 || row.choices !== 1) return null
+  // Native MTP can cover almost every step, leaving no plain sample.
+  for (const key of ['plain', 'mtp'] as const) {
+    const other = stats?.[key]
+    const baseline = stepRate(other)
+    if (key !== source && other && other.steps >= 5 && baseline)
+      return { name: draftNames[key], baseline, change: rate / baseline - 1 }
+  }
+  return null
+}
+
+export function comparisonRuns(history: History, row: Trace) {
+  if (row.choices !== 1 || !row.gen_speed || row.load_id == null) return []
+  return generations(history, row.session, row.model)
+    .filter(
+      (r) =>
+        r.id !== row.id &&
+        r.load_id != null &&
+        r.choices === 1 &&
+        r.gen_speed &&
+        r.quant === row.quant &&
+        r.drafting,
+    )
+    .slice(0, 100)
 }

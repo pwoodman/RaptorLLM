@@ -51,7 +51,12 @@ fn add_pre_norm(
     n: u32,
     batch: u32,
 ) {
-    if c.pre_norms {
+    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if c.pre_norms && !*FUSED.get_or_init(|| !std::env::var("OCAK_FUSED_RESIDUAL").is_ok_and(|s| s == "0")) {
+        rec.add(x, x_off, r, r_off, n * batch);
+        rec.barrier();
+        rec.rms_norm_batch(x, x_off, w, 0, out, out_off, n, c.eps, batch);
+    } else if c.pre_norms {
         rec.add_rms_norm_batch(x, x_off, r, r_off, w, 0, out, out_off, n, c.eps, batch);
     } else {
         rec.add(x, x_off, r, r_off, n * batch);

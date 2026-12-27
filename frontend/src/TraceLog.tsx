@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { ArrowDown, ArrowUp, Download, Search, X, ChevronLeft, ChevronRight } from 'lucide-react'
 import { benchmark, type Trace } from './telemetry'
+import { draftNames, draftSources, pct, ms } from './diagnostics'
 import { RequestTimeline } from './DeepDive'
 
 const columns = {
@@ -19,6 +20,7 @@ const keys = Object.keys(columns) as Column[]
 export const latency = (n: number | null) =>
   n == null ? '—' : n < 1000 ? Math.round(n) + ' ms' : (n / 1000).toFixed(2) + ' s'
 const clock = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric',
   month: 'short',
   day: 'numeric',
   hourCycle: 'h23',
@@ -119,6 +121,22 @@ function Drawer({ trace: t, close }: { trace: Trace; close: () => void }) {
         <h2 className="parameter-title">Request timing &amp; source</h2>
         <RequestTimeline row={t} />
         {fields(detail)}
+        {draftSources(t).map((key) => {
+          const c = t.drafting![key]!
+          return (
+            <div key={key}>
+              <h2>{draftNames[key]}</h2>
+              {fields({
+                'Accepted / proposed': c.accepted + ' / ' + c.proposed + ' · ' + pct(c.accepted, c.proposed),
+                'Output share': pct(c.accepted, t.gen_tokens ?? 0),
+                'Verify steps': c.steps,
+                'Draft & setup': ms(c.setup_ms),
+                Verification: ms(c.verify_ms),
+                'Total step time': ms(c.step_ms),
+              })}
+            </div>
+          )
+        })}
         <h2>Request parameters</h2>
         {fields(params)}
         <h2>Export benchmark</h2>
@@ -306,10 +324,10 @@ export function TraceLog({
             'No requests match these filters.'
           ) : (
             <>
-              No requests yet. Send a message in <a href="#chat">Chat</a> to see timings.
+              No saved runs yet. Send a message in <a href="#chat">Chat</a> or run inference with the CLI.
             </>
           )}
-          {live && !q && reset && <button onClick={reset}>Show all models for 30 days</button>}
+          {live && !q && reset && <button onClick={reset}>Show all saved runs</button>}
         </p>
       )}
       {filtered.length > limit && (

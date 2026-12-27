@@ -161,7 +161,7 @@ pub(crate) async fn anthropic_messages(
     }
     // Forced tool_choice: prefill the reply with the open call when it starts with the answer.
     let call_prefix = if has_tools && !started_in_think {
-        tool_choice.prefill_for(dialect).unwrap_or_default()
+        tool_choice.prefill_reply(dialect, &mut prompt)
     } else {
         String::new()
     };
@@ -187,25 +187,23 @@ pub(crate) async fn anthropic_messages(
     }
     // Every image marker expands to one token per image patch.
     let image_extra: usize = images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
-    let input_tokens = cached_token_count(entry.path.clone(), prompt.clone(), true)
-        .await
-        .map(|n| n + image_extra);
+    let Some(count) = st.input_count(&entry, prompt.clone(), true).await else {
+        return (StatusCode::BAD_REQUEST,Json(json!({"type":"error","error":{"type":"invalid_request_error","message":"Cannot count the complete input. Reload the model and retry."}}))).into_response();
+    };
+    let input_tokens = count.saturating_add(image_extra);
     let max_ctx = st.max_ctx_of(&entry.id);
-    if let Some(n) = input_tokens {
-        if max_ctx > 0 && n >= max_ctx {
-            let msg = format!("prompt is too long: {n} tokens > {} maximum", max_ctx - 1);
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": msg } })),
-            )
-                .into_response();
-        }
+    if input_tokens >= max_ctx || req.max_tokens == 0 {
+        let msg = format!("prompt is too long or no reply requested: {input_tokens} tokens, {max_ctx} context");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"type":"error","error":{"type":"invalid_request_error","message":msg}})),
+        )
+            .into_response();
     }
-    let input_tokens = input_tokens.unwrap_or(0);
     let greq = GenRequest {
         prompt: prompt.into(),
         parse_special: true,
-        max_tokens: req.max_tokens,
+        max_tokens: req.max_tokens.min(max_ctx - input_tokens),
         sampler: preset_sampler(&st, &entry.id, req.temperature, req.top_p, req.top_k),
         stop: req
             .stop_sequences
@@ -609,9 +607,10 @@ pub(crate) async fn cached_token_count(path: std::path::PathBuf, text: String, p
 }
 
 pub(crate) fn cached_tokenizer(path: std::path::PathBuf) -> Option<Arc<ocak_tok::Tokenizer>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, Arc<ocak_tok::Tokenizer>>>> = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<ocak_tok::Tokenizer>>>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path).cloned();
+    let revision = ocak_gguf::digest::model_revision(&path).ok()?;
+    let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&revision).cloned();
     Some(match cached {
         Some(t) => t,
         None => {
@@ -621,7 +620,10 @@ pub(crate) fn cached_tokenizer(path: std::path::PathBuf) -> Option<Arc<ocak_tok:
             if guard.len() >= 16 {
                 guard.clear();
             }
-            guard.insert(path, Arc::clone(&t));
+            if ocak_gguf::digest::model_revision(&path).ok()? != revision {
+                return None;
+            }
+            guard.insert(revision, Arc::clone(&t));
             t
         }
     })

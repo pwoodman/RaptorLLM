@@ -97,6 +97,34 @@ fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], 
     }
 }
 
+// Align with a normal executor chunk so the extra export doesn't change
+// prefill tiling. Keep the final 256 rows together for native MTP warmup.
+pub(super) fn edit_checkpoint(turn: usize, cached: usize, chunk: usize) -> Option<usize> {
+    let span = turn.saturating_sub(cached);
+    if span < 2048 || chunk == 0 {
+        return None;
+    }
+    let offset = (span - 256) / chunk * chunk;
+    (offset >= 1024).then_some(cached + offset)
+}
+
+#[test]
+fn suffix_edit_requires_the_whole_checkpoint() {
+    let at = edit_checkpoint(15917, 0, 256).unwrap();
+    assert_eq!(at, 15616);
+    assert_eq!(edit_checkpoint(15917, at, 256), None);
+    assert_eq!(edit_checkpoint(15917, 15917, 256), None);
+    assert_eq!(edit_checkpoint(1031, 0, 128), None);
+    assert_eq!(edit_checkpoint(4096, 15, 512), Some(3599));
+    let mut prompt = vec![1; 15922];
+    let checkpoint = (prompt[..at].to_vec(), vec![42]);
+    prompt[15900] = 2;
+    assert_eq!(resume_len(&[], Some(&checkpoint), &prompt, prompt.len() - 1), at);
+    prompt[at - 1] = 2;
+    assert_eq!(resume_len(&[], Some(&checkpoint), &prompt, prompt.len() - 1), 0);
+    assert_eq!(resume_len(&[], Some(&checkpoint), &checkpoint.0, at - 1), 0);
+}
+
 /// Shortest prefix (tokens before the final turn) worth a turn-start snapshot (`linear_snap_point`).
 fn linear_snap_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -369,6 +397,7 @@ impl NativeEngine {
         let resume = best.map(|(_, i)| self.parked.remove(i));
         self.park_live()?;
         if let Some(p) = resume {
+            self.linear_edit = None;
             if self.exec.unpark_sequence(p.id)? {
                 eprintln!("ocak: resumed a parked {}-token sequence from host memory", p.len);
                 self.linear_cached = p.tokens;
@@ -387,6 +416,7 @@ impl NativeEngine {
         if park_max() == 0 || !self.exec.supports_hybrid_slots() || len < park_min(&self.cfg.arch) {
             return Ok(());
         }
+        self.linear_edit = None;
         let tokens = std::mem::take(&mut self.linear_cached);
         let snap = self.linear_snap.take();
         self.park_clock += 1;
@@ -516,11 +546,22 @@ impl NativeEngine {
     pub(super) fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
+            // Offer the earlier state only when both longer histories miss.
+            // Do this before parking, which can replace the backing KV.
+            let limit = tokens.len().saturating_sub(1);
+            if self.linear_edit.is_some() {
+                let earlier = resume_len(&[], self.linear_edit.as_ref(), tokens, limit);
+                let primary = resume_len(&self.linear_cached, self.linear_snap.as_ref(), tokens, limit);
+                if earlier == 0 {
+                    self.linear_edit = None;
+                } else if earlier > primary {
+                    self.linear_snap = self.linear_edit.take();
+                }
+            }
             self.swap_in_parked(tokens)?;
             self.trim_parked();
             let cached = std::mem::take(&mut self.linear_cached);
             let snap = self.linear_snap.take();
-            let limit = tokens.len().saturating_sub(1);
             let lcp = cached.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
             if (end_snap_arch(&self.cfg.arch) || turn_snap_arch(&self.cfg.arch)) && !(lcp > 0 && lcp == cached.len()) {
                 // The next chat turn re-renders the previous reply, so it rarely extends the whole previous
@@ -551,6 +592,7 @@ impl NativeEngine {
             if usable > 0 {
                 return Ok((usable, Vec::new()));
             }
+            self.linear_edit = None;
             self.exec.reset_recurrent()?;
             return Ok((0, Vec::new()));
         }

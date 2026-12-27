@@ -129,7 +129,80 @@ fn fit_prompt_tokens(tokens: &[u32], max_ctx: usize, reserve: usize) -> (Vec<u32
     (kept, tokens.len() - limit)
 }
 
+struct PromptInput {
+    tokens: Vec<u32>,
+    spans: Vec<ImageSpan>,
+    cache_keys: Vec<u32>,
+    dropped: usize,
+}
+
 impl NativeEngine {
+    /// The solo and interleaved paths must use identical input and image-aware cache keys.
+    fn prepare_prompt(&mut self, req: &GenRequest, prompt_tokens: Option<&[u32]>) -> Result<PromptInput, EngineError> {
+        let mut tokens = match prompt_tokens {
+            Some(t) => t.to_vec(),
+            None => self.tokenizer.encode(&req.prompt, true, req.parse_special),
+        };
+        if tokens.is_empty() {
+            if let Some(b) = self.tokenizer.bos() {
+                tokens.push(b);
+            } else {
+                tokens.push(0);
+            }
+        }
+        self.check_tokens(&tokens)?;
+        if self.cfg.canvas.is_some() {
+            Self::check_canvas_request(req)?;
+        }
+        // Each image marker later expands to its patch tokens, so trim against the context left after them (the
+        // markers of dropped turns are not kept, but the expansion check below rejects a prompt that lost one).
+        let image_extra: usize = req.images.iter().map(|i| i.main.len().saturating_sub(1)).sum();
+        let trim_ctx = self.max_ctx.saturating_sub(image_extra).max(1);
+        // A canvas needs its whole length, however few tokens are wanted.
+        let reserve = trim_reserve(req.max_tokens, self.max_ctx).max(self.cfg.canvas.as_ref().map_or(0, |c| c.len));
+        let (mut tokens, dropped) = if tokens.len() < trim_ctx {
+            (tokens, 0)
+        } else {
+            self.fit_prompt_tokens_smart(&tokens, reserve, trim_ctx)
+        };
+        if dropped > 0 {
+            eprintln!(
+                "ocak: prompt trimmed from {} to {} tokens (max_ctx {})",
+                dropped + tokens.len(),
+                tokens.len(),
+                trim_ctx
+            );
+        }
+        let spans = if req.images.is_empty() {
+            Vec::new()
+        } else {
+            self.expand_image_tokens(&mut tokens, &req.images)?
+        };
+        let has_images = !spans.is_empty();
+        // Radix-cache keys: the pad tokens of an image are replaced by ids derived from the image content (above
+        // the vocabulary), so two prompts share KV pages only when their pictures are the same.
+        let cache_keys: Vec<u32> = if has_images {
+            self.image_cache_keys(&tokens, &spans, &req.images)
+        } else {
+            Vec::new()
+        };
+        if let Some(path) = self.kv_cache_path.clone() {
+            let keys = if has_images { &cache_keys } else { &tokens };
+            match self.load_kv_cache(&path, keys) {
+                Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
+                Ok(_) => {}
+                Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
+            }
+        }
+
+        Ok(PromptInput {
+            tokens,
+            spans,
+            cache_keys,
+            dropped,
+        })
+    }
+
     /// Structure-aware trim: keep the system message (or first message) plus the most recent
     /// user turn, dropping whole older turns. Falls back to head+tail when no template markers
     /// are found in the token stream.
@@ -233,7 +306,50 @@ pub enum FinishReason {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct DraftCounts {
+    pub proposed: usize,
+    pub accepted: usize,
+    pub emitted: usize,
+    pub verify_ms: f64,
+    pub restore_ms: f64,
+}
+
+impl DraftCounts {
+    fn verified(&mut self, n: usize, start: Instant) -> f64 {
+        self.proposed += n;
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        self.verify_ms += ms;
+        ms
+    }
+    fn restored(&mut self, start: Instant) -> f64 {
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        self.restore_ms += ms;
+        ms
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct DraftBreakdown {
+    pub native: DraftCounts,
+    pub lookup: DraftCounts,
+    pub drive: DraftCounts,
+    pub other: DraftCounts,
+}
+
+impl DraftBreakdown {
+    fn mtp(&mut self, native: bool) -> &mut DraftCounts {
+        if native {
+            &mut self.native
+        } else {
+            &mut self.other
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct Timings {
+    pub drafts: DraftBreakdown,
+    pub dropped_tokens: usize,
     pub prompt_n: usize,
     pub cache_n: usize,
     pub prompt_ms: f64,
@@ -267,11 +383,12 @@ pub struct GenResult {
     /// The caller-supplied stop sequence that ended generation (not part of `text`).
     pub stop_sequence: Option<String>,
     pub timings: Timings,
+    pub drafting: Box<profile::DraftProfile>,
 }
 
 /// Outcome of `NativeEngine::generate_yielding`.
 pub enum Generated {
-    Done(GenResult),
+    Done(Box<GenResult>),
     /// Stopped between two tokens because another request is waiting: `step_slots` continues it, `close_slot` ends it.
     Slot(Box<ActiveSlot>),
 }
@@ -287,7 +404,7 @@ fn ensure_page(pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize) -> Resu
 
 pub struct NativeEngine {
     pub cfg: ModelConfig,
-    pub tokenizer: Tokenizer,
+    pub tokenizer: Arc<Tokenizer>,
     exec: Box<dyn Executor>,
     mtp: Option<crate::mtp::MtpDrafter>,
     /// The executor's own MTP drafter (Qwen4) is attached and has verify state.
@@ -321,6 +438,8 @@ pub struct NativeEngine {
     /// Inkling: the conv-history state right after the last prompt's prefill (tokens, blob), valid while the
     /// generation after it stayed short enough not to wrap the sliding-window KV ring.
     linear_snap: Option<(Vec<u32>, Vec<u8>)>,
+    /// One earlier Qwen checkpoint, valid only for the current working KV.
+    linear_edit: Option<(Vec<u32>, Vec<u8>)>,
     /// The executor exports its linear state (`export_linear_state`), so snapshots can be taken; probed at load.
     linear_export: bool,
     /// Earlier sequences parked in host memory (Qwen4): a request that cannot use the live state parks it first, and one
@@ -350,6 +469,7 @@ pub struct NativeEngine {
     kv_file: Option<KvFileCache>,
     model_path: PathBuf,
     model_len: u64,
+    model_revision: String,
     /// Which RoPE frequency-factor tensor the model runs with (its data offset; Phi-3 LongRoPE picks the short or the
     /// long set from the context size), so cached K rotated with one set is never restored under the other.
     rope_factors: Option<u64>,
@@ -368,6 +488,10 @@ pub struct Allocation {
 impl NativeEngine {
     pub fn allocation(&self) -> Allocation {
         self.exec.allocation().unwrap_or(self.planned)
+    }
+
+    pub fn model_revision(&self) -> &str {
+        &self.model_revision
     }
 
     pub fn load(path: impl AsRef<Path>, opts: EngineOptions) -> Result<Self, EngineError> {
@@ -393,6 +517,7 @@ impl NativeEngine {
     ) -> Result<Self, EngineError> {
         let start = Instant::now();
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
+        let model_revision = ocak_gguf::digest::model_revision(path.as_ref()).map_err(|e| EngineError::Gguf(e.to_string()))?;
         let mut gf = GgufFile::open(path).map_err(|e| EngineError::Gguf(e.to_string()))?;
         let opened = Instant::now();
         if gf
@@ -652,7 +777,8 @@ impl NativeEngine {
             let leases = crate::swa_pool::SwaLeases::new(p.n_leases);
             (p, leases)
         });
-        let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        let allow_mtp = std::env::var_os("OCAK_DISABLE_MTP").is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
+        let mut mtp = if allow_mtp {
             crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx)
                 .ok()
                 .flatten()
@@ -661,7 +787,7 @@ impl NativeEngine {
         };
         // Experimental: borrow the NextN MTP head from another GGUF of the same base model when
         // this file has none (e.g. a quant whose converter dropped blk.{n_layer}).
-        if mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        if mtp.is_none() && allow_mtp {
             if let Ok(path) = std::env::var("OCAK_MTP_FROM") {
                 match load_foreign_mtp(&path, &cfg, max_ctx) {
                     Ok(m) => {
@@ -790,7 +916,7 @@ impl NativeEngine {
         Ok(Self {
             load_profile: Arc::new(profile::LoadProfile::record(start, opened, planned_at, built, g.file_len(), layers)),
             cfg,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             exec,
             mtp,
             native_mtp,
@@ -807,6 +933,7 @@ impl NativeEngine {
             swa,
             swa_solo: None,
             linear_snap: None,
+            linear_edit: None,
             linear_export,
             parked: Vec::new(),
             park_next: 0,
@@ -833,6 +960,7 @@ impl NativeEngine {
             kv_cache_loaded: false,
             kv_file: None,
             model_len: g.file_len(),
+            model_revision,
             rope_factors: g.tensor("rope_freqs.weight").map(|t| t.offset),
             model_path,
         })
@@ -842,6 +970,11 @@ impl NativeEngine {
     pub fn set_prompt_lookup(&mut self, on: bool) {
         self.prompt_lookup = on;
     }
+    /// Tokenizer/architecture compatibility and canonical loaded rules, without any paths.
+    pub fn drive_fingerprints(&self) -> Option<(&str, Option<&str>)> {
+        self.raptor.as_ref().map(|d| (d.target.fingerprint.as_str(), d.digest.as_deref()))
+    }
+
     pub fn raptor_status(&self) -> Option<&crate::raptor::Stats> {
         self.raptor.as_ref().map(|d| &d.stats)
     }
@@ -857,6 +990,21 @@ impl NativeEngine {
     /// Shortest prompt (tokens) that gets recurrent-state snapshots on hybrid models.
     pub fn set_rec_snap_min(&mut self, tokens: usize) {
         self.rec_min = tokens;
+    }
+
+    pub fn draft_memory(&self) -> profile::DraftMemory {
+        let mut memory = self.exec.draft_memory();
+        memory.mtp_loaded = self.has_mtp();
+        memory.drive_estimated_bytes = self.raptor.as_ref().map(|d| d.estimated_bytes);
+        memory.model = self.draft.as_ref().map(|d| d.allocation());
+        #[cfg(feature = "vulkan")]
+        {
+            if let Some(m) = &self.mtp {
+                memory.mtp_device_bytes = m.device_bytes;
+            }
+            memory.dflash_device_bytes = self.dflash.as_ref().map(|d| d.device_bytes);
+        }
+        memory
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -964,6 +1112,7 @@ impl NativeEngine {
         self.rec.clear();
         self.linear_cached.clear();
         self.linear_snap = None;
+        self.linear_edit = None;
         for p in std::mem::take(&mut self.parked) {
             self.exec.drop_parked(p.id);
         }
@@ -1017,6 +1166,7 @@ impl NativeEngine {
     fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
         self.linear_cached.clear();
         self.linear_snap = None;
+        self.linear_edit = None;
         let lease = match &mut self.swa {
             Some((_, leases)) => Some(leases.acquire().ok_or(EngineError::SlotsBusy)?),
             None => None,

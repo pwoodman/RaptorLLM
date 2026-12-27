@@ -1,0 +1,40 @@
+#version 460
+// One workgroup per cold cache. Rank the prompt's experts by decreasing
+// usage, breaking ties by id. The caller copies the selected staged slices
+// with moe_cache_fill before releasing the staging buffers.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Counts { uint counts[]; };
+layout(set = 0, binding = 1) buffer State { uint state[]; };
+layout(set = 0, binding = 2) writeonly buffer Misses { uint misses[]; };
+layout(push_constant) uniform PC { uint experts; uint slots; } pc;
+shared uint freq[256];
+shared uint cold;
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    if (e == 0u) {
+        cold = uint(state[0] == 0u);
+    }
+    freq[e] = e < pc.experts ? counts[e] : 0u;
+    barrier();
+    if (cold == 0u) {
+        if (e == 0u) misses[0] = 0u;
+        return;
+    }
+    if (e != 0u && freq[e] == 0u) return;
+    uint rank = 0u, active_count = 0u;
+    for (uint j = 0u; j < pc.experts; ++j) {
+        if (freq[j] != 0u) ++active_count;
+        if (freq[j] > freq[e] || (freq[j] == freq[e] && j < e)) ++rank;
+    }
+    if (e == 0u) misses[0] = min(active_count, pc.slots);
+    if (rank >= pc.slots || freq[e] == 0u) return;
+    // Same map, owner and stamp layout as moe_cache_resolve. Reverse the
+    // occupied slots so the least popular is evicted first on a stamp tie.
+    uint slot = pc.slots - 1u - rank;
+    state[1u + e] = slot + 1u;
+    state[1u + pc.experts + slot] = e + 1u;
+    state[1u + pc.experts + pc.slots + slot] = 1u;
+    if (rank == 0u) state[0] = 1u;
+    misses[1u + 2u * rank] = e;
+    misses[2u + 2u * rank] = slot;
+}

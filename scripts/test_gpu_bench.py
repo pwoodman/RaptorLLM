@@ -23,6 +23,130 @@ prompt: 47 tok (cache=0) 50.4 tok/s | decode: 96 tok 73.1 tok/s"""
 
 
 class BenchTest(unittest.TestCase):
+    def setUp(self):
+        # Synthetic commands must never contend with a real hardware run.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        temp = patch.object(tempfile, "gettempdir", return_value=folder.name)
+        temp.start()
+        self.addCleanup(temp.stop)
+
+    def test_lock_excludes_other_runners_and_releases(self):
+        with bench.control.reservation():
+            with self.assertRaises(OSError), bench.control.reservation():
+                self.fail("second reservation succeeded")
+        with bench.control.reservation():
+            pass
+
+    def test_can_wait_for_reservation_without_stealing_it(self):
+        lock = bench.control.reservation()
+        lock.__enter__()
+        self.addCleanup(lock.__exit__, None, None, None)
+        with patch.object(bench.control.time, "sleep", side_effect=lambda _: lock.__exit__(None, None, None)) as wait:
+            with bench.control.reservation(timeout=10):
+                wait.assert_called_once()
+
+    def test_shadow_cost_survival_and_recovery(self):
+        gate = bench.control.ShadowGate()
+        self.assertAlmostEqual(gate.rate([.90, .75], 28, 10), 2575 / 28)
+        self.assertAlmostEqual(gate.rate([.90, .75, .50], 36, 10), 2912.5 / 36)
+        self.assertEqual(gate.rate([1, 1], 10, 2), 200)
+        self.assertIsNone(gate.rate([float("nan")], 10, 2))
+        self.assertIsNone(gate.rate([], 0, 2))
+        step = dict(source="native", proposed=3, verified=3, accepted=3,
+                    step_ms=40, context=3000, active_slots=1, next="bonus")
+        self.assertEqual(gate.observe(step, 10)["shadow_depth"], 3)
+        self.assertIsNone(gate.observe(dict(step, step_ms=-1), 10))
+        for _ in range(64):
+            gate.observe(dict(step, proposed=2, verified=2, accepted=2, step_ms=20), 10)
+            choice = gate.observe(step, 10)
+        self.assertEqual(choice["shadow_depth"], 2)
+        self.assertEqual(gate.observe(dict(step, context=6000), 10)["shadow_depth"], 2)
+        self.assertEqual(gate.observe(dict(step, active_slots=2), 10)["shadow_depth"], 3)
+        for _ in range(150):
+            choice = gate.observe(dict(step, step_ms=15), 10)
+        self.assertEqual(choice["shadow_depth"], 3)
+
+    def test_trace_reconciles_censored_positions_and_cache_phases(self):
+        step = dict(context=60, active_slots=1, source="native", proposed=3, accepted=0,
+                    verified=1, committed=1, eligible=["plain", "native"], next="correction",
+                    lookup_ms=0, position_ms=[2, 2, 2], verify_ms=13, restore_ms=1, step_ms=20)
+        def layers(n):
+            return [[4, dict(hits=n, misses=n, fill_bytes=n * 256)]]
+        trace = dict(steps=[step.copy(), step.copy()], dropped_steps=0, handoffs=0,
+                     before_layers=layers(2), prefill_layers=layers(4))
+        runtime = dict(trace=trace, ctx=100, layers=layers(10), expert_cache=layers(10)[0][1])
+        totals = dict(proposed=6, accepted=0, emitted=0, verify_ms=26, restore_ms=2)
+        row = dict(runtime=runtime, draft_sources=dict(native=totals), output_tokens=3, limit=10)
+        bench.validate_steps(row)
+        self.assertEqual([p["verified"] for p in runtime["positions"]["native"]], [2, 0, 0])
+        self.assertEqual(runtime["decode_cache"][4]["fill_bytes"], 1536)
+        self.assertEqual(runtime["prefill_cache"][4]["fill_bytes"], 512)
+        self.assertEqual(trace["steps"][1]["confidence"], [1 / 3, .5, .5])
+        trace["steps"][1]["verified"] = 2
+        with self.assertRaisesRegex(ValueError, "Invalid step"):
+            bench.validate_steps(row)
+        trace["dropped_steps"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            bench.validate_steps(row)
+
+    def test_fixed_reservation_requires_native_and_depth_three(self):
+        for flags in ([], ["--require-mtp", "--drafts", "2"]):
+            args = ["bench", "--model", __file__, "--gpu", "GPU", "--out", "unused",
+                    "--trial", "fixed-1", *flags]
+            with patch.object(sys, "argv", args), patch("sys.stderr"), self.assertRaises(SystemExit):
+                bench.main()
+
+    def test_fresh_domain_prompts_are_distinct(self):
+        prompts = [bench.prompt(w) for w in ("audit", "code", "agent", "cli", "website")]
+        self.assertEqual(len(set(prompts)), 5)
+        self.assertEqual(prompts[1:], [bench.prompt(w) for w in ("code", "agent", "cli", "website")])
+
+    def test_plain_compares_both_orders_and_rejects_drafts(self):
+        with tempfile.TemporaryDirectory() as d:
+            for case, speeds, expected in [
+                    ("pass", [50, 60, 60, 50], 0), ("ab", [50, 59, 70, 50], 1),
+                    ("ba", [50, 70, 59, 50], 1), ("draft", [50, 60, 60, 50], "speculation"),
+                    ("short", [50, 60, 60, 50], "complete timed generation"),
+                    ("head", [50, 60, 60, 50], "speculation"),
+                    ("pack", [50, 60, 60, 50], "speculation")]:
+                out = Path(d) / f"{case}.jsonl"
+                argv = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__,
+                        "--out", str(out), "--gpu", "RTX 5070", "--plain", "--min-decode-gain", "20"]
+
+                def fake_run(cmd, env, **kwargs):
+                    if cmd[-1] == "hw":
+                        return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                    for key in ("OCAK_PROMPT_LOOKUP", "OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT", "OCAK_DFLASH"):
+                        self.assertEqual(env[key], "0")
+                    self.assertEqual(env["OCAK_DISABLE_MTP"], "1")
+                    self.assertEqual(env["RAPTOR_DRAFT"], "off")
+                    log = LOG.replace("73.1", str(speeds.pop(0)))
+                    if case == "short":
+                        log = log.replace("96 tok", "95 tok")
+                    if not speeds:
+                        log += {"draft": " | mtp: 0/1", "head": "\nMTP head attached",
+                                "pack": "\n[raptor-drive] pack=example"}.get(case, "")
+                    return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+                with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake_run),
+                      patch("sys.stdout"), patch("sys.stderr")):
+                    if isinstance(expected, str):
+                        with self.assertRaisesRegex(ValueError, expected):
+                            bench.main()
+                    else:
+                        self.assertEqual(bench.main(), expected)
+                        self.assertEqual(speeds, [])
+
+    def test_plain_rejects_incompatible_options(self):
+        for option in (["--require-mtp"], ["--no-mtp"], ["--drive-pack", __file__], ["--drafts", "1"],
+                       ["--lookup-block", "64"], ["--min-decode-gain", "nan"], ["--min-decode-gain", "20"]):
+            argv = ["bench", "--model", __file__, "--cli", __file__, "--gpu", "RTX", "--out", "unused",
+                    "--plain", *option]
+            with (patch.object(sys, "argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit),
+                  patch.object(subprocess, "run", side_effect=AssertionError("unexpected GPU probe"))):
+                bench.main()
+
     def test_pack_abba_and_digest_check(self):
         digest = bench.hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
         with tempfile.TemporaryDirectory() as d:
@@ -76,6 +200,34 @@ class BenchTest(unittest.TestCase):
                       patch("sys.stdout"), patch("sys.stderr")):
                     self.assertEqual(bench.main(), expected)
                     self.assertEqual("".join(order), "ABBA")
+
+    def test_double_gate_rejects_busy_and_truncated_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            for label in ("busy", "short", "profiling"):
+                argv = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--require-double",
+                        "--model", __file__, "--gpu", "RTX 5070", "--workloads", "code",
+                        "--idle-timeout", "5", "--out", str(Path(d) / f"{label}.jsonl")]
+                if label == "profiling":
+                    argv.append("--kernel-profile")
+                order = iter("ABBA")
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[-1] == "hw":
+                        return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                    log = LOG if next(order) == "A" else LOG.replace("50.4", "210").replace("73.1", "210")
+                    if label == "short":
+                        log = log.replace("96 tok", "24 tok")
+                    return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+                with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake_run),
+                      patch.object(bench.control, "idle", return_value={"cpu": 3}),
+                      patch.object(bench.control, "sample", return_value={"cpu": 98, "gpu": 3}),
+                      patch("sys.stdout"), patch("sys.stderr")):
+                    if label == "busy":
+                        self.assertEqual(bench.main(), 1)
+                    else:
+                        with self.assertRaises(SystemExit if label == "profiling" else ValueError):
+                            bench.main()
 
     def test_lookup_checks_activation_and_answer(self):
         match = "[mtp-profile] block accepted=120/127\n"
@@ -149,7 +301,7 @@ class BenchTest(unittest.TestCase):
     def test_coop_control_and_mtp_guard(self):
         switches = []
         warning = ""
-        drafts = " | mtp: 45/64 (70%)"
+        drafts = " | mtp: 45/64 (70%)\n[mtp-profile] lookup_drafted=4 lookup_accepted=3 gpu=true drafted=64 accepted=45 "
 
         def fake_run(cmd, env, **kwargs):
             if cmd[-1] == "hw":
@@ -169,6 +321,19 @@ class BenchTest(unittest.TestCase):
                 argv[-1] = str(Path(d) / "warning.jsonl")
                 with self.assertRaisesRegex(ValueError, "verifier"):
                     bench.main()
+                warning = ""
+                counts = {k: dict(proposed=0, accepted=0, emitted=0) for k in ("native", "lookup", "drive", "other")}
+                counts["lookup"] = dict(proposed=64, accepted=45, emitted=45)
+                drafts = " | drafts: 45/64 (70%)\n[draft-sources] " + json.dumps(counts)
+                argv[-1] = str(Path(d) / "lookup.jsonl")
+                with self.assertRaisesRegex(ValueError, "verifier"):
+                    bench.main()
+                counts["native"], counts["lookup"] = counts["lookup"], counts["native"]
+                drafts = " | drafts: 45/64 (70%)\n[draft-sources] " + json.dumps(counts)
+                with self.assertRaisesRegex(ValueError, "Accepted total"):
+                    bench.parse_run(LOG + drafts.replace("45/64", "46/64"))
+                argv[-1] = str(Path(d) / "native.jsonl")
+                self.assertEqual(bench.main(), 0)
                 warning, drafts = "", ""
                 argv[-1] = str(Path(d) / "missing.jsonl")
                 with self.assertRaisesRegex(ValueError, "verifier"):

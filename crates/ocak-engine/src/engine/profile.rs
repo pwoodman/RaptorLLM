@@ -1,5 +1,5 @@
 //! Immutable startup measurements, retained only for the lifetime of the engine.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -151,4 +151,271 @@ fn layer_progress_counts_completed_layers() {
         let _timer = LayerTimer::begin(&mut rows, false, 3, &report);
     }
     assert_eq!(reports.into_inner(), [(0, 3), (1, 3), (2, 3), (3, 3)]);
+}
+
+/// Request-local decode work. The existing mtp_* fields also count other
+/// sources, so attribute each successful verify at the call site instead.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct DraftCounters {
+    /// Completed verifies at widths one through three, including rejected chains.
+    #[serde(default, skip_serializing_if = "no_depths")]
+    pub depths: [usize; 3],
+    pub steps: usize,
+    pub proposed: usize,
+    pub accepted: usize,
+    pub setup_ms: f64,
+    pub verify_ms: f64,
+    pub step_ms: f64,
+}
+
+fn no_depths(depths: &[usize; 3]) -> bool {
+    *depths == [0; 3]
+}
+
+impl DraftCounters {
+    fn empty(&self) -> bool {
+        self.steps == 0
+    }
+
+    fn add(&mut self, other: Self) {
+        for (total, n) in self.depths.iter_mut().zip(other.depths) {
+            *total += n;
+        }
+        self.steps += other.steps;
+        self.proposed += other.proposed;
+        self.accepted += other.accepted;
+        self.setup_ms += other.setup_ms;
+        self.verify_ms += other.verify_ms;
+        self.step_ms += other.step_ms;
+    }
+
+    pub(super) fn record_verify(&mut self, start: Instant, verify: Instant, proposed: usize) {
+        self.setup_ms += (verify - start).as_secs_f64() * 1000.;
+        self.verify_ms += verify.elapsed().as_secs_f64() * 1000.;
+        self.proposed += proposed;
+        if (1..=3).contains(&proposed) {
+            self.depths[proposed - 1] += 1;
+        }
+    }
+
+    pub(super) fn verified(&mut self, start: Instant, verify: Instant, proposed: usize) -> Step<'_> {
+        self.record_verify(start, verify, proposed);
+        self.step(start)
+    }
+
+    pub(super) fn step(&mut self, start: Instant) -> Step<'_> {
+        self.steps += 1;
+        Step { counters: self, start }
+    }
+}
+
+/// Close the whole step on every exit, including rollback and early stops.
+pub(super) struct Step<'a> {
+    counters: &'a mut DraftCounters,
+    start: Instant,
+}
+
+impl Step<'_> {
+    pub(super) fn accept(&mut self) {
+        self.counters.accepted += 1;
+    }
+}
+
+impl Drop for Step<'_> {
+    fn drop(&mut self) {
+        self.counters.step_ms += self.start.elapsed().as_secs_f64() * 1000.;
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DraftProfile {
+    /// Opt-in benchmark data. Never persist individual steps in desktop history.
+    #[serde(skip)]
+    pub trace: Option<Box<DecodeTrace>>,
+    #[serde(skip_serializing_if = "DraftCounters::empty")]
+    pub drive: DraftCounters,
+    #[serde(skip_serializing_if = "DraftCounters::empty")]
+    pub mtp: DraftCounters,
+    #[serde(skip_serializing_if = "DraftCounters::empty")]
+    pub lookup: DraftCounters,
+    #[serde(skip_serializing_if = "DraftCounters::empty")]
+    pub model: DraftCounters,
+    #[serde(skip_serializing_if = "DraftCounters::empty")]
+    pub dflash: DraftCounters,
+    #[serde(skip_serializing_if = "DraftCounters::empty")]
+    pub self_draft: DraftCounters,
+    #[serde(skip_serializing_if = "DraftCounters::empty")]
+    pub plain: DraftCounters,
+}
+
+impl DraftProfile {
+    pub fn merge(&mut self, other: &Self) {
+        self.drive.add(other.drive);
+        self.mtp.add(other.mtp);
+        self.lookup.add(other.lookup);
+        self.model.add(other.model);
+        self.dflash.add(other.dflash);
+        self.self_draft.add(other.self_draft);
+        self.plain.add(other.plain);
+    }
+}
+
+pub fn build_features() -> [bool; 2] {
+    [cfg!(feature = "vulkan"), cfg!(feature = "hip")]
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NativePolicy {
+    pub mode: &'static str,
+    pub max_depth: usize,
+    pub cache_slots: Option<usize>,
+    pub head_slots: usize,
+}
+
+/// Per-load allocation subsets. These overlap the engine totals. In particular
+/// the verifier is shared between sources, even on a request that skips it.
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct DraftMemory {
+    pub native_policy: Option<NativePolicy>,
+    pub mtp_loaded: bool,
+    pub mtp_device_bytes: Option<u64>,
+    pub mtp_host_expert_bytes: Option<u64>,
+    pub verify_device_bytes: Option<u64>,
+    pub drive_estimated_bytes: Option<u64>,
+    pub model: Option<super::Allocation>,
+    pub dflash_device_bytes: Option<u64>,
+}
+
+/// Bounded diagnostic stream for a single solo decode. No token IDs or text.
+/// A target token produced by a verify is only credited on the next emission.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DecodeTrace {
+    pub steps: Vec<Decision>,
+    dropped_steps: usize,
+    handoffs: usize,
+    pub(super) warmup_ms: f64,
+    pub(super) before_layers: Vec<(usize, crate::expert_cache::CacheTotals)>,
+    pub prefill_layers: Vec<(usize, crate::expert_cache::CacheTotals)>,
+    #[serde(skip)]
+    pending: Option<(Instant, super::DraftBreakdown)>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Decision {
+    context: usize,
+    active_slots: usize,
+    pub(super) eligible: Vec<&'static str>,
+    pub(super) reason: &'static str,
+    source: &'static str,
+    pub(super) requested: usize,
+    proposed: usize,
+    verified: usize,
+    accepted: usize,
+    committed: usize,
+    next: Option<&'static str>,
+    pub(super) lookup_ms: f64,
+    pub(super) position_ms: Vec<f64>,
+    verify_ms: f64,
+    restore_ms: f64,
+    rollback: bool,
+    step_ms: f64,
+    confidence: Option<Vec<f32>>,
+}
+
+impl DecodeTrace {
+    const LIMIT: usize = 4096;
+
+    pub(super) fn begin(&mut self, start: Instant, context: usize, counts: super::DraftBreakdown) -> Option<&mut Decision> {
+        if self.steps.len() == Self::LIMIT {
+            self.dropped_steps += 1;
+            return None;
+        }
+        self.pending = Some((start, counts));
+        self.steps.push(Decision {
+            context,
+            active_slots: 1,
+            eligible: vec!["plain"],
+            reason: "ineligible",
+            source: "plain",
+            ..Default::default()
+        });
+        self.steps.last_mut()
+    }
+
+    pub(super) fn finish(&mut self, counts: super::DraftBreakdown, terminal: bool) {
+        let Some((start, before)) = self.pending.take() else { return };
+        let d = self.steps.last_mut().unwrap();
+        d.step_ms = start.elapsed().as_secs_f64() * 1000.;
+        for (name, a, b) in [
+            ("native", before.native, counts.native),
+            ("drive", before.drive, counts.drive),
+            ("lookup", before.lookup, counts.lookup),
+            ("other", before.other, counts.other),
+        ] {
+            if b.proposed == a.proposed {
+                continue;
+            }
+            d.source = name;
+            d.reason = "verified";
+            d.proposed = b.proposed - a.proposed;
+            d.accepted = b.accepted - a.accepted;
+            d.committed = b.emitted - a.emitted;
+            // EOG, stop and cancellation inside the prefix do not reject the next position.
+            d.verified = (d.accepted + usize::from(!terminal)).min(d.proposed);
+            d.verify_ms = b.verify_ms - a.verify_ms;
+            d.restore_ms = b.restore_ms - a.restore_ms;
+            d.rollback = d.committed < d.proposed;
+            break;
+        }
+    }
+
+    pub(super) fn emitted_target(&mut self) {
+        if self.dropped_steps != 0 {
+            return;
+        }
+        if let Some(d) = self.steps.last_mut().filter(|d| d.next.is_none()) {
+            d.next = Some(if d.proposed == 0 {
+                "target"
+            } else if d.accepted == d.proposed {
+                "bonus"
+            } else {
+                "correction"
+            });
+            d.committed += 1;
+        }
+    }
+
+    pub(super) fn handoff(&mut self) {
+        self.handoffs += 1;
+    }
+}
+
+#[test]
+fn trace_censors_tails_and_only_credits_emissions() {
+    let mut trace = DecodeTrace::default();
+    let mut c = super::DraftBreakdown::default();
+    trace.begin(Instant::now(), 100, c);
+    c.native.proposed = 3;
+    c.native.accepted = 1;
+    c.native.emitted = 1;
+    trace.finish(c, false);
+    assert_eq!(trace.steps[0].verified, 2);
+    assert_eq!(trace.steps[0].committed, 1);
+    trace.emitted_target();
+    assert_eq!(trace.steps[0].next, Some("correction"));
+    assert_eq!(trace.steps[0].committed, 2);
+    trace.begin(Instant::now(), 102, c);
+    c.native.proposed += 3;
+    c.native.accepted += 1;
+    trace.finish(c, true);
+    assert_eq!(trace.steps[1].verified, 1);
+    assert_eq!(trace.steps[1].committed, 0);
+    assert!(trace.steps[1].rollback);
+    for i in 2..=DecodeTrace::LIMIT {
+        trace.begin(Instant::now(), i, c);
+        trace.finish(c, false);
+    }
+    assert_eq!(trace.steps.len(), DecodeTrace::LIMIT);
+    assert_eq!(trace.dropped_steps, 1);
 }

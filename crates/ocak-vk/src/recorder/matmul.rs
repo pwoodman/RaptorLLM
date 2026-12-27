@@ -369,11 +369,19 @@ impl<'a> Recorder<'a> {
         } else {
             4
         };
+        let single = match ty {
+            WType::Q4K if w_off.is_multiple_of(16) => 0,
+            WType::IQ3S => 1,
+            WType::IQ3XXS => 2,
+            WType::IQ2S => 3,
+            _ => usize::MAX,
+        };
         let several = qmvqr_index(ty).filter(|_| batch > 1 && self.row_tiles);
         self.dispatch_raw(
             match several {
                 Some(i) if batch > 8 => &self.ctx.pipelines.qmvqr16[i],
                 Some(i) => &self.ctx.pipelines.qmvqr[i],
+                None if batch == 1 => self.ctx.pipelines.single.get(single).unwrap_or(&self.ctx.pipelines.qmvq[qi]),
                 None => &self.ctx.pipelines.qmvq[qi],
             },
             &[w.buf, q8, q8, y.buf, self.ctx.iq_buf],
@@ -435,7 +443,10 @@ impl<'a> Recorder<'a> {
         };
         // Keep the ordinary split boundaries so the order of partial sums
         // stays the same when switching between kernels.
-        let (pipe, gy) = if self.coop && !g256 && batch >= 32 {
+        // A short uncached suffix still pays for the entire weight stream.
+        // The cooperative kernel masks partial tiles and duplicates the last
+        // valid input for inactive lanes. Keep the 1..8 verify path unchanged.
+        let (pipe, gy) = if self.coop && !g256 && batch > 8 {
             self.ctx
                 .pipelines
                 .coop

@@ -1,0 +1,100 @@
+Rust|fn parse_NAME(input: &str) -> Result<u32, std::num::ParseIntError> {\n    let value = input.trim().parse::<u32>()?;\n    Ok(value)\n}
+PowerShell|$NAME = Get-ChildItem -LiteralPath $Path -File -Recurse |\n    Sort-Object Length -Descending |\n    Select-Object -First 10 Name, Length
+PostgreSQL|INSERT INTO NAME (id, title) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title RETURNING id;
+PCRE2|(?m)^(?<NAME>[a-z0-9_-]+)\s*=\s*(?<value>[^\r\\n]+)$
+Python|def group_NAME(rows: list[dict]) -> dict:\n    result = {}\n    for row in rows:\n        result.setdefault(row["id"], []).append(row)\n    return result
+TypeScript|type NAME<T> = { data: T; error: null } | { data: null; error: Error }
+T-SQL|SELECT TOP (10) [id], [title] FROM [dbo].[NAME] WHERE [active] = 1 ORDER BY [id] DESC;
+Go|func writeNAME(w http.ResponseWriter, data any) error {\n    w.Header().Set("Content-Type", "application/json")\n    return json.NewEncoder(w).Encode(data)\n}
+C|void free_NAME(struct node *head) {\n    while (head != NULL) {\n        struct node *next = head->next;\n        free(head);\n        head = next;\n    }\n}
+C++|std::optional<int> find_NAME(const std::map<std::string, int>& index, const std::string& key) {\n    auto it = index.find(key);\n    if (it == index.end()) return std::nullopt;\n    return it->second;\n}
+C#|public async Task<string> LoadNAMEAsync(string path, CancellationToken cancellationToken)\n{\n    return await File.ReadAllTextAsync(path, cancellationToken);\n}
+Java|public static List<String> NAME(List<String> lines) {\n    return lines.stream().map(String::trim).filter(s -> !s.isEmpty()).toList();\n}
+JavaScript|const NAME = rows.reduce((acc, row) => {\n  acc[row.id] = row;\n  return acc;\n}, Object.create(null));
+Kotlin|val NAME = rows.groupBy { it.id }.mapValues { (_, group) -> group.size }
+Swift|struct NAME: Codable, Identifiable {\n    let id: UUID\n    let title: String\n}
+Ruby|def load_NAME(path)\n  JSON.parse(File.read(path), symbolize_names: true)\nend
+PHP|function load_NAME(string $input): array {\n    return json_decode($input, true, 512, JSON_THROW_ON_ERROR);\n}
+Dart|Future<String> loadNAME(String path) async {\n  final file = File(path);\n  return await file.readAsString();\n}
+Scala|val NAME = rows.groupBy(_.id).view.mapValues(_.size).toMap
+R|NAME <- read.csv(path, stringsAsFactors = FALSE)\nsummary(NAME)
+Julia|function read_NAME(path::AbstractString)\n    open(path, "r") do io\n        return readlines(io)\n    end\nend
+Zig|pub fn sum_NAME(data: []const u8) usize {\n    var total: usize = 0;\n    for (data) |byte| total += byte;\n    return total;\n}
+Lua|local function copy_NAME(source)\n    local result = {}\n    for key, value in pairs(source) do result[key] = value end\n    return result\nend
+Perl|open my $NAME, '<', $path or die $!;\nwhile (my $line = <$NAME>) {\n    chomp $line;\n    print "$line\\n";\n}
+Haskell|NAME :: FilePath -> IO [String]\nNAME path = lines <$> readFile path
+Elixir|def read_NAME(path) do\n  case File.read(path) do\n    {:ok, data} -> String.split(data, "\\n")\n    {:error, reason} -> {:error, reason}\n  end\nend
+Erlang|read_NAME(Path) ->\n    case file:read_file(Path) of\n        {ok, Data} -> byte_size(Data);\n        {error, Reason} -> {error, Reason}\n    end.
+Clojure|(defn index-NAME [rows]\n  (into {} (map (juxt :id identity) rows)))
+F#|let readNAME path =\n    System.IO.File.ReadAllLines(path) |> Array.map (fun line -> line.Trim())
+OCaml|let rec sum_NAME = function\n  | [] -> 0\n  | x :: xs -> x + sum_NAME xs
+VB.NET|Using reader As New StreamReader(path)\n    Dim NAME As String = reader.ReadToEnd()\nEnd Using
+VBA|Dim NAME As Worksheet\nSet NAME = ThisWorkbook.Worksheets(1)\nlastRow = NAME.Cells(NAME.Rows.Count, 1).End(xlUp).Row
+Bash|for NAME in "$dir"/*.json; do\n  [[ -f "$NAME" ]] || continue\n  jq -r '.id' "$NAME"\ndone
+Zsh|for NAME in "$dir"/*.txt(.N); do\n  print -r -- "$NAME"\ndone
+Fish|for NAME in (string split ',' -- $argv[1])\n    string trim -- $NAME\nend
+Batch|set "NAME=%~dp0data"\nif not exist "%NAME%" exit /b 1\npushd "%NAME%" || exit /b 1\ndir /b\npopd
+Nushell|let NAME = (ls | where type == file | sort-by size --reverse | first 5)
+Groovy|def NAME = new groovy.json.JsonSlurper().parseText(text)\nNAME.each { key, value -> println key }
+MATLAB|NAME = readtable(filename);\nplot(NAME.Time, NAME.Value);\ngrid on;
+Fortran|subroutine scale_NAME(a, factor)\n    real, intent(inout) :: a(:)\n    real, intent(in) :: factor\n    a = a * factor\nend subroutine
+Pascal|procedure LoadNAME(const Path: string);\nbegin\n  with TStringList.Create do\n  try\n    LoadFromFile(Path);\n  finally\n    Free;\n  end;\nend;
+Objective-C|@property (nonatomic, copy, readonly) NSArray<NSString *> *NAME;
+GDScript|@onready var NAME: Button = $Button\n\nfunc _ready() -> void:\n    NAME.pressed.connect(_on_button_pressed)
+Solidity|event UpdatedNAME(address indexed account, uint256 amount);\nfunction totalNAME() public view returns (uint256) {\n    return totalSupply;\n}
+WAT|(func $sum_NAME (param $a i32) (param $b i32) (result i32)\n  local.get $a\n  local.get $b\n  i32.add)
+NASM|sum_NAME:\n    xor eax, eax\n    test rsi, rsi\n    jz .done\n.loop:\n    add eax, [rdi + rsi*4 - 4]\n    dec rsi\n    jnz .loop\n.done:\n    ret
+MySQL|SELECT id, title FROM NAME WHERE active = 1 ORDER BY created_at DESC LIMIT 10 OFFSET 0;
+SQLite|CREATE TABLE IF NOT EXISTS NAME (id INTEGER PRIMARY KEY, title TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+Oracle|SELECT id, title FROM NAME ORDER BY created_at DESC FETCH FIRST 10 ROWS ONLY;
+BigQuery|SELECT id, tag FROM NAME CROSS JOIN UNNEST(tags) AS tag WHERE tag IS NOT NULL;
+Snowflake|SELECT f.value:id::string AS id FROM NAME, LATERAL FLATTEN(input => payload) f;
+Python regex|match = re.search(r"(?P<NAME>[0-9]+)", text)\nif match:\n    print(match.group("NAME"))
+JS regex|const NAME = text.replace(/\s+/g, ' ').trim();
+Rust regex|for NAME in re.captures_iter(input) {\n    println!("{}", &NAME[0]);\n}
+HTML|<section aria-labelledby="NAME">\n  <h2 id="NAME">Results</h2>\n  <ul></ul>\n</section>
+CSS|@media (max-width: 768px) {\n  .NAME {\n    display: flex;\n    flex-direction: column;\n  }\n}
+SCSS|@mixin NAME($space: 1rem) {\n  display: flex;\n  align-items: center;\n  gap: $space;\n}
+Terraform|variable "NAME" {\n  type = map(string)\n  default = {}\n}
+Dockerfile|FROM python:3.12-slim AS NAME\nWORKDIR /app\nCOPY requirements.txt .\nRUN pip install --no-cache-dir -r requirements.txt\nCOPY . .\nCMD ["python", "main.py"]
+GitHub Actions|jobs:\n  NAME:\n    runs-on: windows-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 22\n      - run: npm ci\n      - run: npm test
+SQL|SELECT c.id, COUNT(o.id) AS NAME FROM customers c LEFT JOIN orders o ON o.customer_id = c.id GROUP BY c.id;
+SQL|CREATE TABLE app_NAME (id INTEGER PRIMARY KEY, title VARCHAR(255) NOT NULL);
+Scratch|when green flag clicked\nset [NAME v] to (0)\nrepeat (10)\n  change [NAME v] by (1)\nend
+Scratch|when I receive [NAME v]\ngo to x: (0) y: (0)\nshow\nsay [Ready] for (2) seconds
+SAS|data work.NAME;\n  set work.source;\n  where amount > 0;\nrun;
+SAS|proc means data=work.NAME n mean std;\n  class region;\n  var amount;\nrun;
+Classic VB|Private Sub cmdNAME_Click()\n    MsgBox "Ready", vbInformation\nEnd Sub
+Classic VB|Private Function CountNAME(ByRef data() As Long) As Long\n    CountNAME = UBound(data) - LBound(data) + 1\nEnd Function
+Ada|function Count_NAME (Data : String) return Natural is\nbegin\n   return Data'Length;\nend Count_NAME;
+Ada|procedure Print_NAME (Text : String) is\nbegin\n   Ada.Text_IO.Put_Line (Text);\nend Print_NAME;
+ABAP|LOOP AT lt_NAME INTO DATA(ls_row).\n  WRITE: / ls_row-id.\nENDLOOP.
+ABAP|READ TABLE lt_NAME INTO DATA(ls_result) WITH KEY id = iv_id.\nIF sy-subrc = 0.\n  rv_title = ls_result-title.\nENDIF.
+VBScript|Set NAME = CreateObject("Scripting.FileSystemObject")\nIf NAME.FileExists(path) Then WScript.Echo path
+VBScript|For Each item In NAME\n    WScript.Echo item.Name\nNext
+PL/SQL|DECLARE\n  v_NAME NUMBER;\nBEGIN\n  SELECT COUNT(*) INTO v_NAME FROM orders;\n  DBMS_OUTPUT.PUT_LINE(v_NAME);\nEND;
+PL/SQL|CREATE OR REPLACE PROCEDURE show_NAME(p_id IN NUMBER) IS\nBEGIN\n  DBMS_OUTPUT.PUT_LINE(p_id);\nEND;
+COBOL|PERFORM VARYING WS-IDX FROM 1 BY 1 UNTIL WS-IDX > WS-COUNT\n    DISPLAY WS-NAME(WS-IDX)\nEND-PERFORM.
+COBOL|READ INPUT-FILE INTO WS-NAME\n    AT END SET EOF-FLAG TO TRUE\n    NOT AT END PERFORM PROCESS-ROW\nEND-READ.
+Prolog|sum_NAME([], 0).\nsum_NAME([H|T], Sum) :- sum_NAME(T, Rest), Sum is H + Rest.
+Prolog|find_NAME(Key, Pairs, Value) :- member(Key-Value, Pairs).
+Ladder Logic|Rung 1: XIC(Start) XIO(Stop) OTE(NAME);
+Ladder Logic|Rung 2: XIC(NAME) TON(Delay,1000,0);\nRung 3: XIC(Delay.DN) OTE(Indicator);
+Lisp|(defun sum-NAME (numbers)\n  (reduce #'+ numbers :initial-value 0))
+Lisp|(defun read-NAME (path)\n  (with-open-file (stream path :direction :input)\n    (read-line stream nil nil)))
+Standard ML|fun sum_NAME [] = 0\n  | sum_NAME (x :: xs) = x + sum_NAME xs;
+Standard ML|val NAME = List.map (fn x => x * 2) [1, 2, 3];
+Wolfram|sumNAME[data_List] := Total[Select[data, Positive]]
+Wolfram|plotNAME[data_List] := ListLinePlot[data, PlotRange -> All, Frame -> True]
+D|int sum_NAME(const int[] data) {\n    int total = 0;\n    foreach (value; data) total += value;\n    return total;\n}
+D|auto read_NAME(string path) {\n    import std.file : readText;\n    return readText(path);\n}
+LabVIEW|Wire the NAME array to the auto-indexing input tunnel of the For Loop. Connect the output to the array indicator.
+LabVIEW|Connect error out of Open File to error in of Read from Text File. Wire the file refnum through to Close File and the text to the NAME indicator.
+Xojo|Var NAME() As String\nFor Each row As String In lines\n  NAME.Add(row.Trim)\nNext
+Xojo|Function CountNAME(data() As Integer) As Integer\n  Return data.LastIndex + 1\nEnd Function
+XSLT|<xsl:template match="NAME">\n  <li><xsl:value-of select="@id"/></li>\n</xsl:template>
+XSLT|<xsl:for-each select="NAME/item">\n  <xsl:sort select="@title"/>\n  <xsl:apply-templates select="."/>\n</xsl:for-each>
+Visual FoxPro|SELECT id, title FROM source WHERE active = .T. INTO CURSOR curNAME READWRITE
+Visual FoxPro|USE data.dbf IN 0 ALIAS curNAME\nSELECT curNAME\nSCAN\n    ? curNAME.title\nENDSCAN
+SystemVerilog|always_ff @(posedge clk) begin\n  if (!rst_n) NAME <= '0;\n  else if (enable) NAME <= data_in;\nend
+SystemVerilog|module mux_NAME(input logic a, b, sel, output logic y);\n  assign y = sel ? b : a;\nendmodule

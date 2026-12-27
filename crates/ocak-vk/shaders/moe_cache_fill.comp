@@ -15,13 +15,27 @@ void main() {
     if (misses[e] == 0u) return;
     uint slot = e;
 #else
-    uint j = gl_WorkGroupID.x;
+    // Adjacent workgroups read adjacent ranges within one host allocation.
+    uint j = gl_WorkGroupID.y;
     if (j >= misses[0]) return;
     uint e = misses[1u + 2u * j];
     uint slot = misses[2u + 2u * j];
 #endif
     uint stride = pc.n_chunks * 256u;
+#ifdef LISTED
     uint first = gl_WorkGroupID.y * 256u + gl_LocalInvocationID.x;
+#else
+    uint first = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    // Issue independent host reads before waiting on either destination.
+    // Peel the common range in pairs, then handle unequal slices and tails.
+    uint both = min(pc.gu_vec4, pc.dn_vec4);
+    for (; first < both; first += stride) {
+        uvec4 g = src_gu[e * pc.gu_vec4 + first];
+        uvec4 d = src_dn[e * pc.dn_vec4 + first];
+        dst_gu[slot * pc.gu_vec4 + first] = g;
+        dst_dn[slot * pc.dn_vec4 + first] = d;
+    }
+#endif
     for (uint i = first; i < pc.gu_vec4; i += stride) dst_gu[slot * pc.gu_vec4 + i] = src_gu[e * pc.gu_vec4 + i];
     for (uint i = first; i < pc.dn_vec4; i += stride) dst_dn[slot * pc.dn_vec4 + i] = src_dn[e * pc.dn_vec4 + i];
 }

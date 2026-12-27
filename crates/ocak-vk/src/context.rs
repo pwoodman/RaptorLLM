@@ -469,6 +469,48 @@ struct EligibleDev {
     info: VkDeviceInfo,
 }
 
+#[cfg(windows)]
+fn adapter_usage(luid: [u8; 8]) -> Option<u64> {
+    // PDH_FMT_LARGE. A dedicated usage counter is instantaneous.
+    #[repr(C)]
+    struct Value {
+        status: u32,
+        bytes: i64,
+    }
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(source: *const u16, data: usize, query: *mut usize) -> u32;
+        fn PdhAddEnglishCounterW(query: usize, path: *const u16, data: usize, counter: *mut usize) -> u32;
+        fn PdhCollectQueryData(query: usize) -> u32;
+        fn PdhGetFormattedCounterValue(counter: usize, format: u32, kind: *mut u32, value: *mut Value) -> u32;
+        fn PdhCloseQuery(query: usize) -> u32;
+    }
+    let id = u64::from_le_bytes(luid);
+    let path: Vec<u16> = format!(
+        r"\GPU Adapter Memory(luid_0x{:08X}_0x{:08X}_phys_0)\Dedicated Usage",
+        id >> 32,
+        id as u32
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    let (mut q, mut counter) = (0, 0);
+    let mut value = Value { status: 0, bytes: 0 };
+    // SAFETY: query and counter handles are valid only within this block.
+    // The input is NUL-terminated UTF-16 and all output storage lives through the calls.
+    unsafe {
+        if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
+            return None;
+        }
+        let ok = PdhAddEnglishCounterW(q, path.as_ptr(), 0, &mut counter) == 0
+            && PdhCollectQueryData(q) == 0
+            && PdhGetFormattedCounterValue(counter, 0x400, std::ptr::null_mut(), &mut value) == 0
+            && value.status <= 1;
+        PdhCloseQuery(q);
+        ok.then(|| u64::try_from(value.bytes).ok()).flatten()
+    }
+}
+
 /// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
 /// only has to be supported, not enabled). `None` without the extension or a budget.
 unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
@@ -488,7 +530,22 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
         .enumerate()
         .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .max_by_key(|(_, h)| h.size)?;
-    (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+    let free = (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]));
+    // WDDM's process budget can remain high while another application
+    // occupies dedicated memory. Check the matching adapter at load time.
+    #[cfg(windows)]
+    if budget.heap_usage[i] < 64 << 20 {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        instance.get_physical_device_properties2(pd, &mut props);
+        if props.properties.device_type == vk::PhysicalDeviceType::DISCRETE_GPU && id.device_luid_valid != 0 {
+            if let Some(used) = adapter_usage(id.device_luid) {
+                let available = mp.memory_heaps[i].size.saturating_sub(used);
+                return Some(free.map_or(available, |v| v.min(available)));
+            }
+        }
+    }
+    free
 }
 
 unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
@@ -881,6 +938,11 @@ impl VkContext {
                 dn16,
                 dn16_pin,
                 row_tiles || cfg!(test),
+                cfg!(test)
+                    || (!light
+                        && vendor_id == 0x1002
+                        && device_name.contains("RX 90")
+                        && !std::env::var("OCAK_VK_SINGLE").is_ok_and(|v| v == "0")),
                 coop,
                 cache,
             );

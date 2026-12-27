@@ -63,6 +63,25 @@ fn stat_tuple(md: &std::fs::Metadata) -> (i64, i64, u64, u64) {
     (d.as_secs() as i64, d.subsec_nanos() as i64, 0, 0)
 }
 
+/// Fingerprint the current file set without streaming multi-GB weights on every request.
+/// Include every shard, link target, modification and creation time, and file identity where available.
+pub fn model_revision(path: &Path) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    for file in crate::model_files(path) {
+        let meta = std::fs::metadata(&file)?;
+        hash.update(std::fs::canonicalize(&file)?.as_os_str().as_encoded_bytes());
+        hash.update(meta.len().to_le_bytes());
+        hash.update(format!("{:?}{:?}", stat_tuple(&meta), meta.created().ok()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hash.update(meta.ctime().to_le_bytes());
+            hash.update(meta.ctime_nsec().to_le_bytes());
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 pub fn compute_sha256(path: &Path) -> std::io::Result<String> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();

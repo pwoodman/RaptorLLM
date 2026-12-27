@@ -32,6 +32,56 @@ pub struct ModelProgress {
 
 type ProgressHandle = std::sync::Mutex<ModelProgress>;
 
+/// Retain collision history across folder removal and restart. A stale ID
+/// must never start addressing a different model when a library is detached.
+fn server_catalog(dirs: &[std::path::PathBuf], base: Option<&std::path::PathBuf>) -> (Vec<CatalogEntry>, Vec<ScanIssue>) {
+    use sha2::{Digest, Sha256};
+    let (mut models, mut issues) = scan_with_issues(dirs);
+    let file = base.map(|b| b.join(".raptor-model-ids.json"));
+    let mut owners: HashMap<String, String> = file
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut dirty = false;
+    let mut keys = Vec::new();
+    for m in &models {
+        let path = std::fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone());
+        let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let owner = owners.entry(m.id.to_lowercase()).or_insert_with(|| {
+            dirty = true;
+            key.clone()
+        });
+        if !owner.is_empty() && owner != &key {
+            owner.clear();
+            dirty = true;
+        }
+        keys.push(key);
+    }
+    let mut used: std::collections::HashSet<_> = models.iter().map(|m| m.id.to_lowercase()).collect();
+    for (m, key) in models.iter_mut().zip(keys) {
+        if owners[&m.id.to_lowercase()].is_empty() {
+            m.id.push_str(&format!("~{}", &key[..16]));
+            while !used.insert(m.id.to_lowercase()) {
+                m.id.push('~');
+            }
+        }
+    }
+    if dirty {
+        if let Some(path) = file {
+            let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+            if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&owners).unwrap()).and_then(|_| std::fs::rename(&tmp, &path)) {
+                let _ = std::fs::remove_file(tmp);
+                issues.push(ScanIssue {
+                    path,
+                    reason: format!("Could not persist local model IDs: {e}"),
+                });
+            }
+        }
+    }
+    (models, issues)
+}
+
 pub struct AppState {
     pub(crate) drive_lock: Mutex<()>,
     pub(crate) sharing: Mutex<Option<crate::sharing::Session>>,
@@ -41,7 +91,7 @@ pub struct AppState {
     /// The models found in the models directories (replaced by `rescan` after a download).
     catalog: std::sync::RwLock<Arc<Vec<CatalogEntry>>>,
     pub(crate) scan_issues: std::sync::RwLock<Vec<ScanIssue>>,
-    scan_lock: std::sync::Mutex<()>,
+    pub(crate) scan_lock: std::sync::Mutex<()>,
     pub presets: Presets,
     pub(crate) contexts: std::sync::RwLock<crate::contexts::Contexts>,
     pub gpu: Option<GpuDevice>,
@@ -74,6 +124,7 @@ pub struct AppState {
     /// Chat template data of every model that was loaded, by model id, kept after the model is unloaded. A request
     /// renders its prompt from the template of the model it asked for, not of whichever model is resident when it
     /// gets to render (another request can swap models in between).
+    active_revision: std::sync::RwLock<(String, std::sync::Weak<ocak_tok::Tokenizer>)>,
     pub(crate) templates: std::sync::RwLock<HashMap<String, ModelTemplate>>,
     pub(crate) active_max_ctx: AtomicU64,
     pub(crate) batcher: Arc<batch::BatchCoordinator>,
@@ -471,7 +522,11 @@ impl AppState {
 
     pub fn new(mut cfg: ServerConfig) -> Arc<Self> {
         let folders = crate::folders::Folders::read(&cfg.models_dirs);
-        let (catalog, issues) = scan_with_issues(&folders.dirs(&cfg.models_dirs));
+        let dirs = folders.dirs(&cfg.models_dirs);
+        for root in &dirs {
+            crate::hf::recover_library(root);
+        }
+        let (catalog, issues) = server_catalog(&dirs, cfg.models_dirs.first());
         let presets = Presets::load(&cfg.presets_path);
         let gpu = discover_amd_gpu();
         let vram_total = gpu
@@ -509,7 +564,7 @@ impl AppState {
             drive_lock: Mutex::new(()),
             sharing: Mutex::new(None),
             contexts: std::sync::RwLock::new(crate::contexts::Contexts::read(cfg.models_dirs.first())),
-            traces: crate::telemetry::History::open(cfg.models_dirs.first()),
+            traces: crate::telemetry::History::open(cfg.history_dir.clone(), &dirs),
             cfg,
             folders: std::sync::RwLock::new(folders),
             catalog: std::sync::RwLock::new(Arc::new(catalog)),
@@ -532,6 +587,7 @@ impl AppState {
             downloads: Default::default(),
             vision_cache: std::sync::Mutex::new(Vec::new()),
             active_meta: std::sync::RwLock::new(None),
+            active_revision: Default::default(),
             templates: std::sync::RwLock::new(HashMap::new()),
             active_max_ctx: AtomicU64::new(0),
             batcher: Arc::new(batch::BatchCoordinator::new()),
@@ -588,7 +644,7 @@ impl AppState {
     /// Scans the models directories again (after a download) and forgets the per-model projector lookups.
     pub fn rescan(&self) -> usize {
         let _scan = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (fresh, issues) = scan_with_issues(&self.model_dirs());
+        let (fresh, issues) = server_catalog(&self.model_dirs(), self.cfg.models_dirs.first());
         *self.scan_issues.write().unwrap_or_else(|e| e.into_inner()) = issues;
         let n = fresh.len();
         *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
@@ -597,24 +653,37 @@ impl AppState {
         n
     }
 
-    pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
-        let clean = id.trim_end_matches(".gguf");
-        let catalog = self.catalog();
-        catalog
+    pub(crate) fn current_entry(&self, entry: &CatalogEntry) -> bool {
+        self.catalog()
             .iter()
-            .find(|e| e.id == clean || e.id.eq_ignore_ascii_case(clean) || e.path.as_os_str() == id)
-            .or_else(|| {
-                // Substring fallback: lowercase the query once, not per catalog entry.
-                let q = clean.to_lowercase();
-                let hit = |e: &&CatalogEntry| !e.is_mmproj && e.id.to_lowercase().contains(&q);
-                // A part of a name means a chat model when there is one.
-                catalog
-                    .iter()
-                    .filter(|e| !is_speech_arch(&e.arch))
-                    .find(hit)
-                    .or_else(|| catalog.iter().find(hit))
-            })
-            .cloned()
+            .any(|e| e.id == entry.id && e.path == entry.path && e.revision == entry.revision)
+            && ocak_gguf::digest::model_revision(&entry.path).is_ok_and(|r| r == entry.revision)
+    }
+
+    pub(crate) fn ambiguous(&self, id: &str) -> bool {
+        self.catalog()
+            .iter()
+            .filter(|e| e.id.rsplit_once('~').is_some_and(|(name, _)| name.eq_ignore_ascii_case(id)))
+            .count()
+            > 1
+    }
+
+    pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
+        let clean = id.strip_suffix(".gguf").unwrap_or(id);
+        let catalog = self.catalog();
+        if let Some(exact) = catalog
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(clean) || e.path.as_os_str() == id)
+        {
+            return Some(exact.clone());
+        }
+        if clean.trim().is_empty() || self.ambiguous(clean) {
+            return None;
+        }
+        let query = clean.to_lowercase();
+        let mut matches = catalog.iter().filter(|e| !e.is_mmproj && e.id.to_lowercase().contains(&query));
+        let first = matches.next()?;
+        matches.next().is_none().then(|| first.clone())
     }
 
     /// Puts `id` to warm sleep. Serialized with model loads; callers already holding `load_lock`
@@ -854,6 +923,20 @@ impl AppState {
         ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), msgs, true, enable_thinking, effort)
     }
 
+    /// Count with the exact tokenizer used for generation without taking the decode lock.
+    pub(crate) async fn input_count(&self, entry: &CatalogEntry, text: String, special: bool) -> Option<usize> {
+        let tokenizer = {
+            let active = self.active_revision.read().ok()?;
+            if active.0 != entry.revision {
+                return None;
+            }
+            active.1.upgrade()?
+        };
+        tokio::task::spawn_blocking(move || tokenizer.encode(&text, true, special).len().max(1))
+            .await
+            .ok()
+    }
+
     pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
         if is_speech_arch(&entry.arch) {
             return Err(format!(
@@ -861,19 +944,25 @@ impl AppState {
                 entry.id
             ));
         }
+        if !self.current_entry(entry) {
+            return Err("Model files changed. Rescan the library and retry.".into());
+        }
         // Avoid the engine lock so concurrent requests can join the continuous batcher.
         let fast = self.active_meta.read().unwrap().clone();
         if let Some((id, fam, multi, _)) = fast {
-            if id == entry.id {
+            if id == entry.id && self.active_revision.read().unwrap().0 == entry.revision {
                 self.governor.lock().await.touch(&entry.id, Instant::now());
                 return Ok((fam, multi));
             }
         }
         // Serialize model loads so two cold requests never double-load and OOM VRAM
         let _load_guard = self.load_lock.lock().await;
+        if !self.current_entry(entry) {
+            return Err("Model changed while waiting for a load".into());
+        }
         let cached = self.active_meta.read().unwrap().clone();
         if let Some((id, fam, multi, _)) = cached {
-            if id == entry.id {
+            if id == entry.id && self.active_revision.read().unwrap().0 == entry.revision {
                 self.governor.lock().await.touch(&entry.id, Instant::now());
                 return Ok((fam, multi));
             }
@@ -881,7 +970,7 @@ impl AppState {
         {
             let nat = self.native.lock().await;
             if let Some(a) = nat.as_ref() {
-                if a.id == entry.id {
+                if a.id == entry.id && a.engine.model_revision() == entry.revision {
                     let (fam, jinja) = resolve_for(&a.engine.tokenizer);
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
@@ -978,6 +1067,13 @@ impl AppState {
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()));
+        let res = res.and_then(|eng| {
+            if eng.model_revision() == entry.revision && self.current_entry(entry) {
+                Ok(eng)
+            } else {
+                Err("Model changed during load".to_string())
+            }
+        });
         let eng = match res {
             Ok(e) => e,
             Err(e) => {
@@ -1004,6 +1100,7 @@ impl AppState {
         );
         let multi = eng.supports_multi_slot();
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
+        *self.active_revision.write().unwrap() = (entry.revision.clone(), Arc::downgrade(&eng.tokenizer));
         self.cache_engine_status(&entry.id, &eng);
         {
             let mut native = self.native.lock().await;
@@ -1083,6 +1180,8 @@ impl AppState {
                 .zip(kinds)
                 .zip(mods)
                 .map(|((e, kind), modalities)| ModelStatus {
+                    revision: e.revision.clone(),
+                    parts: ocak_gguf::model_files(&e.path).len(),
                     path: (!self.cfg.allow_remote_host).then(|| e.path.to_string_lossy().into_owned()),
                     id: e.id.clone(),
                     arch: e.arch.clone(),
@@ -1172,6 +1271,8 @@ impl AppState {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
+    pub revision: String,
+    pub parts: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub id: String,
@@ -1195,6 +1296,7 @@ pub(crate) fn engine_status(id: &str, e: &NativeEngine) -> ActiveEngineStatus {
     let mut cache_layers = Vec::new();
     ActiveEngineStatus {
         raptor: e.raptor_status().cloned(),
+        draft_memory: e.draft_memory(),
         id: id.to_string(),
         backend: e.backend_name().to_string(),
         kv_format: e.kv_format().to_string(),
@@ -1353,6 +1455,7 @@ async fn trim_glibc_heap() {
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveEngineStatus {
     pub raptor: Option<ocak_engine::raptor::Stats>,
+    pub draft_memory: ocak_engine::engine::profile::DraftMemory,
     pub id: String,
     pub backend: String,
     pub kv_format: String,

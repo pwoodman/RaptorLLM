@@ -53,6 +53,7 @@ struct DFlash2Selector {
 }
 
 pub struct DFlashDrafter {
+    pub(crate) device_bytes: u64,
     /// Decides step by step whether drafting pays; keeps what it learned from one turn to the next.
     pub(crate) gate: crate::draft_gate::DraftGate,
     g: Arc<GgufFile>,
@@ -233,6 +234,7 @@ impl DFlashDrafter {
         shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
     ) -> Result<Self, EngineError> {
         let (ctx, eb, ety, ek, em, ob, oty, ok, om) = shared;
+        let before = ctx.device_buffer_bytes();
         let req_u = |k: &str| {
             g.arch_u64(k)
                 .ok_or_else(|| EngineError::Unsupported(format!("dflash: missing dflash.{k}")))
@@ -366,6 +368,7 @@ impl DFlashDrafter {
         let topk_vals_buf = mk(block_size * topk_cap)?;
 
         Ok(Self {
+            device_bytes: ctx.device_buffer_bytes().saturating_sub(before),
             g,
             ctx,
             tok_embd: (eb, ety, ek, em),

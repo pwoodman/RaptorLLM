@@ -129,6 +129,221 @@ impl DraftLength {
     }
 }
 
+pub(crate) fn automatic() -> bool {
+    !matches!(std::env::var("RAPTOR_ADAPTIVE").as_deref(), Ok("0" | "off"))
+}
+
+pub(crate) fn fixed_depth() -> Option<usize> {
+    std::env::var("RAPTOR_FIXED_DEPTH")
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|k| (1..=3).contains(k))
+}
+
+/// Include the known input row. If there is no cache to bypass, allow a single
+/// prediction to compete with plain decode rather than assuming it will win.
+pub(crate) fn safe_depth(cap: usize, window: Option<(usize, usize)>) -> usize {
+    match window {
+        None => cap,
+        Some((0, _)) => cap.min(1),
+        Some((slots, used)) => cap.min((slots.min(128) / used.max(1)).saturating_sub(1)),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Mean {
+    count: usize,
+    value: f64,
+}
+
+impl Mean {
+    fn observe(&mut self, value: f64) {
+        self.count = (self.count + 1).min(16);
+        self.value += (value - self.value) / self.count as f64;
+    }
+}
+
+/// Bounded, per-request measurements. Costs include target work, rollback
+/// and any gap fills. No token data or cross-slot estimates are retained.
+#[derive(Debug, Default)]
+pub(crate) struct DepthGate {
+    cost: [Mean; 8],
+    position: [Mean; 7],
+    steps: usize,
+    selected: usize,
+    band: Option<usize>,
+}
+
+impl DepthGate {
+    pub(crate) fn observe(&mut self, depth: usize, accepted: usize, secs: f64) {
+        if depth >= self.cost.len() || accepted > depth || !secs.is_finite() || secs <= 0.0 {
+            return;
+        }
+        let cost = &mut self.cost[depth];
+        let sample = if cost.count >= 3 { secs.min(4. * cost.value) } else { secs };
+        cost.observe(sample);
+        // Only an accepted prefix and, at most, its first mismatch have labels.
+        for i in 0..depth.min(accepted + 1) {
+            self.position[i].observe(if i < accepted { 1. } else { 0. });
+        }
+    }
+
+    fn rate(&self, k: usize) -> Option<f64> {
+        let time = self.cost[k];
+        if time.count < 3 {
+            return None;
+        }
+        let (mut survival, mut progress) = (1., 1.);
+        for p in &self.position[..k] {
+            let n = p.count as f64;
+            survival *= (p.value * n + 1.) / (n + 2.);
+            progress += survival;
+        }
+        Some(progress / time.value)
+    }
+
+    /// Price each eligible prefix. A switch needs a 5% advantage over the
+    /// incumbent. Probes never increase the device or remaining-token limit.
+    pub(crate) fn choose(&mut self, cap: usize, fallback: usize, context: usize, native: bool) -> usize {
+        if cap == 0 || cap >= self.cost.len() {
+            return cap;
+        }
+        let band = context / 2048;
+        if self.band != Some(band) {
+            if self.band.is_some() {
+                *self = Self::default();
+            }
+            self.band = Some(band);
+            self.selected = fallback.min(cap);
+        }
+        self.steps += 1;
+        if native {
+            // Time a small set of real steps at each safe width. Avoid the
+            // extra plain steps on short, highly predictable answers.
+            if self.steps <= 12 {
+                if self.steps.is_multiple_of(4) && self.position[0].value < 0.55 {
+                    return 0;
+                }
+                return 1 + (self.steps - 1) % cap;
+            }
+            if self.cost[0].count < 3 && (self.position[0].value < 0.55 || self.steps.is_multiple_of(16)) {
+                return 0;
+            }
+        }
+        if native && self.selected == 0 && self.steps.is_multiple_of(8) && !self.steps.is_multiple_of(32) {
+            return 1;
+        }
+        if self.steps.is_multiple_of(32) {
+            // Cycle through alternatives, including the previously slower widths.
+            return if native { (self.steps / 32 - 1) % (cap + 1) } else { cap };
+        }
+        let current = if native { self.selected.min(cap) } else { cap };
+        let Some(base) = self.rate(current) else { return fallback.min(cap) };
+        let mut best = current;
+        let mut rate = base * 1.05;
+        for k in 0..=cap {
+            if let Some(r) = self.rate(k) {
+                if r > rate {
+                    best = k;
+                    rate = r;
+                }
+            }
+        }
+        self.selected = best;
+        best
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::{safe_depth, DepthGate};
+
+    #[test]
+    fn cache_width_includes_anchor_and_respects_capacity() {
+        assert_eq!(safe_depth(3, None), 3);
+        for (slots, want) in [(0, 1), (12, 0), (16, 1), (23, 1), (24, 2), (31, 2), (32, 3)] {
+            assert_eq!(safe_depth(3, Some((slots, 8))), want);
+        }
+        assert_eq!(safe_depth(1, Some((64, 8))), 1);
+        assert_eq!(safe_depth(0, Some((32, 8))), 0);
+    }
+
+    #[test]
+    fn survival_uses_conditional_trials_and_full_step_cost() {
+        let mut g = DepthGate::default();
+        g.observe(3, 0, 0.012);
+        assert_eq!(g.position[1].count, 0);
+        for bad in [0., f64::NAN, f64::INFINITY, -1.] {
+            g.observe(3, 1, bad);
+        }
+        g.observe(3, 4, 0.001);
+        assert_eq!(g.cost[3].count, 1);
+        for _ in 0..64 {
+            g.observe(0, 0, 0.012);
+            g.observe(1, 1, 0.023);
+            g.observe(2, 2, 0.028);
+            g.observe(3, 3, 0.045);
+        }
+        for _ in 0..15 {
+            g.choose(3, 1, 100, true);
+        }
+        assert_eq!(g.choose(3, 1, 100, true), 2);
+        // Rejections can make even the first prediction unprofitable.
+        for _ in 0..128 {
+            g.observe(3, 0, 0.05);
+        }
+        assert_eq!(g.choose(3, 1, 100, true), 0);
+        let mut recovered = false;
+        for _ in 0..400 {
+            let k = g.choose(2, 1, 100, true);
+            assert!(k <= 2);
+            g.observe(k, k, if k == 0 { 0.012 } else { 0.004 });
+            recovered |= g.selected > 0;
+        }
+        assert!(recovered);
+        assert_eq!(g.choose(2, 1, 4096, true), 1);
+        assert_eq!(g.cost[0].count, 0);
+    }
+
+    #[test]
+    fn lookup_keeps_sparse_and_profitable_matches() {
+        let mut gate = DepthGate::default();
+        for _ in 0..10 {
+            gate.observe(0, 0, 0.010);
+        }
+        assert_eq!(gate.choose(3, 3, 50, false), 3);
+        for _ in 0..5 {
+            gate.observe(3, 0, 0.030);
+        }
+        assert_eq!(gate.choose(3, 3, 50, false), 0);
+        for _ in 0..60 {
+            gate.observe(3, 3, 0.015);
+        }
+        assert_eq!(gate.choose(3, 3, 50, false), 3);
+    }
+}
+
+/// Keep a periodic full-depth probe to recover after changes in the answer.
+pub(crate) fn chain_depth(max: usize, accept: f32, threshold: f32, step: usize) -> usize {
+    if step.is_multiple_of(16) || accept >= threshold {
+        max
+    } else if max > 2 && accept >= threshold * 0.8 {
+        2
+    } else {
+        1.min(max)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chain_depth_respects_capacity_and_probes() {
+    assert_eq!(chain_depth(3, 0.1, 0.65, 1), 1);
+    assert_eq!(chain_depth(3, 0.55, 0.65, 2), 2);
+    assert_eq!(chain_depth(3, 0.1, 0.65, 16), 3);
+    assert_eq!(chain_depth(1, 1., 0.65, 3), 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DraftGate, DraftLength};
@@ -198,5 +413,31 @@ mod tests {
         assert_eq!(run(3, 40), 6);
         assert_eq!(run(100, 40), 15);
         assert_eq!(run(2, 40), 4);
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::DraftGate;
+
+    #[test]
+    fn expensive_high_acceptance_pauses_then_retries() {
+        let mut gate = DraftGate::default();
+        gate.new_turn();
+        gate.plain_step(0.030, 3);
+        assert!(gate.draft_now());
+        // Five accepted drafts plus the target token still cost more per token.
+        for _ in 0..3 {
+            gate.drafted_step(0.090, 6);
+        }
+        assert!(!gate.draft_now());
+        for _ in 0..96 {
+            gate.plain_step(0.010, 1);
+        }
+        assert!(gate.draft_now());
+        for _ in 0..12 {
+            gate.drafted_step(0.030, 6);
+        }
+        assert!(gate.draft_now());
     }
 }

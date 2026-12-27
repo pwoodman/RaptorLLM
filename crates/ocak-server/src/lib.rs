@@ -17,6 +17,7 @@ mod sharing;
 mod starter;
 mod state;
 mod telemetry;
+pub use telemetry::{history_directory, CliTrace};
 #[cfg(test)]
 mod tests;
 pub mod tools;
@@ -37,6 +38,8 @@ pub use state::*;
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub models_dirs: Vec<PathBuf>,
+    /// Shared local inference history. Set to None for an isolated, in-memory server.
+    pub history_dir: Option<PathBuf>,
     pub presets_path: PathBuf,
     /// A positive startup override, or 0 to use the saved timeout, preset, or 15-minute default.
     pub sleep_idle_seconds: u64,
@@ -68,6 +71,7 @@ impl Default for ServerConfig {
         let presets_path = models_dir.join("models-preset.ini");
         Self {
             models_dirs: vec![models_dir],
+            history_dir: if cfg!(test) { None } else { history_directory() },
             presets_path,
             sleep_idle_seconds: ocak_sysfs::governor::DEFAULT_SLEEP_IDLE_SECONDS,
             backend: BackendKind::Vulkan,

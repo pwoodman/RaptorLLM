@@ -1,0 +1,54 @@
+Computer|{"type":"computer_call","action":{"type":"screenshot"}}
+Computer|{"type":"computer_call","action":{"type":"click","button":"left","x":420,"y":280}}
+Computer|{"type":"computer_call","action":{"type":"double_click","x":640,"y":360}}
+Computer|{"type":"computer_call","action":{"type":"move","x":240,"y":160}}
+Computer|{"type":"computer_call","action":{"type":"drag","path":[{"x":120,"y":180},{"x":320,"y":180}]}}
+Computer|{"type":"computer_call","action":{"type":"scroll","x":540,"y":320,"scroll_x":0,"scroll_y":480}}
+Computer|{"type":"computer_call","action":{"type":"keypress","keys":["CTRL","F"]}}
+Computer|{"type":"computer_call","action":{"type":"type","text":"NAME"}}
+Computer|{"name": "computer", "arguments": {"action": "left_click", "coordinate": [320, 240]}}
+Computer|{"name": "computer", "arguments": {"action": "key", "text": "ctrl+s"}}
+Computer|{"name": "computer", "arguments": {"action": "screenshot"}}
+Computer|Take a screenshot of the active window and check that the dialog is visible before clicking the button.
+Browser|{"name":"browser_navigate","arguments":{"url":"https://example.com/NAME"}}
+Browser|{"name":"browser_snapshot","arguments":{}}
+Browser|{"name":"browser_click","arguments":{"element":"NAME button","ref":"e12"}}
+Browser|{"name":"browser_type","arguments":{"element":"Search box","ref":"e4","text":"NAME","submit":true}}
+Browser|await page.getByRole('button', { name: 'NAME' }).click();
+Browser|await page.getByRole('textbox', { name: 'Search' }).fill('NAME');
+Browser|await expect(page.getByText('NAME', { exact: true })).toBeVisible();
+Browser|await page.waitForSelector('[data-testid="NAME"]', { state: 'visible' });
+Desktop|Press Windows + E to open File Explorer, then press Ctrl + L to focus the address bar.
+Desktop|Press Alt + Tab to switch to the NAME window. Check the title bar before typing.
+Desktop|Open Settings, select System, then select Display. Check the current display resolution.
+Desktop|Select the text, press Ctrl + C to copy it, then press Ctrl + V to paste it into the search box.
+Desktop|Choose File > Save As, select the destination folder, and enter NAME.csv in the File name field.
+Desktop|Open Task Manager and select the Processes tab. Sort by Memory to see which apps are using the most RAM.
+Desktop|Get-Process | Where-Object { $_.MainWindowTitle } | Select-Object Id, ProcessName, MainWindowTitle
+Desktop|Get-PSDrive -PSProvider FileSystem | Select-Object Name, Used, Free
+Desktop|Get-ChildItem -LiteralPath . -Filter '*.csv' -File | Sort-Object LastWriteTime -Descending
+Desktop|if (Test-Path -LiteralPath $source -PathType Leaf) {\n    Copy-Item -LiteralPath $source -Destination $destination -WhatIf\n}
+Desktop|Get-Content -LiteralPath '.\logs\NAME.log' -Tail 50 | Select-String -Pattern 'error'
+Desktop|Get-Item -LiteralPath '.\reports\NAME.csv' | Select-Object FullName, Length, LastWriteTime
+Desktop|Start-Process -FilePath 'notepad.exe' -ArgumentList '.\reports\NAME.txt'
+Desktop|Get-FileHash -LiteralPath $source -Algorithm SHA256 | Select-Object Path, Hash
+Agent|{"name":"list_directory","arguments":{"path":"src/NAME"}}
+Agent|{"name":"read_file","arguments":{"path":"src/NAME.py","start_line":1,"end_line":100}}
+Agent|{"name":"search_files","arguments":{"pattern":"NAME","path":"src","include":"*.py"}}
+Agent|{"name":"exec_command","arguments":{"cmd":"git status --short --branch","workdir":"./NAME"}}
+Agent|{"name":"run_tests","arguments":{"command":"python -m pytest tests/test_NAME.py -q","timeout":120}}
+Agent|{"type":"tool_use","id":"call_1","name":"read_file","input":{"path":"src/NAME.py"}}
+Agent|{"type":"tool_result","tool_use_id":"call_1","content":"File not found","is_error":true}
+Agent|{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"src/NAME.ts"}}}
+Agent|<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/NAME.py\n</parameter>\n</function>\n</tool_call>
+Agent|<tool_call>\n<function=computer>\n<parameter=action>\ntype\n</parameter>\n<parameter=text>\nNAME\n</parameter>\n</function>\n</tool_call>
+Agent|<atem:function_calls><atem:invoke name="read_file"><atem:parameter name="path">src/NAME.py</atem:parameter></atem:invoke></atem:function_calls>
+Agent|<atem:function_calls><atem:invoke name="computer"><atem:parameter name="action">type</atem:parameter><atem:parameter name="text">NAME</atem:parameter></atem:invoke></atem:function_calls>
+Agent|{"plan":[{"step":"Inspect the NAME module","status":"completed"},{"step":"Run the tests","status":"in_progress"},{"step":"Verify the output","status":"pending"}]}
+Agent|{"status":"blocked","reason":"Permission required","next_action":"request_approval"}
+Agent|{"status":"retry","error":"timeout","attempt":1,"max_attempts":3,"retry_after_ms":1000}
+Agent|{"status":"completed","verification":{"exit_code":0,"tests_failed":0,"output":"reports/NAME.json"}}
+Agent|The file already exists. Ask for confirmation before replacing it.
+Agent|The element is no longer visible. Refresh the page snapshot and locate the control again before retrying.
+Agent|Check the exit code and compare the output with the expected result before marking the task complete.
+Agent|Review the changes with git diff, run the affected tests, and report any remaining failures.

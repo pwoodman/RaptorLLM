@@ -73,6 +73,101 @@ pub(crate) fn lookup_draft(tokens: &[u32], k: usize) -> (Vec<u32>, usize) {
     (Vec::new(), 0)
 }
 
+/// Request-local chains of previous three-token suffixes. Store offsets only.
+/// Hash collisions may shorten the search but never count as evidence.
+pub(crate) struct SuffixIndex {
+    heads: Vec<usize>,
+    prev: Vec<usize>,
+    indexed: usize,
+}
+
+impl SuffixIndex {
+    const WINDOW: usize = 32768;
+    const BUCKETS: usize = 8192;
+    const SCAN: usize = 64;
+
+    pub fn new() -> Self {
+        Self {
+            heads: vec![0; Self::BUCKETS],
+            prev: vec![0; Self::WINDOW],
+            indexed: 3,
+        }
+    }
+
+    fn bucket(ids: &[u32], end: usize) -> usize {
+        ids[end - 3..end]
+            .iter()
+            .fold(0usize, |h, &id| h.wrapping_mul(16777619) ^ id as usize)
+            % Self::BUCKETS
+    }
+
+    /// The caller invalidates on a context shift. Only index positions with a committed successor.
+    pub fn propose(&mut self, ids: &[u32], cap: usize) -> (Vec<u32>, usize) {
+        let end = ids.len();
+        if cap == 0 || end < 4 {
+            return (Vec::new(), 0);
+        }
+        let lo = end.saturating_sub(Self::WINDOW).max(3);
+        for at in self.indexed.max(lo)..end {
+            let bucket = Self::bucket(ids, at);
+            self.prev[at % Self::WINDOW] = std::mem::replace(&mut self.heads[bucket], at);
+        }
+        self.indexed = end;
+        let mut at = self.heads[Self::bucket(ids, end)];
+        let mut matches = [(0usize, 0usize); Self::SCAN];
+        let mut n = 0;
+        for _ in 0..Self::SCAN {
+            if at < lo {
+                break;
+            }
+            let len = ids[..at]
+                .iter()
+                .rev()
+                .zip(ids.iter().rev())
+                .take(MAX_MATCH)
+                .take_while(|(x, y)| x == y)
+                .count();
+            if len >= 3 {
+                matches[n] = (at, len);
+                n += 1;
+            }
+            at = self.prev[at % Self::WINDOW];
+        }
+        // Rank exact continuation prefixes by support, then suffix length and recency.
+        // Narrow the witnesses at each position so the chain always occurred together.
+        let mut result = Vec::new();
+        let mut matched = 0;
+        for i in 0..cap.min(8) {
+            let candidates = &matches[..n];
+            let Some((_, len, at)) = candidates
+                .iter()
+                .filter(|&&(p, _)| p + i < end)
+                .map(|&(p, l)| {
+                    let support = candidates.iter().filter(|&&(q, _)| ids.get(q + i) == Some(&ids[p + i])).count();
+                    (support, l, p)
+                })
+                .max()
+            else {
+                break;
+            };
+            let id = ids[at + i];
+            if i == 0 {
+                matched = len;
+            }
+            result.push(id);
+            let mut keep = 0;
+            for j in 0..n {
+                if ids.get(matches[j].0 + i) == Some(&id) {
+                    matches[keep] = matches[j];
+                    keep += 1;
+                }
+            }
+            n = keep;
+        }
+        (result, matched)
+    }
+}
+
 /// Decides which matches are worth verifying. A verify costs little more than a plain step on a dense model in VRAM, but
 /// about three of them on a MoE model with experts in host memory (Cascade-3 on 12 GB), where most short matches lose time.
 /// So steps are timed, and the more time drafts have lost, the longer a match has to be. A copied passage has long matches
@@ -144,7 +239,33 @@ impl LookupGate {
 
 #[cfg(test)]
 mod tests {
-    use super::{block_draft, lookup_draft, LookupGate};
+    use super::{block_draft, lookup_draft, LookupGate, SuffixIndex};
+
+    #[test]
+    fn frequency_beats_recent_divergence_and_stays_request_local() {
+        let ids = [1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 7, 8, 1, 2, 3];
+        let mut index = SuffixIndex::new();
+        assert_eq!(lookup_draft(&ids, 2).0, [7, 8]);
+        assert_eq!(index.propose(&ids, 2).0, [4, 5]);
+        assert_eq!(index.propose(&ids, 1).0, [4]);
+        assert!(index.propose(&ids, 0).0.is_empty());
+        assert!(SuffixIndex::new().propose(&ids[15..], 8).0.is_empty());
+        assert!(SuffixIndex::new().propose(&[1, 2, 3, 4, 5, 6], 8).0.is_empty());
+    }
+
+    #[test]
+    fn suffix_ties_bounds_and_collisions() {
+        let mut index = SuffixIndex::new();
+        let mut ids = vec![1, 2, 3, 8, 1, 2, 3, 9, 1, 2, 3];
+        assert_eq!(index.propose(&ids, 1).0, [9]);
+        ids.extend([99, 1, 2, 3 + SuffixIndex::BUCKETS as u32]);
+        assert!(index.propose(&ids, 8).0.is_empty());
+        ids.extend(vec![42; SuffixIndex::WINDOW + 10]);
+        assert_eq!(index.propose(&ids, 99), (vec![42; 8], 32));
+        ids.extend([1, 2, 3]);
+        assert!(index.propose(&ids, 1).0.is_empty());
+        assert_eq!(SuffixIndex::new().propose(&[0, 1, 2, 3, 8, 1, 2, 3, 9, 0, 1, 2, 3], 1).0, [8]);
+    }
 
     #[test]
     fn long_lookup_requires_a_prior_passage_and_room() {

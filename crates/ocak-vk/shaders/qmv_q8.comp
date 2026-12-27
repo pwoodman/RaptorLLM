@@ -13,7 +13,11 @@
 #if defined(Q4_K) || defined(Q5_K) || defined(Q2_K) || defined(Q5_1)
 #define HAS_MIN
 #endif
+#ifdef SINGLE
+#define MAXB 1u
+#else
 #define MAXB 8u
+#endif
 // IQ lookup tables (up to 16 KB for IQ1) are staged in shared memory per workgroup, 16 rows per
 // workgroup to amortize the copy, instead of competing with the weight stream in the L0 cache.
 // [TBL_LO, TBL_HI): the table words the format reads (see ocak_gguf::iq_tables layout).
@@ -83,6 +87,72 @@ shared uint smask[SMASK_N];
 #endif
 #include "dequant_i8.glsl"
 
+#if defined(SINGLE) && (defined(IQ3_S) || defined(Q4_K))
+// Keep the original lane -> block mapping, 16-value partial sums and reduction
+// order. A normal decode needs just one accumulator and no batch loop.
+#ifdef Q4_K
+layout(set = 0, binding = 0) readonly buffer W128 { uvec4 w128[]; };
+#else
+uvec4 grid4(uint codes, uint high, uint signs) {
+    uvec4 shift = uvec4(0, 8, 16, 24);
+    uvec4 idx = ((uvec4(codes) >> shift) & 255u)
+              | ((uvec4(high) << uvec4(8,7,6,5)) & 256u);
+    uvec4 g = uvec4(stab[idx.x], stab[idx.y], stab[idx.z], stab[idx.w]);
+    uvec4 m = (((uvec4(signs) >> uvec4(0,4,8,12)) & 15u) * 0x00204081u) & 0x01010101u;
+    return (g ^ (m * 255u)) + m;
+}
+#endif
+
+int dot16(uvec4 q, uvec4 x) {
+    return dotPacked4x8EXT(int(q.x), int(x.x)) + dotPacked4x8EXT(int(q.y), int(x.y))
+         + dotPacked4x8EXT(int(q.z), int(x.z)) + dotPacked4x8EXT(int(q.w), int(x.w));
+}
+
+float decodeRow(uint rb, uint tid) {
+    precise float sum = 0.0;
+    uint j = tid & 7u;
+    for (uint blk = tid; blk < (pc.k >> 5); blk += 32u) {
+        uint x = pc.q_off2 / 2u + blk * 2u;
+        vec4 xs = xsc[pc.s_off + blk];
+#ifdef Q4_K
+        // Nine aligned vectors per superblock, including the scale header.
+        uint base = (rb >> 4) + (blk >> 3) * 9u;
+        uvec4 hdr = w128[base];
+        uint off = base + 1u + (j >> 1) * 2u;
+        uint sh = (j & 1u) * 4u;
+        uvec4 lo = (w128[off] >> sh) & 0x0f0f0f0fu;
+        uvec4 hi = (w128[off + 1u] >> sh) & 0x0f0f0f0fu;
+        uvec3 s = (hdr.yzw >> ((j & 3u) * 8u)) & 255u;
+        uvec2 scale = j < 4u ? s.xy & 63u
+            : ((s.xy >> 6u) << 4u) | uvec2(s.z & 15u, s.z >> 4u);
+        vec2 dm = unpackHalf2x16(hdr.x) * vec2(scale);
+        float d = dm.x;
+#else
+        // IQ3_S blocks alternate between 0 and 2 mod 4. Load the three
+        // covering words once and realign the two adjacent code words.
+        uint b = rb + (blk >> 3) * 110u;
+        uint o = b + 2u + j * 8u;
+        uint a = o >> 2;
+        uint left = w32[a], middle = w32[a+1u], right = w32[a+2u];
+        uint first = (o & 2u) == 0u ? left : (left >> 16) | (middle << 16);
+        uint last = (o & 2u) == 0u ? middle : (middle >> 16) | (right << 16);
+        uint signs = bytes4(b + 74u + j * 4u);
+        uint high = uint(w[b + 66u + j]);
+        uint sc = uint(w[b + 106u + (j >> 1)]);
+        float d = f16at(b) * float(1u + 2u * ((sc >> ((j & 1u) * 4u)) & 15u));
+        uvec4 lo = grid4(first, high, signs);
+        uvec4 hi = grid4(last, high >> 4, signs >> 16);
+#endif
+        float partial = xs.x * (d * float(dot16(lo, xq4[x])) + d * float(dot16(hi, xq4[x+1u])));
+#ifdef Q4_K
+        partial -= dm.y * xs.y + dm.y * xs.z;
+#endif
+        sum += partial;
+    }
+    return sum;
+}
+#endif
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint row = gl_WorkGroupID.x * RPW + gl_LocalInvocationID.y;
@@ -93,6 +163,11 @@ void main() {
 #endif
     barrier();
 #endif
+#if defined(SINGLE) && (defined(IQ3_S) || defined(Q4_K))
+    float sum = row < pc.m ? decodeRow(pc.w_off + row * pc.row_bytes, tid) : 0.0;
+    float result = subgroupClusteredAdd(sum, 32u);
+    if (tid == 0u && row < pc.m) y[pc.y_off + row] = result;
+#else
     // Match qmv_q8r even when the driver would contract just one variant into FMAs.
     precise float acc[MAXB];
     for (uint t = 0u; t < MAXB; t++) acc[t] = 0.0;
@@ -166,4 +241,5 @@ void main() {
         if (tid == 0u && row < pc.m) y[pc.y_off + t * pc.m + row] = r;
 #endif
     }
+#endif
 }

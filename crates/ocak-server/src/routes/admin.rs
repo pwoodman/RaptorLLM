@@ -111,9 +111,16 @@ pub(crate) async fn ocak_settings(State(st): State<Arc<AppState>>, Json(req): Js
 /// Deletes a model file from disk (`DELETE /v1/ocak/models/{id}`). The id must match exactly (no substring
 /// lookup, which could pick another file), the model is unloaded first, and only `.gguf` files inside a
 /// configured models directory are removed. Projectors and MTP heads are separate files and stay.
-pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
+pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>, headers: axum::http::HeaderMap) -> Response {
     let err = |code: StatusCode, msg: String| (code, Json(json!({ "error": { "message": msg } }))).into_response();
-    let clean = id.trim_end_matches(".gguf");
+    let clean = id.strip_suffix(".gguf").unwrap_or(&id);
+    let _load_guard = st.load_lock.lock().await;
+    if st.ambiguous(clean) {
+        return err(
+            StatusCode::CONFLICT,
+            "Ambiguous model name. Refresh and select a specific file".into(),
+        );
+    }
     let Some(entry) = st.catalog().iter().find(|e| e.id == clean).cloned() else {
         return err(StatusCode::NOT_FOUND, format!("unknown model '{id}'"));
     };
@@ -133,8 +140,17 @@ pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxP
     }
     // Hold the load lock from the unload to the end: a request that reloads the model in between would map files
     // that are about to be unlinked.
-    let _load_guard = st.load_lock.lock().await;
+    if headers
+        .get("if-match")
+        .is_some_and(|v| v.as_bytes() != format!("\"{}\"", entry.revision).as_bytes())
+        || !st.current_entry(&entry)
+    {
+        return err(StatusCode::CONFLICT, "Model changed. Refresh and retry".into());
+    }
     st.sleep_model_locked(&entry.id).await;
+    if !st.current_entry(&entry) {
+        return err(StatusCode::CONFLICT, "Model changed during unload".into());
+    }
     let parts = files.len();
     // A model that sat alone in its own subfolder takes the folder with it (never a models directory itself,
     // never a folder that still holds files: remove_dir fails on those).

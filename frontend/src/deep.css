@@ -247,6 +247,50 @@
 .dd-list dd {
   text-align: right;
 }
+.dd-draft-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+.dd-draft-grid article {
+  padding: 16px;
+  background: #141b24;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.dd-draft-grid b,
+.dd-draft-grid p strong {
+  color: #52dab0;
+  font-weight: 550;
+}
+.dd-draft-grid p .dd-cost {
+  color: #f4aa63;
+}
+.dd-draft-grid .dd-strip {
+  height: 6px;
+  margin: 10px 0 14px;
+}
+.dd-draft-grid .dd-strip i {
+  background: #52dab0;
+}
+.dd-draft-grid .dd-list {
+  margin: 0;
+  padding: 0;
+  border: none;
+  gap: 8px;
+}
+.dd-drafting .dd-sensors,
+.dd-baseline {
+  margin-top: 16px;
+}
+.dd-baseline .filters {
+  flex-wrap: wrap;
+}
+.dd-baseline .filters select {
+  max-width: min(100%, 490px);
+}
 .dd-advice > div:nth-child(2) {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,11 @@ import statistics
 import subprocess
 import sys
 import time
+
+if __package__:
+    from . import bench_control as control
+else:
+    import bench_control as control
 
 
 EDIT_SOURCE = '''import csv
@@ -67,6 +73,14 @@ HEADER = '"""Build a daily revenue report from order records."""'
 
 
 def prompt(workload):
+    if workload == "rust_edit":
+        return ("Write a Rust iterator adapter that emits the first item and then every item "
+                "whose group key differs from its predecessor. Avoid cloning items. Include tests.")
+    if workload == "python":
+        return ("Write only a Python function first_marker(path: str, marker: str) -> int | None. "
+                "Scan a UTF-8 file one line at a time and return the one-based number of the first "
+                "line containing the marker. Return None when absent. Use a context manager. "
+                "No Markdown, examples or explanation.")
     if workload == "copy":
         return ("Return only the following Python source verbatim, no Markdown or explanation.\n\n"
                 "def read_values(path: str) -> list[str]:\n"
@@ -77,6 +91,20 @@ def prompt(workload):
                   if workload == "edit" else f"Insert this module docstring as the first line, then a blank line.\n{HEADER}")
         return (change + "\nReturn the entire updated file, keeping everything else exactly unchanged including "
                 "whitespace. Output Python only, no Markdown or explanation.\n\n" + EDIT_SOURCE)
+    if workload == "agent":
+        return ("Plan a tool-using agent workflow to reconcile a missing invoice across a ticket, "
+                "an orders table and a read-only billing API. Write a detailed JSON array of twelve "
+                "steps with tool names, arguments, expected observations and fallback decisions. "
+                "Do not call tools or make changes.")
+    if workload == "cli":
+        return ("Write a terminal tutorial for auditing a local project's disk use on Linux. "
+                "Show ten read-only shell commands, each with sample output, an explanation, and "
+                "a note about handling spaces in filenames. Do not run the commands.")
+    if workload == "website":
+        return ("Write a detailed browser walkthrough for finding a train itinerary on a booking site. "
+                "Cover date selection, filter chips, changing the destination, comparing fares and "
+                "returning to results. Give twelve numbered steps with the visible page state after "
+                "each click. Stop before purchasing.")
     if workload == "code":
         return ("Write a detailed tutorial about implementing a thread-safe queue in Rust. "
                 "Include an example, a performance discussion and three tests.")
@@ -92,7 +120,7 @@ def parse_run(log):
     loaded = re.search(r"Loaded .* on (.+?) in (\d+) ms", log)
     timing = re.search(
         r"prompt: (\d+) tok \(cache=(\d+)\) ([\d.]+) tok/s \| decode: (\d+) tok ([\d.]+) tok/s"
-        r"(?: \| mtp: (\d+)/(\d+))?", log)
+        r"(?: \| (?:mtp|drafts): (\d+)/(\d+))?", log)
     if not loaded or not timing:
         raise ValueError("CLI did not report a complete run")
     backend, load = loaded.groups()
@@ -102,6 +130,25 @@ def parse_run(log):
     result = dict(backend=backend, load_ms=int(load), input_tokens=int(tokens),
                   cached=int(cached), prefill=float(pp), output_tokens=int(output),
                   decode=float(tg), accepted=int(accepted or 0), drafted=int(drafted or 0))
+    sources = re.search(r"^\[draft-sources\] (.+)$", log, re.M)
+    if sources:
+        breakdown = json.loads(sources[1])
+        for kind in ("native", "lookup", "drive", "other"):
+            counts = breakdown[kind]
+            if not 0 <= counts["emitted"] <= counts["accepted"] <= counts["proposed"]:
+                raise ValueError("Inconsistent draft counts")
+        if sum(c["proposed"] for c in breakdown.values()) != result["drafted"]:
+            raise ValueError("Draft total does not match source counts")
+        if sum(c["accepted"] for c in breakdown.values()) != result["accepted"]:
+            raise ValueError("Accepted total does not match source counts")
+        result["draft_sources"] = breakdown
+        result["native_drafted"] = breakdown["native"]["proposed"]
+    else:
+        # Pre-breakdown Qwen CLI profiles report lookup (including Drive)
+        # separately. An aggregate without a profile is never sufficient.
+        legacy = re.search(r"\[mtp-profile\] lookup_drafted=(\d+) .*?drafted=(\d+) ", log)
+        if legacy and int(legacy[2]) == result["drafted"] and "qwen4exp" in backend.lower():
+            result["native_drafted"] = result["drafted"] - int(legacy[1])
     placement = re.search(
         r"qwen4exp experts: (\d+) layers in VRAM \((\d+) MiB\), (\d+) in host memory "
         r"\((\d+) MiB, (\d+) with a VRAM cache of (\d+) experts\), (\d+) on the CPU", log)
@@ -125,6 +172,73 @@ def selected_gpu(hw):
     return match[1]
 
 
+def validate_steps(row):
+    """Compare an untruncated solo trace to independent CLI totals."""
+    runtime = row["runtime"]
+    trace = runtime.get("trace")
+    if not trace or trace["dropped_steps"] or trace["handoffs"]:
+        raise ValueError("Missing, incomplete or interleaved solo trace")
+    steps = trace["steps"]
+    if sum(s["committed"] for s in steps) + 1 != row["output_tokens"]:
+        raise ValueError("Expected first target token plus all step commitments")
+    gate = control.ShadowGate()
+    remaining = row["limit"] - 1
+    for step in steps:
+        n, verified, accepted = (step[k] for k in ("proposed", "verified", "accepted"))
+        if not (0 <= accepted <= verified <= n and verified - accepted <= 1
+                and step["source"] in step["eligible"] and step["active_slots"] == 1
+                and 0 <= step["committed"] <= accepted + 1
+                and all(math.isfinite(t) and t >= 0 for t in
+                        [step["lookup_ms"], step["verify_ms"], step["restore_ms"], *step["position_ms"]])
+                and 0 < step["step_ms"] < math.inf):
+            raise ValueError("Invalid step observation")
+        available = min(remaining, runtime["ctx"] - step["context"])
+        step.update(gate.observe(step, available))
+        remaining -= step["committed"]
+    for source, totals in row["draft_sources"].items():
+        group = [s for s in steps if s["source"] == source]
+        for key in ("proposed", "accepted", "verify_ms", "restore_ms"):
+            if not math.isclose(sum(s[key] for s in group), totals[key], abs_tol=1e-6):
+                raise ValueError(f"{source} trace {key} differs from CLI counters")
+        if sum(s["committed"] - int(s["next"] is not None) for s in group) != totals["emitted"]:
+            raise ValueError("Draft emissions differ from CLI")
+    # Keep unconditional proposal volume separate from the conditional denominator.
+    runtime["positions"] = {}
+    for source in row["draft_sources"]:
+        group = [s for s in steps if s["source"] == source]
+        if not group:
+            continue
+        positions = []
+        for i in range(max(s["proposed"] for s in group)):
+            serial = [s["position_ms"][i] for s in group if len(s["position_ms"]) > i]
+            positions.append(dict(position=i + 1, proposed=sum(s["proposed"] > i for s in group),
+                                  verified=sum(s["verified"] > i for s in group),
+                                  accepted=sum(s["accepted"] > i for s in group),
+                                  serial_ms=sum(serial) if serial else None))
+        runtime["positions"][source] = positions
+    before, middle, after = map(dict, (trace["before_layers"], trace["prefill_layers"], runtime["layers"]))
+    if before.keys() != middle.keys() or middle.keys() != after.keys():
+        raise ValueError("Cache layer set changed during generation")
+    for stage, a, b in (("prefill", before, middle), ("decode", middle, after)):
+        layers = {i: {k: b[i][k] - a[i][k] for k in ("hits", "misses", "fill_bytes")} for i in a}
+        if any(v < 0 for layer in layers.values() for v in layer.values()):
+            raise ValueError("Expert cache reset during measurement")
+        runtime[stage + "_cache"] = layers
+    if after and runtime.get("expert_cache") != {
+        k: sum(layer[k] for layer in after.values()) for k in ("hits", "misses", "fill_bytes")
+    }:
+        raise ValueError("Cache totals differ from layer counters")
+
+
+def model_files(model):
+    """Identify adjacent split files without exporting directories."""
+    match = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", model.name)
+    files = [model]
+    if match:
+        files = [model.with_name(f"{match[1]}-{i:05}-of-{match[2]}.gguf") for i in range(1, int(match[2])+1)]
+    return [{"name": p.name, "bytes": p.stat().st_size} for p in files]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=Path("target/release/raptor-cli" +
@@ -132,13 +246,20 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="GGUF or first shard")
     parser.add_argument("--gpu", required=True, help="Vulkan device name substring or index")
     parser.add_argument("--out", type=Path, required=True, help="New JSONL file")
-    parser.add_argument("--workloads", nargs="+", choices=["code", "audit", "edit", "header", "copy"], default=["code"])
+    parser.add_argument("--workloads", nargs="+", choices=["code", "agent", "cli", "website", "audit", "edit", "header", "copy", "python", "rust_edit"], default=["code"])
     parser.add_argument("--tokens", type=int, default=96)
     parser.add_argument("--ctx", type=int, default=16384)
     parser.add_argument("--q8-kv", action="store_true", help="Use Q8 KV for both variants")
     parser.add_argument("--host-mib", type=int, help="Qwen4 host-visible expert budget shared by both variants")
     parser.add_argument("--drafts", type=int, choices=[1, 2, 3], help="Maximum MTP draft count for both variants")
+    parser.add_argument("--idle-timeout", type=int, help="Wait for idle Windows hardware before each run")
+    parser.add_argument("--measure", action="store_true", help="Collect post-generation cache and draft counters")
+    parser.add_argument("--step-trace", action="store_true", help="Bounded per-position diagnostics for both arms")
+    parser.add_argument("--cache-ceiling", type=int, choices=range(12, 129), metavar="12..128",
+                        help="Upper bound for Qwen cached experts per layer in both arms")
+    parser.add_argument("--kernel-profile", action="store_true", help="Save separate Vulkan profiling diagnostics")
     variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--trial", choices=sorted(control.TRIALS | control.EXPERIMENTS))
     variant.add_argument("--drive-pack", type=Path, help="Compare Drive off against a specific .raptor on the same CLI")
     parser.add_argument("--driver", help="GPU driver version for a public pack report")
     variant.add_argument("--gtt", type=int, help="Qwen4 host-visible expert budget in MiB for B")
@@ -149,22 +270,65 @@ def main():
     parser.add_argument("--require-mtp", action="store_true", help="Fail if a Qwen4 run loses its MTP verifier")
     parser.add_argument("--blocks", type=int, default=1, help="ABBA repetitions per workload")
     parser.add_argument("--candidate-cli", type=Path, help="Release binary for B, compared with --cli for A")
+    parser.add_argument("--plain", action="store_true", help="Disable drafting and lookup on both binaries")
+    parser.add_argument("--min-decode-gain", type=float, metavar="PERCENT",
+                        help="Require this output speed gain in every adjacent AB and BA pair")
     parser.add_argument("--require-double", action="store_true",
                         help="Fail unless every adjacent AB or BA pair doubles both fresh input and output")
     args = parser.parse_args()
+    fixed = (args.trial or "").startswith("fixed-")
+    if fixed:
+        if args.drafts not in (None, 3) or not args.require_mtp:
+            parser.error("Fixed-depth comparisons require --require-mtp and reserve three drafts")
+        args.drafts = 3
+        args.step_trace = True
+    if (args.step_trace or args.trial in control.EXPERIMENTS) and (args.require_double or args.min_decode_gain is not None):
+        parser.error("Run performance gates without step instrumentation")
+    if args.step_trace and args.trial == "step-trace":
+        parser.error("Use --trial step-trace alone for the overhead comparison")
+    if args.trial == "ranked-lookup":
+        args.step_trace = True
+    if args.step_trace or args.trial == "step-trace":
+        args.measure = True
+    if args.plain and (args.trial == "ranked-lookup" or args.require_mtp or args.no_mtp
+                       or args.drafts or args.lookup_block or args.drive_pack):
+        parser.error("--plain conflicts with speculation options")
+    gain = args.min_decode_gain
+    if gain is not None and (not math.isfinite(gain) or gain < 0):
+        parser.error("--min-decode-gain requires a finite, nonnegative percentage")
+    if args.kernel_profile and (args.require_double or gain is not None):
+        parser.error("Serialized kernel profiling cannot be used for throughput targets")
+    if args.idle_timeout is not None and args.idle_timeout < 0:
+        parser.error("Idle timeout must be non-negative")
     if args.require_mtp and args.no_mtp:
         parser.error("--require-mtp conflicts with --no-mtp")
+    if gain is not None and not (args.candidate_cli or args.drive_pack or args.gtt is not None
+                                 or args.trial or args.no_mtp or args.no_row_tiles or args.no_coop or args.lookup_block):
+        parser.error("--min-decode-gain needs a candidate binary or B settings")
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
         parser.error("Invalid context, generation limit, block count or memory budget")
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OCAK_", "RAPTOR_"))}
     common = {}
+    if args.step_trace:
+        common["RAPTOR_STEP_TRACE"] = "1"
+    if args.cache_ceiling:
+        common["RAPTOR_CACHE_CEILING"] = str(args.cache_ceiling)
+    if args.plain:
+        common.update(OCAK_DISABLE_MTP="1", OCAK_PROMPT_LOOKUP="0", RAPTOR_DRAFT="off",
+                      OCAK_SELF_DRAFT="0", OCAK_ZAYA_DRAFT="0", OCAK_DFLASH="0")
     if args.q8_kv:
         common["OCAK_KV_QUANT"] = "q8"
     if args.host_mib is not None:
         common["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.host_mib)
     if args.drafts is not None:
         common["OCAK_MTP_DRAFTS"] = str(args.drafts)
+    if args.require_mtp:
+        env["OCAK_MTP_PROFILE"] = "1"
+    if args.measure:
+        env["RAPTOR_MEASURE"] = "1"
+    if args.kernel_profile:
+        env["OCAK_GPU_PROFILE"] = "1"
     env.update(common)
     cli = [str(args.cli.resolve(strict=True)), "--gpu", args.gpu]
     hardware = subprocess.run(cli + ["hw"], capture_output=True, env=env, check=True, timeout=60)
@@ -180,13 +344,18 @@ def main():
         if selected_gpu(probe.stdout.decode(errors="replace")) != device:
             raise ValueError("Benchmark binaries selected different GPUs")
     overrides = {}
-    pack_info = {}
+    metadata = {}
+    if args.trial:
+        overrides.update((control.TRIALS | control.EXPERIMENTS)[args.trial])
+        metadata["trial"] = args.trial
+    if args.kernel_profile:
+        metadata["kernel_profile"] = True
     if args.drive_pack:
         digest = hashlib.sha256(args.cli.read_bytes()).hexdigest()
         if candidate_hash and candidate_hash != digest:
             parser.error("Pack comparisons require the same executable")
         candidate_hash = digest
-        pack_info = dict(pack_sha256=hashlib.sha256(args.drive_pack.read_bytes()).hexdigest(),
+        metadata = dict(pack_sha256=hashlib.sha256(args.drive_pack.read_bytes()).hexdigest(),
                          driver=args.driver, variant_a={"RAPTOR_DRAFT": "off"})
         env.update(RAPTOR_DRAFT="off", OCAK_MTP_PROFILE="1")
         overrides["RAPTOR_DRAFT"] = "on"
@@ -204,18 +373,27 @@ def main():
         env["OCAK_MTP_PROFILE"] = "1"
     model = args.model.resolve(strict=True)
     paired = bool(args.candidate_cli or overrides)
+    if args.plain:
+        metadata.update(plain=True, backend="vk", temperature=0, thinking=False, kv="q8" if args.q8_kv else "auto")
+    if not args.drive_pack and args.driver:
+        metadata["driver"] = args.driver
+    if gain is not None:
+        metadata["min_decode_gain_percent"] = gain
     if args.require_double and not paired:
         parser.error("--require-double needs a candidate binary or B settings")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     mismatch = False
-    with args.out.open("x", encoding="utf-8") as f:
+    with control.reservation(args.idle_timeout or 0), args.out.open("x", encoding="utf-8") as f:
         def record(row):
             print(json.dumps(row), file=f, flush=True)
 
-        record(dict(model=model.name, gpu=device, hardware=hw.split("Strata:")[0], context=args.ctx,
+        record(dict(model=model.name, shards=model_files(model), gpu=device, measure=args.measure,
+                    split="regression", require_mtp=args.require_mtp, hardware=hw.split("Strata:")[0],
+                    context=args.ctx, flags={"backend": "vk", "temperature": 0, "thinking": False},
                     tokens=args.tokens, common=common, variant_b=overrides, seed=42,
                     cli_sha256=hashlib.sha256(args.cli.read_bytes()).hexdigest(),
-                    candidate_sha256=candidate_hash, require_double=args.require_double, **pack_info))
+                    candidate_sha256=candidate_hash, require_double=args.require_double, **metadata))
+        request_id = 0
         for workload in args.workloads:
             rows = []
             for variant in ("ABBA" if paired else "AA") * args.blocks:
@@ -225,6 +403,7 @@ def main():
                              "--max-tokens", str(args.tokens), "--prompt", prompt(workload)]
                 if args.drive_pack and variant == "B":
                     cmd.extend(["--drive-pack", str(args.drive_pack)])
+                sensors = control.idle(args.idle_timeout) if args.idle_timeout is not None else None
                 start = time.monotonic()
                 proc = subprocess.run(cmd, capture_output=True, timeout=600,
                                       env=env | (overrides if variant == "B" else {}))
@@ -235,13 +414,42 @@ def main():
                 except (ValueError, subprocess.CalledProcessError):
                     print(log[-2500:], file=sys.stderr)
                     raise
-                row.update(workload=workload, variant=variant,
+                request_id += 1
+                row.update(workload=workload, variant=variant, request_id=request_id, order=len(rows), limit=args.tokens,
+                           prompt_sha256=hashlib.sha256(prompt(workload).encode()).hexdigest(),
                            wall_s=round(time.monotonic() - start, 3),
                            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
+                if sensors:
+                    row["before"] = sensors
+                    row["after"] = control.sample()
+                    row["contended"] = (row["after"]["cpu"] > 55 or row["after"]["gpu"] > 50
+                                        or bool(row["after"].get("other_runners")))
+                    if row["contended"]:
+                        print(f"{workload}: load detected after {variant}, repeat this block", file=sys.stderr)
+                        mismatch = True
+                if args.measure:
+                    measured = re.search(r"^\[runtime-measure\] (.+)$", log, re.M)
+                    if not measured:
+                        raise ValueError("Missing requested runtime measurements")
+                    row["runtime"] = json.loads(measured[1])
+                    if row["runtime"]["dropped"]:
+                        raise ValueError("Unexpected prompt trimming")
+                    if args.step_trace or (args.trial == "step-trace" and variant == "B"):
+                        validate_steps(row)
+                        if fixed and variant == "B":
+                            depths = [s["proposed"] for s in row["runtime"]["trace"]["steps"] if s["source"] == "native"]
+                            if max(depths, default=0) != int(args.trial[-1]):
+                                raise ValueError("Requested fixed depth not observed")
+                if args.kernel_profile:
+                    if "ocak GPU profile (dispatches serialized)" not in log:
+                        raise ValueError("No Vulkan timestamp report was returned")
+                    # Keep only kernel timings, without model or personal paths.
+                    name = f"{args.out.name}.{workload}.{len(rows)}.profile"
+                    args.out.with_name(name).write_text(log[log.index("ocak GPU profile (dispatches serialized)"):], encoding="utf-8")
                 if args.drive_pack:
                     counter = re.search(r"\[raptor-drive\] accepted=(\d+)/(\d+)", log)
                     if variant == "B":
-                        if not counter or "[raptor-drive] pack=" + pack_info["pack_sha256"] not in log:
+                        if not counter or "[raptor-drive] pack=" + metadata["pack_sha256"] not in log:
                             raise ValueError("Pack was not active or its hash changed")
                         row.update(drive_accepted=int(counter[1]), drive_proposed=int(counter[2]))
                     elif counter:
@@ -253,6 +461,13 @@ def main():
                     raise ValueError("Empty answer or unexpected prompt cache hit")
                 if (args.gtt is not None or args.host_mib is not None) and "host_mib" not in row:
                     raise ValueError("GTT test requires Qwen4 placement diagnostics")
+                if row["prefill"] <= 0 or row["decode"] <= 0:
+                    raise ValueError("Expected positive throughput in both phases")
+                if (args.require_double or gain is not None) and row["output_tokens"] != args.tokens:
+                    raise ValueError("Decode target requires a complete timed generation")
+                if args.plain and (row["accepted"] or row["drafted"] or "MTP head attached" in log
+                                   or "[raptor-drive] pack=" in log or "[raptor-drive] accepted=" in log):
+                    raise ValueError("Unexpected speculation in plain decode")
                 if args.no_mtp and (row["drafted"] > 0) != (variant == "A"):
                     raise ValueError("Expected active MTP for A and no drafts for B")
                 if args.lookup_block:
@@ -269,8 +484,8 @@ def main():
                         print(f"{workload}: output does not match the requested edit", file=sys.stderr)
                     mismatch |= not row["correct_edit"]
                 record(row)
-                print(row, flush=True)
-                if args.require_mtp and not (row.get("mtp_attached") and row["drafted"] and not row["mtp_warnings"]):
+                print({k: v for k, v in row.items() if k != "runtime"}, flush=True)
+                if args.require_mtp and not (row.get("mtp_attached") and row.get("native_drafted", 0) > 0 and not row["mtp_warnings"]):
                     raise ValueError("Qwen4 MTP head or verifier unavailable, or no tokens drafted")
                 rows.append(row)
             for v in sorted({r["variant"] for r in rows}):
@@ -280,9 +495,36 @@ def main():
             if len({(r["input_tokens"], r["output_tokens"], r["stdout_sha256"]) for r in rows}) != 1:
                 print(f"{workload}: greedy output or token counts differed", file=sys.stderr)
                 mismatch = True
-            if args.require_double:
+            if args.trial == "ranked-lookup" and not any(
+                    r["variant"] == "B" and "lookup" in s["eligible"]
+                    for r in rows for s in r["runtime"]["trace"]["steps"]):
+                raise ValueError("Lookup unavailable on candidate")
+            for key in ("token_sha256", "text_sha256"):
+                observed = {r["runtime"][key] for r in rows if key in r.get("runtime", {})}
+                if len(observed) > 1:
+                    print(f"{workload}: {key} differed", file=sys.stderr)
+                    mismatch = True
+            if fixed:
+                placements = {(r["vram_layers"], r["host_layers"], r["cpu_layers"], r["slots"],
+                               tuple(i for i, _ in r["runtime"]["layers"]), r["runtime"]["kv"],
+                               r["runtime"]["draft_memory"]["verify_device_bytes"]) for r in rows}
+                if len(placements) != 1:
+                    print(f"{workload}: unmatched placement or verifier reservation", file=sys.stderr)
+                    mismatch = True
+            if paired:
+                for metric in ("prefill", "decode"):
+                    print(workload, metric, "paired", control.paired(rows, metric))
+            if args.require_double or gain is not None:
                 for i in range(0, len(rows), 2):
                     a, b = sorted(rows[i:i + 2], key=lambda row: row["variant"])
+                    if gain is not None:
+                        before, after = a["decode"], b["decode"]
+                        if before <= 0 or after * 100 < before * (100 + gain):
+                            print(f"{workload} pair {i // 2 + 1} decode below +{gain:g}% "
+                                  f"({before} -> {after} tok/s)", file=sys.stderr)
+                            mismatch = True
+                    if not args.require_double:
+                        continue
                     for metric in ("prefill", "decode"):
                         if a[metric] <= 0 or b[metric] < 2 * a[metric]:
                             print(f"{workload} pair {i // 2 + 1} {metric} below 2x "

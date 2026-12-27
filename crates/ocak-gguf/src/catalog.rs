@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogEntry {
     pub id: String,
+    pub revision: String,
     pub path: PathBuf,
     pub size_bytes: u64,
     pub arch: String,
@@ -68,6 +69,7 @@ fn try_describe(path: &Path) -> Result<CatalogEntry, String> {
     let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || matches!(g.architecture(), Some("clip" | "dflash"));
     Ok(CatalogEntry {
         id,
+        revision: crate::digest::model_revision(path).map_err(|e| e.to_string())?,
         path: path.to_path_buf(),
         size_bytes: g.file_len(),
         arch: g.architecture().unwrap_or("?").to_string(),

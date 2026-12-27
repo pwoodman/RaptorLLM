@@ -235,14 +235,19 @@ export function Metrics({
 }) {
   const [history, setHistory] = useState<History>({ session: '', rows: [] })
   const [error, setError] = useState('')
-  const [period, range] = useState<Period>(() => {
-    const saved = readLocal<Period>('raptor-history-period', 'month')
-    return Object.hasOwn(periods, saved) ? saved : 'month'
-  })
+  const [period, range] = useState<Period>('all')
   const [model, filter] = useState('')
+  const [source, setSource] = useState('')
+  useEffect(() => {
+    const saved = readLocal<{ session: string; period: Period } | null>('raptor-history-range', null)
+    const restore = saved && saved.session === history.session && Object.hasOwn(periods, saved.period)
+    range(restore ? saved.period : 'all')
+    filter('')
+    setSource('')
+  }, [history.session])
   function choosePeriod(next: Period) {
     range(next)
-    saveLocal('raptor-history-period', next)
+    saveLocal('raptor-history-range', { session: history.session, period: next })
   }
   const cursor = useRef({ session: '', id: '' })
   const online = !!status
@@ -274,7 +279,10 @@ export function Metrics({
   }, [online, interrupted, session, status?.telemetry?.revision, refreshKey])
   // Keep the rolling window current without sorting the journal on every hardware poll.
   const minute = Math.floor(Date.now() / 60000)
-  const rows = useMemo(() => filterHistory(history, period, model), [history, period, model, minute])
+  const rows = useMemo(() => {
+    const matches = filterHistory(history, period, model)
+    return source ? matches.filter((row) => row.source === source) : matches
+  }, [history, period, model, source, minute])
   const summary = useMemo(() => stats(rows), [rows])
   const recorded = useMemo(() => new Set(history.rows.map((r) => r.model)), [history])
   const m = memory(status)
@@ -317,6 +325,12 @@ export function Metrics({
               </option>
             ))}
           </select>
+          <select aria-label="Filter by source" value={source} onChange={(e) => setSource(e.target.value)}>
+            <option value="">All sources</option>
+            <option>CLI</option>
+            <option>UI Chat</option>
+            <option>Local API</option>
+          </select>
           <select
             aria-label="Filter by model"
             title={model || 'All models'}
@@ -340,6 +354,9 @@ export function Metrics({
             : reason}{' '}
           <a href="#settings">Connection settings</a>
         </div>
+      )}
+      {status?.telemetry?.persistent === false && (
+        <p role="alert">Local history storage is unavailable. New runs may be lost when the server closes.</p>
       )}
       {online && error && (
         <p role="alert">Could not refresh request history · {error}. Use Refresh engine status to retry.</p>
@@ -419,14 +436,15 @@ export function Metrics({
         <Hardware status={status} m={m} />
       </div>
       <TraceLog
-        key={JSON.stringify([history.session, period, model])}
+        key={JSON.stringify([history.session, period, model, source])}
         rows={rows}
         live={online && !error && !!history.session}
         loading={online && !error && !history.session}
         reset={
-          period !== 'month' || model
+          period !== 'all' || model || source
             ? () => {
-                choosePeriod('month')
+                choosePeriod('all')
+                setSource('')
                 filter('')
               }
             : undefined

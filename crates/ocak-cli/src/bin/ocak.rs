@@ -4,6 +4,7 @@ use ocak_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerP
 use ocak_federation::{cosine_similarity, eval_with_llama_oracle, hip_probe, StrataBridge};
 use ocak_gguf::catalog::scan;
 use ocak_gguf::preset::Presets;
+use ocak_server::CliTrace;
 use ocak_sysfs::{cpu_info, discover_amd_gpu, host_memory};
 use std::io::Write;
 use std::path::PathBuf;
@@ -67,6 +68,9 @@ enum Cmd {
         /// Verify and use this Raptor Drive pack for this request only
         #[arg(long)]
         drive_pack: Option<PathBuf>,
+        /// Generate one target token at a time with MTP, Drive, lookup and draft models disabled
+        #[arg(long, conflicts_with = "drive_pack")]
+        plain: bool,
         /// The message to the model
         #[arg(long)]
         prompt: Option<String>,
@@ -342,6 +346,18 @@ fn main() -> Result<()> {
     if let Some(gpu) = cli.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("OCAK_GPU", gpu);
     }
+    // Apply before loading a model or spawning runtime workers. These overrides
+    // belong to this one CLI process and never change saved desktop settings.
+    if matches!(&cli.cmd, Cmd::Run { plain: true, .. }) {
+        std::env::set_var("OCAK_DISABLE_MTP", "1");
+        std::env::set_var("RAPTOR_DRAFT", "off");
+        for key in ["OCAK_PROMPT_LOOKUP", "OCAK_DFLASH", "OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT"] {
+            std::env::set_var(key, "0");
+        }
+        for key in ["OCAK_MTP_FROM", "OCAK_DRAFT_MODEL"] {
+            std::env::remove_var(key);
+        }
+    }
     ocak_engine::configure_apu_defaults();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -509,6 +525,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         Cmd::Run {
             model,
             drive_pack,
+            plain: _,
             prompt,
             prompt_file,
             raw,
@@ -536,6 +553,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 (8192, max_tokens.unwrap_or(4096).min(1 << 20))
             };
             let max_ctx = max_ctx.unwrap_or_else(|| run::default_ctx(base_ctx, text.len(), reply));
+            let trace = CliTrace::start("run", &model);
             let t0 = Instant::now();
             let mut eng = NativeEngine::load(
                 &model,
@@ -562,6 +580,16 @@ async fn async_main(cli: Cli) -> Result<()> {
                 eng.backend_name(),
                 t0.elapsed().as_secs_f64() * 1000.0
             );
+            if let Some(policy) = eng.draft_memory().native_policy {
+                let slots = policy
+                    .cache_slots
+                    .map_or_else(|| "resident".to_owned(), |n| format!("{n} slots minimum"));
+                eprintln!(
+                    "[native-policy] {} | draft limit {} | target experts {slots} | head cache {} slots",
+                    policy.mode, policy.max_depth, policy.head_slots
+                );
+            }
+            trace.ready();
             let chat = if raw {
                 None
             } else {
@@ -594,15 +622,39 @@ async fn async_main(cli: Cli) -> Result<()> {
                 thinking: None,
                 images: Vec::new(),
             };
-            let res = eng.generate(&req, |_, piece| printer.push(piece))?;
+            let request_start = Instant::now();
+            let res = trace.generate(&mut eng, &req, |_, piece| printer.push(piece))?;
+            let completion_ms = request_start.elapsed().as_secs_f64() * 1000.;
             printer.finish();
             if !printer.answered && res.finish_reason == ocak_engine::FinishReason::Length {
                 eprintln!("raptor-cli: no answer yet when the limit was reached: raise --max-tokens / --max-ctx, or try --no-think");
             }
+            if std::env::var("RAPTOR_MEASURE").is_ok_and(|v| v == "1") {
+                let mut layers = Vec::new();
+                let cache = eng.expert_cache_snapshot(&mut layers);
+                use sha2::{Digest, Sha256};
+                let mut tokens = Sha256::new();
+                for id in &res.tokens {
+                    tokens.update(id.to_le_bytes());
+                }
+                let [vulkan, hip] = ocak_engine::engine::profile::build_features();
+                let snapshot = serde_json::json!({
+                    "allocation":eng.allocation(),"kv":eng.kv_format(),"ctx":eng.max_ctx(),"capacity":eng.kv_capacity(),
+                    "expert_cache":cache,"layers":layers,"drafting":res.drafting,"dropped":res.timings.dropped_tokens,
+                    "features":{"vulkan":vulkan,"hip":hip},"draft_memory":eng.draft_memory(),
+                    "drive_fingerprints":eng.drive_fingerprints(),"trace":res.drafting.trace,
+                    "queue_ms":0,"completion_ms":completion_ms,"finish":res.finish_reason,
+                    "ttft_ms":res.first_token_at.map(|t| t.saturating_duration_since(request_start).as_secs_f64()*1000.),
+                    "prefill_ms":res.timings.prompt_ms,"decode_ms":res.timings.predicted_ms,
+                    "token_sha256":format!("{:x}",tokens.finalize()),"text_sha256":format!("{:x}",Sha256::digest(res.text.as_bytes()))
+                });
+                eprintln!("[runtime-measure] {snapshot}");
+            }
+            eprintln!("[draft-sources] {}", serde_json::to_string(&res.timings.drafts)?);
             if res.timings.mtp_drafted > 0 {
                 let rate = 100.0 * res.timings.mtp_accepted as f64 / res.timings.mtp_drafted as f64;
                 eprintln!(
-                    "prompt: {} tok (cache={}) {:.1} tok/s | decode: {} tok {:.1} tok/s | mtp: {}/{} ({:.0}%)",
+                    "prompt: {} tok (cache={}) {:.1} tok/s | decode: {} tok {:.1} tok/s | drafts: {}/{} ({:.0}%)",
                     res.timings.prompt_n,
                     res.timings.cache_n,
                     res.timings.prompt_per_second,
@@ -727,7 +779,10 @@ async fn async_main(cli: Cli) -> Result<()> {
             anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
 
             // Greedy multi-step decode benchmark on RX 6700 XT
-            let res = eng_vk.generate(
+            let trace = CliTrace::start("parity-test", &model);
+            trace.ready();
+            let res = trace.generate(
+                &mut eng_vk,
                 &GenRequest {
                     prompt: prompt.into(),
                     parse_special: false,
@@ -902,12 +957,15 @@ async fn async_main(cli: Cli) -> Result<()> {
             let bytes = std::fs::read(&file)?;
             let ext = file.extension().and_then(|e| e.to_str());
             let samples = ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&bytes, ext)?;
+            let trace = CliTrace::start("asr", &model);
             let t0 = std::time::Instant::now();
             let mut asr = ocak_engine::audio::asr::AsrEngine::load(&model, mmproj.as_deref(), bk)?;
             let load = t0.elapsed().as_secs_f64();
+            trace.ready();
             let t1 = std::time::Instant::now();
             let r = asr.transcribe(&samples, language.as_deref())?;
             let took = t1.elapsed().as_secs_f64();
+            trace.success();
             if let Some(report) = ocak_vk::take_gpu_profile_report() {
                 eprintln!("{report}");
             }
@@ -991,7 +1049,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                 for n in [20usize, 120usize] {
                     let prompt = make_prompt(n);
                     let exp = (n + 1).to_string();
-                    let gr = eng.generate(
+                    let trace = CliTrace::start("count-test", &path);
+                    trace.ready();
+                    let gr = trace.generate(
+                        &mut eng,
                         &GenRequest {
                             prompt: prompt.into(),
                             parse_special: false,
@@ -1083,6 +1144,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             // before, so `--prompt-tokens 8192` silently measured a 2040-token prefill.
             let max_ctx = (prompt_tokens + decode_tokens + 64).max(2048);
             for e in entries {
+                let trace = CliTrace::start("bench", &e.path);
+                trace.model(&e);
                 let t0 = Instant::now();
                 let kv_pages = if e.size_bytes > 8 * 1024 * 1024 * 1024 { 128 } else { 256 };
                 let kv_pages = kv_pages.max(max_ctx.div_ceil(16));
@@ -1108,7 +1171,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                         continue;
                     }
                 };
-                let gr = eng.generate(
+                trace.ready();
+                let gr = trace.generate(
+                    &mut eng,
                     &GenRequest {
                         prompt: prompt.as_str().into(),
                         parse_special: false,

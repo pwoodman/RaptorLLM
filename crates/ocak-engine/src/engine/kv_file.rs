@@ -56,7 +56,8 @@ impl NativeEngine {
     /// count, row width) and RoPE frequency factors.
     fn kv_cache_id(&self) -> String {
         let mut id = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "v2|{}|{}|{}|{}|{}|{}|{}",
+            self.model_revision,
             self.model_path.display(),
             self.model_len,
             self.cfg.arch,

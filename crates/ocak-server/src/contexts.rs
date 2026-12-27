@@ -99,6 +99,9 @@ pub(crate) async fn update(State(st): State<Arc<AppState>>, Json(req): Json<Upda
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, "Missing base models folder");
     };
     let _guard = st.load_lock.lock().await;
+    if !st.current_entry(&entry) {
+        return oai_error(StatusCode::CONFLICT, "Model changed. Refresh and retry");
+    }
     let old = st.requested_context(&entry);
     if let Err(e) = st.contexts.write().unwrap().save(base, &entry.id, req.context) {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot save context settings: {e}"));

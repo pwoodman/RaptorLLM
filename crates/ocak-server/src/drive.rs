@@ -159,6 +159,9 @@ pub(crate) async fn manage(State(st): State<Arc<AppState>>, Json(req): Json<Requ
         Err(_) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, "Drafter worker stopped"),
     };
     let _load = st.load_lock.lock().await;
+    if !st.current_entry(&entry) {
+        return oai_error(StatusCode::CONFLICT, "Model changed. Refresh and retry");
+    }
     let mut unloaded = false;
     if !matches!(action, Action::Inspect | Action::Check) {
         if let Err(e) = persist(&path, action, &prepared.data) {

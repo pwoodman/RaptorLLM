@@ -1491,7 +1491,12 @@ impl Qwen4Exec {
     /// Batch form of `begin_input` for prefill: records every input's token/rope history first, then computes all
     /// PLE embeddings in one parallel pass so the random n-gram table reads of the whole chunk overlap. Returns the
     /// flat `[n, rows_per_token, dim]` embeddings, or None when the model has no PLE.
-    pub(crate) fn begin_inputs_batch(&mut self, hist: &[(u32, [i32; 3])], pos0: usize) -> Result<Option<Vec<f32>>, EngineError> {
+    pub(crate) fn begin_inputs_batch(
+        &mut self,
+        hist: &[(u32, [i32; 3])],
+        pos0: usize,
+        serial_decode: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
         let n = hist.len();
         if pos0 > self.st.toks.len() {
             return Err(EngineError::Context("qwen4exp: position gap".into()));
@@ -1523,9 +1528,16 @@ impl Qwen4Exec {
         }
         let ty = table.info.ty;
         let mut out = vec![0f32; dim * rows.len()];
-        out.par_chunks_mut(dim).zip(rows.par_iter()).for_each(|(dst, &row)| {
+        let load = |(dst, &row): (&mut [f32], &usize)| {
             dequantize_row(ty, &data[row * rb..(row + 1) * rb], dst, dim);
-        });
+        };
+        // With resident pages, scheduling the small one-token gather across
+        // the Rayon pool costs more than dequantizing the rows locally.
+        if n == 1 && serial_decode {
+            out.chunks_mut(dim).zip(&rows).for_each(load);
+        } else {
+            out.par_chunks_mut(dim).zip(rows.par_iter()).for_each(load);
+        }
         Ok(Some(out))
     }
 

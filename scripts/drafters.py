@@ -16,6 +16,8 @@ REPO = "pwoodman/RaptorLLM"
 WEB = f"https://github.com/{REPO}"
 TASKS = {"code": "Rust tutorial", "audit": "Production audit", "copy": "Python copy"}
 HEX = re.compile("[0-9a-f]{64}")
+# Only this exact, already released measurement predates per-source counters.
+LEGACY_QWEN_REPORT = "d5842730972ccf9a3d6ea75abd94278c3e36c29d419cc0c3eba157a9d5d9dbcc"
 
 
 def require(ok, message):
@@ -93,13 +95,19 @@ def load(folder):
     for prefix, suffix in pack["rules"]:
         require((5 if target["moe"] else 3) <= len(prefix) <= 8 and 1 <= len(suffix) <= 5
                 and all(type(t) is int and 0 <= t < target["vocab"] for t in prefix + suffix), "Invalid rule")
-    header, *rows = map(json.loads, (folder / "runs.jsonl").read_text(encoding="utf-8").splitlines())
+    report_text = (folder / "runs.jsonl").read_text(encoding="utf-8")
+    header, *rows = map(json.loads, report_text.splitlines())
     require(header["pack_sha256"] == digest and HEX.fullmatch(header["cli_sha256"])
             and header["candidate_sha256"] == header["cli_sha256"]
             and header["variant_a"] == {"RAPTOR_DRAFT": "off"} and header["variant_b"] == {"RAPTOR_DRAFT": "on"}
             and header["driver"] and header["seed"] == 42 and not header["common"], "Pack or test configuration mismatch")
     if target["arch"] == "qwen4exp":
         require(all(r["mtp_attached"] and not r["mtp_warnings"] and r["drafted"] for r in rows), "Native MTP missing")
+        historical = (slug == "qwen4-35b-a3b" and ver == "1.0.0"
+                      and hashlib.sha256(report_text.encode()).hexdigest() == LEGACY_QWEN_REPORT)
+        if not historical:
+            require(all(r.get("draft_sources", {}).get("native", {}).get("proposed", 0) > 0 for r in rows),
+                    "Native MTP did not contribute")
     tests = {k: measure(rows, k) for k in TASKS}
     tests["copy"]["correct"] = all(r["correct_copy"] for r in rows if r["workload"] == "copy")
     return dict(id=slug, version=ver, name=info["name"], notes=info["notes"], tested=info["tested"],
@@ -169,6 +177,7 @@ def render(root, check=False):
         for p in versions:
             require(all(prev["sha256"] != p["sha256"] and (prev["id"] == p["id"] or prev["target"] != p["target"])
                         for prev in packs), "Duplicate pack or model identity")
+            validate_release(p)
             packs.append(p)
             emit(model / p["version"] / "README.md", report(p))
             history.append(f"| [v{p['version']}]({p['version']}/) | {p['tested']} | {p['engine']} | "
@@ -191,9 +200,17 @@ def render(root, check=False):
     return packs
 
 
+def validate_release(pack):
+    for task in TASKS:
+        require(pack[task]["matched"], f"{pack['id']}: output mismatch for {task}")
+    require(pack["copy"]["correct"], f"{pack['id']}: copy check failed")
+
+
 def publish(packs, commit):
     """Publish only missing tags. Never clobber an existing asset or promote a pack to Latest."""
     require(re.fullmatch("[0-9a-f]{40}", commit), "Expected a full commit SHA")
+    for pack in packs:
+        validate_release(pack)
     releases = json.loads(subprocess.check_output(["gh", "api", "--paginate", "--slurp",
                           f"repos/{REPO}/releases?per_page=100"]))
     existing = {r["tag_name"]: r for page in releases for r in page}

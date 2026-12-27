@@ -107,6 +107,7 @@ async fn async_main(args: Args) -> anyhow::Result<()> {
     }
     let cfg = ServerConfig {
         models_dirs,
+        history_dir: ocak_server::history_directory(),
         presets_path,
         sleep_idle_seconds: args.sleep_idle_seconds,
         backend,

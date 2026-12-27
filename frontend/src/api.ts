@@ -25,6 +25,16 @@ export type Status = {
   models: LocalModel[]
   model_progress?: ModelProgress
   active?: {
+    draft_memory?: {
+      mtp_loaded: boolean
+      native_policy?: { mode: string; max_depth: number; cache_slots: number | null; head_slots: number } | null
+      mtp_device_bytes: number | null
+      mtp_host_expert_bytes: number | null
+      verify_device_bytes: number | null
+      drive_estimated_bytes: number | null
+      model: { weights: number; kv: number; scratch: number | null; estimated: boolean } | null
+      dflash_device_bytes: number | null
+    }
     raptor?: { family: string; source: string; rules: number; proposed: number; accepted: number } | null
     id: string
     backend: string
@@ -45,7 +55,7 @@ export type Status = {
     expert_cache?: { hits: number; misses: number; fill_bytes: number } | null
   }
   unified_memory?: boolean
-  telemetry?: { session: string; revision: number; last_speed: number | null }
+  telemetry?: { session: string; revision: number; last_speed: number | null; persistent?: boolean }
   requests_total: number
   prompt_tokens_total: number
   tokens_generated_total: number

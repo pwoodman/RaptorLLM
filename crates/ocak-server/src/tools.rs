@@ -245,13 +245,38 @@ impl ToolChoice {
         }
     }
 
+    /// Muse addresses a message before emitting its XML. Only retarget the
+    /// assistant generation header, never a user message or an unknown template.
+    /// The header belongs to the prompt. Only the XML is replayed for parsing.
+    pub fn prefill_reply(&self, dialect: ToolDialect, prompt: &mut String) -> String {
+        if dialect != ToolDialect::Atem {
+            return self.prefill_for(dialect).unwrap_or_default();
+        }
+        let Self::Named(name) = self else { return String::new() };
+        if name.is_empty()
+            || matches!(name.as_str(), "self" | "user" | "commentary")
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return String::new();
+        }
+        const ASSISTANT: &str = "<|start|>assistant";
+        const DIRECT: &str = " to=user<|message|>";
+        let header = prompt.strip_suffix(DIRECT).unwrap_or(prompt);
+        if !header.ends_with(ASSISTANT) {
+            return String::new();
+        }
+        prompt.truncate(header.len());
+        let name = fenced_name(name);
+        prompt.push_str(&format!(" to={name}<|message|>"));
+        format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n")
+    }
+
     /// Assistant-turn prefill that forces the call when the reply starts with the answer (not
     /// inside an open reasoning block): a named tool gets `<tool_call>` plus its name, so the model
     /// can only write the arguments; "required" gets the bare tag and the model picks the tool.
     /// The prefill is prepended to the generated text before parsing. It ends where the model's own tokenization of a
     /// call has a token boundary: `<function=` would end on `=` where the natural text has `=get` as one token, and the
     /// model then drifts (it wrote `weather` for `get_weather`).
-    /// The forced-call prefill is written in the Hermes layout, so other dialects do not use it.
     pub fn prefill_for(&self, dialect: ToolDialect) -> Option<String> {
         match dialect {
             ToolDialect::Hermes => self.prefill(),
@@ -336,6 +361,7 @@ pub fn check_stop_sequences(stop: &[String]) -> Result<(), String> {
 pub fn forced_call_stop(dialect: ToolDialect, call_prefix: &str, user_stops: &[String]) -> Option<&'static str> {
     let tag = match dialect {
         ToolDialect::Hermes | ToolDialect::QwenXml | ToolDialect::Qwen4 => "</tool_call>",
+        ToolDialect::Atem => "</atem:function_calls>",
         ToolDialect::MiniCpm5 => "</function>",
         ToolDialect::Zyphra => ZYPHRA_CALL_CLOSE,
         _ => return None,
@@ -2073,6 +2099,39 @@ mod tests {
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(calls[0].arguments["city"], "Istanbul");
         assert_eq!(calls[0].arguments["note"], "line1\n<tag>&2");
+    }
+
+    #[test]
+    fn muse_named_call_retargets_only_the_generation_header() {
+        let dialect = ToolDialect::Atem;
+        let choice = ToolChoice::Named("lookup".into());
+        for suffix in ["", " to=user<|message|>"] {
+            let mut prompt = format!("prior<|start|>assistant{suffix}");
+            let prefix = choice.prefill_reply(dialect, &mut prompt);
+            assert_eq!(prefill_text(&prompt), "prior<|start|>assistant to=lookup<|message|>");
+            let tag = forced_call_stop(dialect, &prefix, &[]).unwrap();
+            assert_eq!(tag, "</atem:function_calls>");
+            assert!(forced_call_stop(dialect, &prefix, &[tag.into()]).is_none());
+            let raw = format!(
+                "{}<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n{tag}",
+                prefill_text(&prefix)
+            );
+            let (clean, calls) = parse_tool_calls(&raw, "call_", dialect, &[]);
+            assert!(clean.is_empty());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "lookup");
+            assert_eq!(calls[0].arguments["city"], "Paris");
+        }
+        for (choice, text) in [
+            (choice, "unknown to=user<|message|>"),
+            (ToolChoice::Named("self".into()), "<|start|>assistant"),
+            (ToolChoice::Named("bad\"<|message|>".into()), "<|start|>assistant"),
+            (ToolChoice::Required, "<|start|>assistant"),
+        ] {
+            let mut prompt = text.to_string();
+            assert!(choice.prefill_reply(dialect, &mut prompt).is_empty());
+            assert_eq!(prompt, text);
+        }
     }
 
     #[test]

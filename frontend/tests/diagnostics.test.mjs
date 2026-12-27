@@ -1,6 +1,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { generations, timeline, summarize, findings, pct } from '../src/diagnostics.ts'
+import {
+  comparisonRuns,
+  draftSources,
+  stepComparison,
+  stepRate,
+  generations,
+  timeline,
+  summarize,
+  findings,
+  pct,
+} from '../src/diagnostics.ts'
 
 test('rare expert misses stay visible when rounded', () => {
   assert.equal(pct(1, 10000), '<1%')
@@ -82,4 +92,37 @@ test('CPU and unified memory do not trigger discrete GPU offload advice', () => 
   assert.deepEqual(findings({ ...status, active: { backend: 'cpu-avx2', allocation } }), [])
   const active = { ...gpu, expert_cache: { hits: 90, misses: 10, fill_bytes: 2000 } }
   assert.match(findings({ ...status, active })[0][0], /10% expert cache misses/)
+})
+
+test('mixed steps compare actual time per advanced token, including verification and misses', () => {
+  const drive = { steps: 10, proposed: 24, accepted: 20, step_ms: 600 }
+  const mtp = { steps: 10, proposed: 15, accepted: 10, step_ms: 200 }
+  const plain = { steps: 10, proposed: 0, accepted: 0, step_ms: 125 }
+  const mixed = { ...row, drafting: { drive, mtp, plain } }
+  assert.deepEqual(draftSources(mixed), ['drive', 'mtp'])
+  assert.deepEqual(draftSources(row), [])
+  assert.equal(stepRate(drive), 50)
+  assert.equal(stepRate({ ...drive, step_ms: 0 }), null)
+  assert.equal(stepComparison(mixed, 'drive').change, -0.375)
+  assert.equal(stepComparison(mixed, 'mtp').change, 0.25)
+  assert.equal(stepComparison({ ...row, drafting: { drive, mtp } }, 'drive').change, -0.5)
+  assert.equal(stepComparison({ ...row, drafting: { mtp } }, 'mtp'), null)
+  assert.equal(stepComparison({ ...mixed, choices: 2 }, 'drive'), null)
+  assert.equal(stepComparison({ ...row, drafting: { drive, plain: { ...plain, steps: 1 } } }, 'drive'), null)
+})
+
+test('decode comparisons allow another load but exclude old traces, other models and multiple choices', () => {
+  const current = { ...row, id: 'now', gen_speed: 10, quant: 'Q4', drafting: {} }
+  const other = { ...current, id: 'previous', load_id: 1 }
+  const rows = [
+    current,
+    other,
+    { ...other, model: 'other' },
+    { ...other, choices: 2 },
+    { ...other, drafting: null },
+    { ...other, quant: 'Q8' },
+    { ...other, session: 'old' },
+    { ...other, gen_speed: 0 },
+  ]
+  assert.deepEqual(comparisonRuns({ session: 'now', rows }, current), [other])
 })
