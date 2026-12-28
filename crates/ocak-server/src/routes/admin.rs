@@ -247,13 +247,15 @@ pub(crate) async fn metrics(State(st): State<Arc<AppState>>) -> String {
 pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> {
     let snap = st.status_snapshot().await;
     // Only the resident model has a served context: it is clamped to the VRAM free when it loaded.
-    let active = snap.active.as_ref().map(|a| (a.id.clone(), a.max_ctx));
+    let active = snap.active.as_ref();
     let data: Vec<Value> = snap
         .models
         .into_iter()
         .filter(|m| !m.is_mmproj)
         .map(|m| {
-            let served = active.as_ref().filter(|(id, _)| *id == m.id).map(|(_, c)| *c);
+            let resident = active.filter(|a| a.id == m.id);
+            let drive = resident.and_then(|a| a.raptor.as_ref());
+            let drive_available = snap.drive_available && m.engine == "native-vulkan" && m.modalities.contains(&"text");
             json!({
                 "id": m.id,
                 "object": "model",
@@ -266,7 +268,10 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
                     "engine": m.engine,
                     "residency": m.residency,
                     "modalities": m.modalities,
-                    "max_ctx": served,
+                    "max_ctx": resident.map(|a| a.max_ctx),
+                    "engine_version": snap.engine_version,
+                    "drive_version": drive_available.then_some(snap.drive_version),
+                    "drive_pack_version": drive.and_then(|d| d.pack_version),
                     "training_context": m.training_context,
                     "requested_context": m.requested_context,
                 }

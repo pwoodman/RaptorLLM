@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { KeyRound, RefreshCw } from 'lucide-react'
 import { guestModels, type LocalModel } from './api'
-import { Chat } from './Engine'
+import { Chat, selectedChatModel } from './Engine'
 import logo from './raptor.svg?inline'
+import release from '../../drive/version.txt?raw'
 
 export function Guest() {
   const [models, setModels] = useState<LocalModel[]>()
@@ -33,6 +34,7 @@ export function Guest() {
     return () => ctrl.abort()
   }, [attempt])
 
+  const model = !editing && models ? selectedChatModel(models, selected)?.id : undefined
   return (
     <div className="guest">
       <div className="row">
@@ -84,6 +86,12 @@ export function Guest() {
           )}
         </div>
       )}
+      <footer className="statusbar">
+        <div className="model-link">
+          {model && <strong title={model}>{model}</strong>}
+          <small>RaptorLLM v{release.trim()}</small>
+        </div>
+      </footer>
     </div>
   )
 }

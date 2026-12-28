@@ -21,7 +21,9 @@ export type ModelProgress = {
   layers_total?: number
 }
 export type Status = {
+  engine_version?: string
   drive_available?: boolean
+  drive_version?: string
   models: LocalModel[]
   model_progress?: ModelProgress
   active?: {
@@ -35,7 +37,15 @@ export type Status = {
       model: { weights: number; kv: number; scratch: number | null; estimated: boolean } | null
       dflash_device_bytes: number | null
     }
-    raptor?: { family: string; source: string; rules: number; proposed: number; accepted: number } | null
+    raptor?: {
+      version: string
+      pack_version?: string | null
+      family: string
+      source: string
+      rules: number
+      proposed: number
+      accepted: number
+    } | null
     id: string
     backend: string
     max_ctx: number

@@ -75,7 +75,7 @@ fn compatible(bytes: &[u8], target: &Target) -> Result<Vec<Offer>, String> {
     if catalog.schema != 1 {
         return Err("Update RaptorLLM to read this catalog".into());
     }
-    let engine = version(RELEASE.trim()).ok_or("Invalid engine version")?;
+    let engine = version(ocak_engine::release_version()).ok_or("Invalid engine version")?;
     let mut offers = vec![];
     for item in catalog.packs {
         if &item.target != target
@@ -149,6 +149,7 @@ mod tests {
             assert!(download(&offers, Some("stale"), &entry.target).is_err());
             let mut pack = fs::read(path.join(format!("models/{}/{}/pack.raptor", entry.id, entry.version))).unwrap();
             verify(&pack, &entry, &entry.target).unwrap();
+            assert_eq!(raptor::pack_version(&entry.sha256), Some(entry.version.as_str()));
             pack[0] ^= 1;
             assert!(verify(&pack, &entry, &entry.target).is_err());
         }

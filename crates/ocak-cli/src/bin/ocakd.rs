@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "RaptorLLM", version, about = "RaptorLLM local model server")]
+#[command(name = "RaptorLLM", version = ocak_engine::release_version(), about = "RaptorLLM local model server")]
 struct Args {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -157,6 +157,9 @@ async fn async_main(args: Args) -> anyhow::Result<()> {
         });
     }
 
+    if ocak_engine::raptor::available() && backend == BackendKind::Vulkan {
+        tracing::info!("Raptor Drive v{}", ocak_engine::release_version());
+    }
     tracing::info!(%addr, ui = %format!("http://{addr}/"), "RaptorLLM listening");
     // Double-clicking the packaged executable opens the app. Scripted launches stay headless.
     #[cfg(windows)]

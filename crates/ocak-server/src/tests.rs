@@ -1366,6 +1366,16 @@ async fn context_settings_are_exact_and_persist_without_loading() {
     let status: Value = serde_json::from_str(&body).unwrap();
     assert!(status["active"].is_null());
     assert_eq!(status["models"][0]["requested_context"], 8192);
+    assert_eq!(status["drive_version"], ocak_engine::release_version());
+    let (_, body) = call(&app, "GET", "/v1/models", None).await;
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    let model = &listed["data"][0]["ocak"];
+    assert_eq!(status["engine_version"], ocak_engine::release_version());
+    assert_eq!(model["engine_version"], status["engine_version"]);
+    assert!(model["drive_pack_version"].is_null());
+    if status["drive_available"] == true && model["engine"] == "native-vulkan" {
+        assert_eq!(model["drive_version"], status["drive_version"]);
+    }
     let (_, body) = call(&app, "POST", "/v1/ocak/context", Some(json!({"model":"alpha-7b","context":0}))).await;
     assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["context"], 16384);
     std::fs::remove_dir_all(dir).unwrap();

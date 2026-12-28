@@ -1,13 +1,15 @@
 # Raptor Drive on Windows
 
-Raptor Drive proposes short continuations of code using token sequences from a coding corpus or from earlier in the same request. The target model verifies every proposal and corrects the first mismatch. When confidence is low the engine falls back to its existing decoding strategy, including native MTP where available. The drafter has no authority to alter the model prompt, skip experts or force output tokens.
+Raptor Drive proposes short continuations of code using token sequences from a coding corpus. Prompt lookup handles repeated spans within the request separately. The target model verifies every proposal and corrects the first mismatch. When confidence is low the engine falls back to its existing decoding strategy, including native MTP where available. The drafter has no authority to alter the model prompt, skip experts or force output tokens.
 
 ## Choose a drafter
 
 1. Open **My models** and add the folder containing the GGUF. You can also download a model in Model Hub.
-2. Click **Raptor Drive** on the model, or open **Settings → Raptor Drive** and choose a downloaded native text model. The compatibility check reads GGUF metadata and the tokenizer without loading the GPU weights.
+2. Expand **Raptor Drive** directly on the model card. The version beside the name is the runtime shipped with the engine. The compatibility check reads GGUF metadata and the tokenizer without loading the GPU weights.
 3. Choose an option below. Downloading or changing a setting unloads that target if active. The next load applies the saved choice. This replaces the previous saved pack for this model.
-4. Open Chat and load the model. To test coding, set Thinking to Off and temperature to zero. Ask for a complete edited file or code with recurring patterns. Visit Raptor Drive to check proposed and accepted token counts since load.
+4. Open Chat and load the model. To test coding, set Thinking to Off and temperature to zero. Ask for a complete edited file or code with recurring patterns. Expand Raptor Drive on that model to check proposed and accepted token counts since load.
+
+The model card, server log and `raptor-cli run` show the Drive runtime release. For loaded rules that match a published pack in the bundled catalog, they also show **pack vX.Y.Z**. This is separate from the pack file format. A custom build may have no published version. Use **Check GitHub** to identify newer downloads by their SHA-256.
 
 | Option | Behavior |
 | --- | --- |
@@ -33,3 +35,11 @@ Dense prediction requires at least three context tokens. MoE uses five and appli
 The setup EXE installs under the current user's LocalAppData Programs folder. Start contains **RaptorLLM** and **Update RaptorLLM**. Close both binaries before updating. A portable user can run **Update RaptorLLM.cmd** in the extracted directory. Run `powershell -NoProfile -File .\update.ps1 -CheckOnly` for a read-only check. The updater uses the stable release version, exact ZIP name, size and SHA-256 supplied by GitHub. It refuses downgrades and malformed downloads. It relies on the security of the publishing account and HTTPS. Windows binaries are unsigned. Never expose the administrative port to the internet.
 
 Engine releases use v-prefixed tags. Drafter releases have separate tags and never require a Windows installer rebuild for a compatible pack. Use [the maintainer guide](https://github.com/pwoodman/RaptorLLM/blob/main/docs/DRAFTER-RELEASES.md) to add a version or reproduce a benchmark.
+
+## Reading speculative decoding results
+
+The CLI prints a JSON record prefixed by `[draft-sources]`. Native responses include the same counters in `timings.drafts`. The four groups are native MTP, prompt lookup, learned Drive rules and other drafters. Each reports proposed, accepted and emitted draft tokens plus verification and recurrent restore times in milliseconds. An accepted end marker is not emitted. Older aggregate timing fields remain for compatibility.
+
+Drive now observes fallback speed before competing and pauses when verification and recovery cost too much per generated token. On Qwen it leaves productive native MTP steps alone. It no longer reserves a wide recurrent replay buffer just to enable automatic packs. The experimental wide lookup switch remains independent.
+
+The historical copy workload repeats a training template. It measures copying only. Compare the held-out `python` and `rust_edit` prompts in addition to `audit` and `code`. Measure a pack's contribution and wall time separately. Earlier reports include some repeated spans in the Drive counter.

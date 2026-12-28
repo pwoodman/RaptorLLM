@@ -1062,6 +1062,9 @@ impl AppState {
                     tracing::warn!("Saved drafter skipped, using automatic mode: {e}");
                 }
             }
+            if let Some(drive) = engine.raptor_status() {
+                eprintln!("{drive}");
+            }
             Ok::<_, ocak_engine::EngineError>(engine)
         })
         .await
@@ -1246,6 +1249,8 @@ impl AppState {
                 .map(|m| m.id.as_str())
         });
         StatusSnapshot {
+            engine_version: ocak_engine::release_version(),
+            drive_version: ocak_engine::release_version(),
             drive_available: ocak_engine::raptor::available()
                 && !self.cfg.allow_remote_host
                 && self.cfg.backend == ocak_engine::BackendKind::Vulkan,
@@ -1503,6 +1508,8 @@ pub struct GpuDeviceStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusSnapshot {
+    pub engine_version: &'static str,
+    pub drive_version: &'static str,
     pub drive_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_progress: Option<ModelProgress>,

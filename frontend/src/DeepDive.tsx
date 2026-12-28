@@ -162,7 +162,7 @@ function Drafting({ active, row, history }: { active: Status['active']; row?: Tr
   const accepted = sources.reduce((sum, k) => sum + row!.drafting![k]!.accepted, 0)
   const model = memory?.model
   const loaded = [
-    active?.raptor && 'Raptor Drive',
+    active?.raptor && 'Raptor Drive v' + active.raptor.version,
     memory?.mtp_loaded && 'MTP',
     model && 'Draft model',
     memory?.dflash_device_bytes != null && 'DFlash',

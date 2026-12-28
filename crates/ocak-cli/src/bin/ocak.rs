@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(name = "raptor-cli", version, about = "RaptorLLM command line and terminal dashboard")]
+#[command(name = "raptor-cli", version = ocak_engine::release_version(), about = "RaptorLLM command line and terminal dashboard")]
 struct Cli {
     /// Select GPU by 0-based index (from `raptor-cli hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, global = true, env = "OCAK_GPU")]
@@ -417,6 +417,7 @@ fn measure_bandwidth() -> Result<()> {
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Hw { measure } => {
+            println!("RaptorLLM v{}", ocak_engine::release_version());
             let cpu = cpu_info();
             let mem = host_memory();
             println!(
@@ -553,6 +554,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                 (8192, max_tokens.unwrap_or(4096).min(1 << 20))
             };
             let max_ctx = max_ctx.unwrap_or_else(|| run::default_ctx(base_ctx, text.len(), reply));
+            if let Some(id) = ocak_gguf::catalog::model_id(&model) {
+                eprintln!("RaptorLLM v{} · Model {id}", ocak_engine::release_version());
+            }
             let trace = CliTrace::start("run", &model);
             let t0 = Instant::now();
             let mut eng = NativeEngine::load(
@@ -573,6 +577,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                     .read_to_end(&mut bytes)?;
                 eng.configure_raptor(Some(&bytes), "file").map_err(anyhow::Error::msg)?;
                 eprintln!("[raptor-drive] pack={:x}", Sha256::digest(&bytes));
+            }
+            if let Some(drive) = eng.raptor_status() {
+                eprintln!("{drive}");
             }
             eprintln!(
                 "Loaded {} on {} in {:.0} ms",

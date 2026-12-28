@@ -410,10 +410,7 @@ impl CliTrace {
 
     fn with_history(history: Arc<History>, command: &str, path: &Path) -> Self {
         let trace = Trace::start(history, "CLI", command, true);
-        let model = match ocak_gguf::split_name(path) {
-            Some((prefix, 1, count)) if count > 1 => prefix,
-            _ => path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-        };
+        let model = ocak_gguf::catalog::model_id(path).unwrap_or_default();
         trace.request(&model, command == "run", None, None);
         trace.error();
         Self(trace)

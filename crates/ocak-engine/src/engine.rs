@@ -895,14 +895,9 @@ impl NativeEngine {
             && self_drafts == 0
         {
             let target = crate::raptor::Target::identify(&g, &tokenizer);
-            crate::raptor::Pack::automatic(target, &tokenizer).ok().map(|pack| {
-                eprintln!(
-                    "Raptor Drive: automatic {} coding drafter, {} rules",
-                    pack.target.family(),
-                    pack.rules.len()
-                );
-                crate::raptor::Drafter::new(pack, "automatic")
-            })
+            crate::raptor::Pack::automatic(target, &tokenizer)
+                .ok()
+                .map(|pack| crate::raptor::Drafter::new(pack, "automatic"))
         } else {
             None
         };

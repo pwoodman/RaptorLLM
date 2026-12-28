@@ -1,6 +1,6 @@
 # Raptor Drive catalog
 
-Select a model for its version history or a version for benchmarks and downloads. RaptorLLM 1.1.0 and later can install these inside **Settings → Raptor Drive → Check GitHub**.
+Select a model for its version history or a version for benchmarks and downloads. Open **My models → Raptor Drive → Check GitHub** on a compatible model to install a pack.
 
 [Manage releases](../docs/DRAFTER-RELEASES.md) · [Engine installer](https://github.com/pwoodman/RaptorLLM/releases/latest) · [Machine-readable catalog](catalog.json)
 

@@ -56,8 +56,16 @@
 .guest {
   width: min(100% - 32px, 850px);
   margin: auto;
-  padding: 16px 0;
+  padding: 16px 0 var(--bar-height);
   overflow-wrap: anywhere;
+}
+.guest .model-link {
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  white-space: nowrap;
+  font-size: 12px;
+  gap: 12px;
 }
 .guest > .row {
   padding-bottom: 14px;
@@ -70,7 +78,7 @@
   margin-right: 6px;
 }
 .guest .chat {
-  height: calc(100dvh - 116px);
+  height: calc(100dvh - 100px - var(--bar-height));
   min-height: 360px;
 }
 @media (max-width: 700px) {
@@ -78,6 +86,6 @@
     grid-template-columns: minmax(0, 1fr);
   }
   .guest .chat {
-    height: calc(100dvh - 165px);
+    height: calc(100dvh - 149px - var(--bar-height));
   }
 }

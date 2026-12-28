@@ -306,7 +306,14 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
     } else {
         format!("{}○ no model loaded{}", p.dim, p.reset)
     };
-    let left = format!(" {}{}raptor-cli top{} {}{addr}{}", p.bold, p.magenta, p.reset, p.dim, p.reset);
+    let version = v["engine_version"]
+        .as_str()
+        .map(|v| format!(" · RaptorLLM v{v}"))
+        .unwrap_or_default();
+    let left = format!(
+        " {}{}raptor-cli top{} {}{addr}{version}{}",
+        p.bold, p.magenta, p.reset, p.dim, p.reset
+    );
     let gap = w.saturating_sub(visible_len(&left) + visible_len(&state) + 1);
     let _ = writeln!(out, "{left}{}{state}", " ".repeat(gap));
     out.push('\n');

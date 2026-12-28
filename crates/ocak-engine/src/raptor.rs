@@ -10,7 +10,26 @@ pub use domains::{Calibration, Trace};
 
 pub const CORPUS: &str = include_str!("raptor/coding.txt");
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Pack file format, independent of the runtime and catalog release numbers.
 pub const VERSION: u32 = 1;
+
+/// Only identify published rules when the digest matches. A custom pack can
+/// share the same target and format without being the same release.
+pub fn pack_version(digest: &str) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        packs: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        sha256: String,
+        version: String,
+    }
+    static CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| serde_json::from_str(include_str!("../../../drive/catalog.json")).expect("bundled Drive catalog"));
+    catalog.packs.iter().find(|p| p.sha256 == digest).map(|p| p.version.as_str())
+}
+
 const ORDER: usize = 8;
 const MAX_RULES: usize = 24000;
 
@@ -207,11 +226,23 @@ impl Pack {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Stats {
+    pub version: &'static str,
+    pub pack_version: Option<&'static str>,
     pub family: &'static str,
     pub source: &'static str,
     pub rules: usize,
     pub proposed: u64,
     pub accepted: u64,
+}
+
+impl std::fmt::Display for Stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Raptor Drive v{}", self.version)?;
+        if let Some(version) = self.pack_version {
+            write!(f, " · pack v{version}")?;
+        }
+        write!(f, " · {} {} coding drafter, {} rules", self.source, self.family, self.rules)
+    }
 }
 
 pub(crate) struct Drafter {
@@ -228,9 +259,9 @@ impl Drafter {
     pub fn new(pack: Pack, source: &'static str) -> Self {
         let mut domains = domains::Tables::default();
         let count = pack.rules.len();
-        let digest = std::env::var("RAPTOR_MEASURE")
-            .is_ok_and(|v| v == "1")
-            .then(|| format!("{:x}", Sha256::digest(serde_json::to_vec(&pack).expect("serializable pack"))));
+        let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&pack).expect("serializable pack")));
+        let pack_version = pack_version(&hash);
+        let digest = std::env::var("RAPTOR_MEASURE").is_ok_and(|v| v == "1").then_some(hash);
         let rules = if pack.caps.is_some() {
             for (profile, (key, value)) in pack.profiles.into_iter().zip(pack.rules) {
                 domains.entry(profile).or_default().insert(key, value);
@@ -247,6 +278,8 @@ impl Drafter {
             })
             .sum::<usize>() as u64;
         let stats = Stats {
+            version: crate::release_version(),
+            pack_version,
             family: pack.target.family(),
             source,
             rules: count,
@@ -313,6 +346,11 @@ mod tests {
             bad.rules[0].1[0] = 100;
             assert!(Pack::decode(&serde_json::to_vec(&bad).unwrap(), &t).is_err());
             let d = Drafter::new(pack, "test");
+            assert_eq!(d.stats.pack_version, None);
+            assert!(d
+                .stats
+                .to_string()
+                .starts_with(&format!("Raptor Drive v{} · test", crate::release_version())));
             assert_eq!(d.propose(&seq[..8], 3, None), Some(vec![8, 9, 10]));
             assert_eq!(d.propose(&seq[..8], 3, Some((0, 3))), None);
             assert_eq!(d.propose(&seq[..8], 3, Some((3, 4))), None);

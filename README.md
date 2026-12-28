@@ -12,7 +12,7 @@ This release starts a new Windows engine line. Users of the older Tauri desktop 
 
 **[Browse drafters, version history and benchmarks](https://github.com/pwoodman/RaptorLLM/tree/main/drive)** · [Publish a drafter](https://github.com/pwoodman/RaptorLLM/blob/main/docs/DRAFTER-RELEASES.md)
 
-Open **My models → Raptor Drive** beside a downloaded native text GGUF, or go to **Settings → Raptor Drive**. Choose **Check GitHub**, compare the test results and select a compatible pack version. You can switch versions without updating the engine. **Build locally** fits a statistical coding drafter to your model’s tokenizer with optional examples. Automatic mode selects a dense or mixture-of-experts policy and works offline. See [Raptor Drive](docs/RAPTOR-DRIVE.md) for limitations and storage.
+Open **My models** and expand **Raptor Drive** on the downloaded native text model. The model card and terminal show the Drive runtime version and identify matching pack releases separately. Choose **Check GitHub**, compare the test results and select a compatible pack version. You can switch versions without updating the engine. **Build locally** fits a statistical coding drafter to your model’s tokenizer with optional examples. Automatic mode selects a dense or mixture-of-experts policy and works offline. See [Raptor Drive](docs/RAPTOR-DRIVE.md) for limitations and storage.
 
 ## Open the portable app
 
@@ -64,13 +64,15 @@ For the CLI or server, set `$env:OCAK_KV_QUANT = 'q8'` in PowerShell before laun
 
 ## Inspect a run
 
-Select **Metrics & Observability** or click the status bar at the bottom of any workspace tab. The dashboard starts on **Last 30 days** and remembers your time range in this browser. The time and model filters apply to generation speed, time to first token (TTFT), the chart and request history. Hardware readings always describe the current machine.
+Select **Metrics & Observability** or click the status bar at the bottom of any workspace tab. Each server session starts on **All saved runs**. Filter by time, source or model to compare generation speed, time to first token (TTFT), the chart and request history. The browser remembers the time range during that server session. Hardware readings always describe the current machine.
 
 Select **Deep Dive** in the status bar or next to **Overview** to inspect the loaded model, layer placement and request timing. Select a row in **Request history** for saved timings, including older loads and previous server sessions. Live layer profiles are available only while the model is loaded.
 
 Hover over a run or focus the chart and use the arrow keys. Context fill includes the prompt and generated tokens. Native TTFT starts when the server receives the inference request and includes model loading and queue time. A warm run reused at least one cached token. A cold run reused none. Select a trace to inspect parameters or export its benchmark as JSON or Markdown.
 
-The server keeps up to 25,000 inference records from the last 30 days. The journal lives in `.raptorllm-traces.jsonl` under the base models folder and is compacted periodically. Records include model identifiers, request parameters, timing and token counts. Prompts, replies, uploaded files and API keys are excluded. To clear the history, stop the server and remove the journal. The guest port cannot read the log.
+The desktop server and CLI share the latest 25,000 records for your OS account across builds and model folders. Direct CLI generation, benchmark and transcription runs appear under **CLI** even if the desktop was closed. Terminal chat is recorded once on the server handling the request. Records include model identifiers, request parameters, timing and token counts. Prompts, replies, uploaded files and API keys are excluded. The guest port cannot read the log.
+
+History lives in `%LOCALAPPDATA%\RaptorLLM\traces.jsonl` on Windows and `$XDG_STATE_HOME/RaptorLLM/traces.jsonl` (default `~/.local/state/RaptorLLM/traces.jsonl`) elsewhere. Set `RAPTORLLM_STATE_DIR` to the same absolute directory for both programs to isolate a different history. On startup the server imports older `.raptorllm-traces.jsonl` files in configured model folders, skipping duplicate records and leaving the originals intact. To clear history, stop both programs and remove the journal and any legacy copies you would otherwise import.
 
 Sensor support depends on the driver. AMD Linux systems use sysfs. On Windows the app reads the AMD driver when a single discrete Radeon adapter is available. Memory bandwidth shows memory controller activity. Vulkan buffer counts cover the main executor's device allocations, and other device usage appears separately. The dashboard labels estimates and uses a dash for missing measurements.
 
@@ -99,6 +101,8 @@ Open **Settings → API server → Online sharing**. Sharing is off by default. 
 On a trusted network, **Direct network access** listens on all IPv4 interfaces. Guests can open `http://YOUR-LAN-IP:8091/` if the firewall permits it. This connection uses unencrypted HTTP.
 
 ## Command line and development
+
+The bottom-right corner shows the loaded model and RaptorLLM release. Select the model name to open **My models**. In the terminal, `raptor-cli run` prints the model ID and release on stderr, leaving stdout for the reply. `raptor-cli chat` and `raptor-cli top` show the connected server’s release when available. Use `raptor-cli --version` to check the local CLI.
 
 The package includes **raptor-cli.exe**. The server accepts `--models-dir` to override the base directory. With that option the saved location is read from the specified directory. The CLI's `pull` command follows the saved destination unless you pass it an explicit `--models-dir`. Environment variables and API routes retain the engine's existing names for compatibility.
 

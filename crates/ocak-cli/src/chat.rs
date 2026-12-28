@@ -167,6 +167,8 @@ fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
 /// A model as `/v1/models` lists it.
 struct ModelInfo {
     id: String,
+    engine_version: Option<String>,
+    drive: Option<String>,
     /// Served context; only the loaded model has one.
     max_ctx: Option<u64>,
     quant: String,
@@ -190,7 +192,16 @@ fn list_models(agent: &ureq::Agent, base: &str, key: &Option<String>) -> Result<
                         .is_none_or(|l| l.is_empty() || l.iter().any(|x| x == "text"))
                 })
                 .filter_map(|m| {
+                    let drive = m["ocak"]["drive_version"].as_str().map(|v| {
+                        let mut label = format!("Raptor Drive v{v}");
+                        if let Some(pack) = m["ocak"]["drive_pack_version"].as_str() {
+                            label.push_str(&format!(" · pack v{pack}"));
+                        }
+                        label
+                    });
                     Some(ModelInfo {
+                        engine_version: m["ocak"]["engine_version"].as_str().map(str::to_owned),
+                        drive,
                         id: m["id"].as_str()?.to_string(),
                         max_ctx: m["ocak"]["max_ctx"].as_u64(),
                         quant: m["ocak"]["quant"].as_str().unwrap_or("").to_string(),
@@ -930,6 +941,14 @@ pub fn run(opts: ChatOpts) -> Result<()> {
     eprintln!();
     eprintln!("{}{}raptor-cli chat{}  {}{model}{}", p.bold, p.magenta, p.reset, p.bold, p.reset);
     let mut facts = vec![addr.clone()];
+    if let Some(info) = models.iter().find(|m| m.id == model) {
+        if let Some(version) = &info.engine_version {
+            facts.push(format!("RaptorLLM v{version}"));
+        }
+        if let Some(drive) = &info.drive {
+            facts.push(drive.clone());
+        }
+    }
     if _server.is_some() {
         facts.push("private RaptorLLM, stops when you quit".into());
     }

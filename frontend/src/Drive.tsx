@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Cpu, Download, HardDrive, RotateCcw } from 'lucide-react'
+import { ChevronDown, Cpu, Download, HardDrive, RotateCcw } from 'lucide-react'
 import { api, type Status } from './api'
 import './drive.css'
 
@@ -23,7 +23,7 @@ type Info = {
   offers: Offer[]
   installed_sha256?: string
   unloaded: boolean
-  version: string
+  pack_version?: string | null
 }
 const modes = {
   automatic: 'Automatic',
@@ -41,27 +41,17 @@ const actions = {
 }
 
 export function Drive({
-  status,
-  selected,
-  select,
+  id,
+  version,
+  active,
   refresh,
 }: {
-  status: Status
-  selected: string
-  select: (s: string) => void
+  id: string
+  version: string
+  active: Status['active']
   refresh: () => void
 }) {
-  const models = status.models.filter(
-    (m, i, all) =>
-      !m.is_mmproj &&
-      m.engine === 'native-vulkan' &&
-      m.modalities.includes('text') &&
-      all.findIndex((v) => v.id.toLowerCase() === m.id.toLowerCase()) === i,
-  )
-  const id =
-    models.find((m) => m.id === selected)?.id ??
-    models.find((m) => m.id === status.active?.id)?.id ??
-    models[0]?.id
+  const [open, setOpen] = useState(false)
   const [info, setInfo] = useState<Info>()
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
@@ -73,16 +63,16 @@ export function Drive({
   const [chosen, setChosen] = useState('')
   const pack = current?.offers.find((o) => o.sha256 === chosen)
   const installed = current?.offers.find((o) => o.sha256 === current.installed_sha256)
-  const active = id === status.active?.id ? status.active : undefined
   const live = active?.raptor
+  const savedVersion = current?.pack_version ?? installed?.version
+  const shownVersion = active ? live?.pack_version : savedVersion
   useEffect(() => {
+    if (!open) return
     setNote('')
     setError('')
     setInfo(undefined)
     setChecked(false)
     setChosen('')
-    setExamples('')
-    if (!id || !status.drive_available) return
     const ctrl = new AbortController()
     api<Info>('drive', ctrl.signal, { model: id, action: 'inspect' }).then(
       (data) => {
@@ -93,7 +83,7 @@ export function Drive({
       },
     )
     return () => ctrl.abort()
-  }, [id, revision, status.drive_available])
+  }, [id, revision, open])
   async function change(action: keyof typeof actions) {
     if (!id || busy || !current) return
     if (
@@ -138,32 +128,22 @@ export function Drive({
   }
   return (
     <section className="drive">
-      <h1>Raptor Drive</h1>
-      <p>
-        Manage coding drafters for downloaded models. The engine checks every suggestion against the loaded
-        model.
-      </p>
-      {!status.drive_available ? (
-        <p>Open the local Windows Vulkan server to manage drafters.</p>
-      ) : !id ? (
-        <div className="empty">
-          <HardDrive />
-          <h2>No compatible models found</h2>
-          <a className="secondary" href="#models">
-            Add a model folder
-          </a>
-        </div>
-      ) : (
+      <button
+        type="button"
+        className="drive-toggle"
+        aria-expanded={open}
+        disabled={!!busy}
+        onClick={() => setOpen(!open)}
+      >
+        <HardDrive aria-hidden="true" />
+        Raptor Drive v{version}
+        {shownVersion && <span>Pack v{shownVersion}</span>}
+        {active && <span>{live ? 'Loaded' : 'Inactive'}</span>}
+        <ChevronDown aria-hidden="true" />
+      </button>
+      {open && (
         <>
-          <div className="panel settings">
-            <label>
-              Downloaded model
-              <select value={id} disabled={!!busy} onChange={(e) => select(e.target.value)}>
-                {models.map((m) => (
-                  <option key={m.id}>{m.id}</option>
-                ))}
-              </select>
-            </label>
+          <div className="settings">
             {!current && !error && <p role="status">Checking the model and tokenizer…</p>}
             {current && (
               <>
@@ -175,8 +155,8 @@ export function Drive({
                     Drafter
                     <strong>
                       {modes[current.source]}
-                      {installed
-                        ? ' v' + installed.version
+                      {savedVersion
+                        ? ' · Pack v' + savedVersion
                         : current.installed_sha256
                           ? ' · ' + current.installed_sha256.slice(0, 8)
                           : ''}
@@ -220,9 +200,9 @@ export function Drive({
           {current && (
             <div className="drive-grid">
               <section className="panel settings">
-                <h2>
+                <h3>
                   <Cpu /> Build on this PC
-                </h2>
+                </h3>
                 <p>
                   Fit a small token prediction model with this GGUF’s tokenizer. Add optional code examples to
                   the built-in set.
@@ -248,12 +228,11 @@ export function Drive({
                 </button>
               </section>
               <section className="panel settings">
-                <h2>
+                <h3>
                   <Download /> Drafter releases
-                </h2>
+                </h3>
                 <p>
-                  Check for compatible packs without updating Windows engine {current.version}. Your model and
-                  code stay on this PC.
+                  Check for compatible packs without updating the engine. Your model and code stay on this PC.
                 </p>
                 <div className="actions">
                   <button className="secondary" disabled={!!busy} onClick={() => change('check')}>

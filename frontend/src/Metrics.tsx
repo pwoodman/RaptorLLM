@@ -15,6 +15,7 @@ import { readLocal, saveLocal } from './generation'
 import { Performance } from './Performance'
 import { TraceLog, latency } from './TraceLog'
 import { DeepDive } from './DeepDive'
+import release from '../../drive/version.txt?raw'
 import './metrics.css'
 
 type Memory = ReturnType<typeof memory>
@@ -44,11 +45,11 @@ export function StatusBar({ status }: { status?: Status }) {
   const active = serving(status)
   const m = memory(status)
   const warning = alertFor(m, status)
+  const model = active?.id || (status ? 'No active model' : 'Engine offline')
   return (
     <footer className="statusbar">
       <a href="#metrics" className={warning ? 'warning' : ''}>
         <i className={status && !warning ? 'online' : ''} />
-        <strong title={active?.id}>{active?.id || (status ? 'No active model' : 'Engine offline')}</strong>
         {status && warning && (
           <b>
             <TriangleAlert />
@@ -70,6 +71,10 @@ export function StatusBar({ status }: { status?: Status }) {
         title="Inspect model loading, layer placement and request timing"
       >
         <ScanLine aria-hidden="true" /> Deep Dive
+      </a>
+      <a className="model-link" href="#models" title={model}>
+        <strong>{model}</strong>
+        <small>RaptorLLM v{status?.engine_version || release.trim()}</small>
       </a>
     </footer>
   )

@@ -119,8 +119,19 @@
   padding-bottom: env(safe-area-inset-bottom);
 }
 .statusbar a:first-child {
-  flex: 1;
+  flex: none;
+}
+.statusbar .model-link {
   min-width: 0;
+  margin-left: auto;
+  justify-content: flex-end;
+}
+.model-link small {
+  flex: none;
+  color: var(--muted);
+  border-left: 1px solid #38404c;
+  padding-left: 12px;
+  font-size: inherit;
 }
 .statusbar .deep-link {
   color: var(--cyan);
@@ -154,14 +165,14 @@
   background: #56d897;
   box-shadow: 0 0 6px #56d89744;
 }
-.statusbar span {
+.statusbar span + span {
   border-left: 1px solid #38404c;
   padding-left: 13px;
   line-height: 1;
   margin-left: 3px;
 }
 .statusbar em {
-  margin-left: auto;
+  margin-left: 6px;
   font-style: normal;
   color: var(--cyan);
   gap: 4px;
@@ -897,6 +908,19 @@
   .statusbar .deep-link {
     padding-inline: 12px;
   }
+  .statusbar .model-link {
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 0;
+  }
+  .model-link strong {
+    max-width: 100%;
+  }
+  .model-link small {
+    border: 0;
+    padding: 0;
+  }
   .metrics-page {
     padding: 12px;
   }
@@ -972,8 +996,12 @@
     font-size: 11px;
     gap: 6px;
   }
-  .statusbar .warning span {
+  .statusbar .warning span,
+  .statusbar .deep-link svg {
     display: none;
+  }
+  .statusbar .deep-link {
+    padding-inline: 7px;
   }
   .device {
     padding: 0 5px;

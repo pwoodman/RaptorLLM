@@ -1,9 +1,32 @@
 .drive {
-  max-width: 1000px;
-  margin: 0 auto;
-  overflow-wrap: anywhere;
+  width: 100%;
+  border-top: 1px solid var(--edge);
+  padding-top: 12px;
 }
-.drive > .panel,
+.drive-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  width: 100%;
+  background: transparent;
+  color: var(--text);
+  padding: 6px 0;
+  gap: 10px;
+}
+.drive-toggle svg:first-child {
+  color: var(--accent);
+}
+.drive-toggle svg:last-child {
+  margin-left: auto;
+}
+.drive-toggle[aria-expanded='true'] svg:last-child {
+  transform: rotate(180deg);
+}
+.drive-toggle span {
+  font-size: 13px;
+  font-weight: 500;
+}
+.drive > .settings,
 .drive-grid {
   margin-top: 20px;
 }
@@ -16,18 +39,20 @@
   margin: 0;
   min-width: 0;
 }
-.drive h2 {
+.drive h3 {
+  margin: 0;
+  font-size: 16px;
   display: flex;
   align-items: center;
   gap: 10px;
 }
-.drive h2 svg {
+.drive h3 svg {
   color: var(--accent);
   width: 20px;
 }
 .drive-status {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
   width: 100%;
   gap: 14px;
 }
@@ -58,7 +83,7 @@
   padding: 12px;
   resize: vertical;
 }
-.drive-message {
+.drive-message:not(:empty) {
   color: var(--accent);
   padding: 16px 0;
 }

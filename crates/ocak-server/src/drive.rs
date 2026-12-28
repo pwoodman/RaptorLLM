@@ -21,7 +21,6 @@ use std::{
     time::Duration,
 };
 
-const RELEASE: &str = include_str!("../../../drive/version.txt");
 mod catalog;
 
 #[derive(Deserialize, PartialEq, Eq, Copy, Clone)]
@@ -184,8 +183,14 @@ pub(crate) async fn manage(State(st): State<Arc<AppState>>, Json(req): Json<Requ
     } else {
         None
     };
-    Json(json!({"model":entry.id,"family":prepared.target.family(),"source":source,
-        "offers":prepared.offers,"installed_sha256":(source == "github").then(|| format!("{:x}", Sha256::digest(&data))),"rules":rules,"unloaded":unloaded,"version":RELEASE.trim()}))
+    let digest = rules.map(|_| format!("{:x}", Sha256::digest(&data)));
+    Json(json!({
+        "model": entry.id, "family": prepared.target.family(), "source": source,
+        "offers": prepared.offers, "rules": rules, "unloaded": unloaded,
+        "version": ocak_engine::release_version(),
+        "pack_version": digest.as_deref().and_then(raptor::pack_version),
+        "installed_sha256": digest.filter(|_| source == "github"),
+    }))
     .into_response()
 }
 

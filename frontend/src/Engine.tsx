@@ -1,5 +1,6 @@
 import { useMemo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowUp, Boxes, Check, Copy, Download, MessageSquare, RefreshCw, Square } from 'lucide-react'
+import { Drive } from './Drive'
 import { Folder } from './Folder'
 import { Sharing } from './Sharing'
 import { LibraryFolders } from './LibraryFolders'
@@ -42,7 +43,7 @@ export function Empty({ children }: { children: ReactNode }) {
 }
 
 export function Library({
-  drive,
+  driveVersion,
   models,
   pending,
   action,
@@ -53,7 +54,7 @@ export function Library({
   refresh,
   chat,
 }: {
-  drive?: (id: string) => void
+  driveVersion?: string
   models: LocalModel[]
   pending?: ModelProgress
   action: (id: string, loaded: boolean) => void
@@ -111,11 +112,6 @@ export function Library({
             </div>
             {!duplicate && (
               <div className="actions">
-                {drive && m.engine === 'native-vulkan' && m.modalities.includes('text') && (
-                  <button className="secondary" onClick={() => drive(m.id)}>
-                    Raptor Drive
-                  </button>
-                )}
                 <ContextButton
                   model={m}
                   active={active?.id === m.id ? active.max_ctx : undefined}
@@ -132,6 +128,15 @@ export function Library({
                   {changing ? changing + '…' : loaded ? 'Unload' : 'Load'}
                 </button>
               </div>
+            )}
+            {!duplicate && driveVersion && m.engine === 'native-vulkan' && m.modalities.includes('text') && (
+              <Drive
+                key={m.id}
+                id={m.id}
+                version={driveVersion}
+                active={active?.id === m.id ? active : undefined}
+                refresh={refresh}
+              />
             )}
           </article>
         )
@@ -211,6 +216,10 @@ export function Downloads({ queue, refresh }: { queue: Queue; refresh: () => voi
   )
 }
 
+export function selectedChatModel(models: LocalModel[], selected: string) {
+  return models.find((m) => m.id === selected) || models.find((m) => m.residency === 'active_gpu') || models[0]
+}
+
 export function Chat({
   models,
   onColdStart,
@@ -234,8 +243,7 @@ export function Chat({
   const [error, setError] = useState('')
   const controller = useRef<AbortController | null>(null)
   const log = useRef<HTMLDivElement>(null)
-  const current =
-    models.find((m) => m.id === selected) || models.find((m) => m.residency === 'active_gpu') || models[0]
+  const current = selectedChatModel(models, selected)
   useEffect(() => () => controller.current?.abort(), [])
   useEffect(() => {
     if (visible && log.current) log.current.scrollTop = log.current.scrollHeight

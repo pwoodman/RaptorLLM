@@ -66,6 +66,11 @@ pub mod zaya_exec;
 #[cfg(feature = "vulkan")]
 pub mod zaya_vk;
 
+/// Packaged RaptorLLM release, shared with the Windows installer and bundled Drive runtime.
+pub fn release_version() -> &'static str {
+    include_str!("../../../drive/version.txt").trim()
+}
+
 pub use config::{is_native_arch, ModelConfig};
 pub use engine::{
     ActiveSlot, BackendKind, DraftChoice, EngineOptions, FinishReason, GenRequest, GenResult, Generated, NativeEngine, PendingSlot,

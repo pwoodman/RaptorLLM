@@ -117,6 +117,8 @@
   #menuBtn { display:none; }
 
   main { flex:1; min-height:0; display:flex; }
+  #engineFooter { display:flex; justify-content:flex-end; align-items:center; gap:12px; background:var(--panel); border-top:1px solid var(--border); color:var(--mut); padding:7px 16px calc(7px + env(safe-area-inset-bottom)); font-size:12px; white-space:nowrap; }
+  #activeModel { overflow:hidden; text-overflow:ellipsis; color:var(--fg); }
   .view { flex:1; min-height:0; display:none; }
   .view.on { display:flex; }
 
@@ -496,6 +498,7 @@
     </div>
   </section>
 </main>
+<footer id="engineFooter"><span id="activeModel">Connecting…</span><span id="engineRelease">RaptorLLM</span></footer>
 <aside id="drawer" class="drawer" aria-label="Settings">
   <div class="dh"><span>Settings</span><button id="drawerClose" class="icon-btn" title="Close" aria-label="Close" data-icon="x"></button></div>
   <div class="db">
@@ -847,6 +850,9 @@ function renderStatus(s) {
   $('kv').textContent = 'Radix KV prefix hits: ' + s.kv_radix_hits_total;
   const raw = s.models || [];
   lastModels = raw;
+  const loaded = s.active?.id || raw.find(m => !m.is_mmproj && m.residency === 'active_gpu')?.id;
+  $('activeModel').textContent = $('activeModel').title = loaded || 'No active model';
+  $('engineRelease').textContent = s.engine_version ? 'RaptorLLM v' + s.engine_version : 'RaptorLLM';
   renderModelTable();
   const seen = new Set();
   const chatModels = sortModels(raw.filter(m => !m.is_mmproj && (m.modalities || ['text']).includes('text') && !seen.has(m.id) && seen.add(m.id)));
@@ -987,6 +993,7 @@ async function connectEvents() {
       }
     } catch (e) { if (ac.signal.aborted) return; }
     if (ac.signal.aborted) return;
+    $('activeModel').textContent = $('activeModel').title = 'Engine offline';
     engineProgress = null;
     modelActivity();
     renderModelTable();

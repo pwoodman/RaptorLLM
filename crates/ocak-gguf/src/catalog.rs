@@ -58,13 +58,16 @@ pub fn describe(path: &Path) -> Option<CatalogEntry> {
     try_describe(path).ok()
 }
 
+/// Catalog name for a model path, without opening its weights or listing sibling shards.
+pub fn model_id(path: &Path) -> Option<String> {
+    match crate::gguf::split_name(path) {
+        Some((prefix, 1, count)) if count > 1 => Some(prefix),
+        _ => Some(path.file_stem()?.to_string_lossy().into_owned()),
+    }
+}
+
 fn try_describe(path: &Path) -> Result<CatalogEntry, String> {
-    // A split model is one entry: its first part, named without the `-00001-of-0000N` suffix; the other parts are not
-    // models of their own. Without all its parts it is not listed.
-    let id = match crate::gguf::split_name(path) {
-        Some((prefix, 1, count)) if count > 1 => prefix,
-        _ => path.file_stem().ok_or("Missing file name")?.to_string_lossy().to_string(),
-    };
+    let id = model_id(path).ok_or("Missing file name")?;
     let g = GgufFile::open(path).map_err(|e| e.to_string())?;
     let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || matches!(g.architecture(), Some("clip" | "dflash"));
     Ok(CatalogEntry {
@@ -184,4 +187,15 @@ pub fn scan_with_issues(dirs: &[PathBuf]) -> (Vec<CatalogEntry>, Vec<ScanIssue>)
 
 pub fn scan(dirs: &[PathBuf]) -> Vec<CatalogEntry> {
     scan_with_issues(dirs).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_id_matches_single_and_sharded_library_entries() {
+        assert_eq!(model_id(Path::new("models/dense.gguf")).as_deref(), Some("dense"));
+        assert_eq!(model_id(Path::new("models/moe-00001-of-00002.gguf")).as_deref(), Some("moe"));
+    }
 }

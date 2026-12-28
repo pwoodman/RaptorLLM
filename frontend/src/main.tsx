@@ -8,7 +8,6 @@ import {
   Boxes,
   Compass,
   Cpu,
-  HardDrive,
   Download,
   MessageSquare,
   ScanLine,
@@ -21,7 +20,6 @@ import { Activity } from './Activity'
 import { Hub } from './Hub'
 import { Chat, Downloads, Library, Monitor, Settings } from './Engine'
 import { Guest } from './Guest'
-import { Drive } from './Drive'
 import './sharing.css'
 import logo from './raptor.svg?inline'
 import './style.css'
@@ -38,11 +36,11 @@ const pages = {
   architectures: ['Compare architectures', Workflow],
   server: ['API server', Server],
   settings: ['Settings', Settings2],
-  drive: ['Raptor Drive', HardDrive],
 } as const
 type Page = keyof typeof pages
 function getPage() {
   const hash = location.hash.slice(1)
+  if (hash === 'drive') return 'models' // Older bookmarks
   return Object.hasOwn(pages, hash) ? (hash as Page) : 'hub'
 }
 
@@ -56,7 +54,6 @@ function App() {
   const [queueError, setQueueError] = useState('')
   const [revision, setRevision] = useState(0)
   const [selected, select] = useState('')
-  const [driveModel, setDriveModel] = useState('')
   const [pending, setPending] = useState<ModelProgress>()
   const [modelError, setModelError] = useState('')
   const [chatLoad, setChatLoad] = useState('')
@@ -137,7 +134,7 @@ function App() {
   }
   const hub = page === 'hub' || page === 'saved'
   const inModels = hub || page === 'models' || page === 'downloads'
-  const inSettings = page === 'settings' || page === 'server' || page === 'drive'
+  const inSettings = page === 'settings' || page === 'server'
   const inMetrics = page === 'metrics' || page === 'deep-dive' || page === 'architectures'
   function item(id: Page, count?: number, title?: string, active = id === page) {
     const [name, Icon] = pages[id]
@@ -200,7 +197,6 @@ function App() {
       {inSettings && (
         <nav className="subnav" aria-label="Settings">
           {item('settings')}
-          {status?.drive_available && item('drive')}
           {item('server')}
           {status && (
             <a href="/ui">
@@ -267,22 +263,12 @@ function App() {
             </>
           )}
           {status && page === 'server' && <Monitor status={status} />}
-          {status && page === 'drive' && (
-            <Drive status={status} selected={driveModel} select={setDriveModel} refresh={refresh} />
-          )}
           {status &&
             page === 'downloads' &&
             (queueError ? <p role="alert">{queueError}</p> : <Downloads queue={queue} refresh={refresh} />)}
           {status && page === 'models' && (
             <Library
-              drive={
-                status.drive_available
-                  ? (id) => {
-                      setDriveModel(id)
-                      location.hash = 'drive'
-                    }
-                  : undefined
-              }
+              driveVersion={status.drive_available ? status.drive_version : undefined}
               models={models}
               pending={activity}
               action={changeModel}
