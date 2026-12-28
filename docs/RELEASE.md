@@ -1,0 +1,44 @@
+# Releasing RaptorLLM
+
+A task is integrated when its tested changes reach `main`. A build in a worktree, a push to a task branch or a passing pull request alone does not put those changes in a release. Mark a feature shipped only after checking the published package.
+
+## Before leaving a task
+
+1. Check `git status --short --branch --untracked-files=all`. Include new sources, assets, tests and packaging changes. Keep generated binaries, private settings, traces and models out of Git.
+2. Review the [feature map](FEATURE-MAP.md) and record test evidence. Commit the reviewed files. When authorized, push the branch and link its PR. If work stays local, report the worktree, outstanding files and reason.
+3. Compare the PR with the intended base. Confirm the native desktop, CLI and server are built from the same source. Use [the desktop checks](DESKTOP.md) before merging.
+
+## Review every checkout
+
+On the release machine, run these commands in the intended checkout. Refresh the remote references first. The inventory prints branch names, revisions and fingerprints without file contents or personal paths.
+
+```sh
+git fetch origin
+git worktree list
+python scripts/release_guard.py --inventory
+python -m unittest scripts.test_release_guard
+```
+
+Review each candidate against the release branch. The inventory includes dirty linked checkouts, unmerged local branches and unmerged `origin/codex/*` branches. A clean checkout reachable from the candidate requires no special treatment. Detached checkouts with unique commits or edits also appear.
+
+Record the release version and review in [the release worktree manifest](../.github/release-worktrees.json). For each pending entry keep the exact `head` and, when present, the `changes` fingerprint. Set `decision` to `integrated`, `superseded` or `deferred`. Explain the reason and list tracked evidence paths. For a deferral, identify what still needs to happen. Inspect the actual diff before updating any fingerprint. Never discard local work to make the check pass.
+
+A new edit, staged file, new file or unreviewed commit invalidates the matching entry. The evidence check verifies file presence. It cannot judge feature parity or detect work on a disconnected machine. Publish task branches for review and run the local check on every development machine that holds pending work. Ignored build outputs are excluded.
+
+## Check the release candidate
+
+Commit the review and run `python scripts/release_guard.py` from a clean checkout. The tracked [pre-push hook](../.githooks/pre-push) also runs the review for version tags pushed to origin and checks the tag target. To enable it in a fresh clone with no other hooks, use `git config --local core.hooksPath .githooks`. If you already have hooks, incorporate this check into your existing pre-push hook instead. Normal branch pushes and Drive pack tags are unaffected.
+
+Once the PR is merged, fetch again. From the exact commit at `origin/main`, run the following final check with the intended tag.
+
+```sh
+python scripts/release_guard.py --tag v1.4.0
+```
+
+This command only checks readiness. Creating a tag or publishing requires separate authorization. Use the version in [drive/version.txt](../drive/version.txt). Do not reuse an existing release number or replace a published asset. A squash merge can leave a task tip outside the ancestry of main. Confirm the squash contains the reviewed work before recording that tip or retiring the branch.
+
+## Verify what ships
+
+The version-tag workflow checks the main commit, review manifest and remote task branches before packaging. GitHub runners cannot see uncommitted files on a developer machine. Each CI executable carries the product version, source revision and role. The Rust packager rejects a mixed set or a browser binary. Locally built development executables identify their revision as `local`. Run `raptor-cli --version` to inspect the build.
+
+Check all three platform jobs, the Windows setup and ZIP, the Ubuntu and Arch packages and their checksums. Follow the [native desktop smoke procedure](DESKTOP.md) and the [model restrictions](../AGENTS.md). Confirm the actual Start menu target opens the Rust window, HTTP is optional and the API returns 404 for both retired browser routes. Record the tag, commit, checksums and any unverified hardware separately from historical benchmarks.

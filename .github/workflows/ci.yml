@@ -33,7 +33,9 @@ jobs:
           components: clippy, rustfmt
 
       - name: Offline performance and publication tests
-        run: python3 -m unittest scripts.test_gpu_bench scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study scripts.test_expert_replay
+        run: python3 -m unittest scripts.test_gpu_bench scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study scripts.test_expert_replay scripts.test_release_guard
+      - name: Check the release inventory and tracked evidence
+        run: python3 -B scripts/release_guard.py
       - name: Formatting
         run: cargo fmt --all -- --check
 

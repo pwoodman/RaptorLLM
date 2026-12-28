@@ -47,6 +47,8 @@ Build desktop, CLI, API and packaging tools together from one lockfile. Follow [
 
 ## Before a pull request
 
+- Use the [release checklist](docs/RELEASE.md). Include all required sources and tests in the PR. When work remains local, name its branch and outstanding files in the handoff. Never describe a local package or unmerged PR as shipped.
+- Before tagging, fetch origin, review `python scripts/release_guard.py --inventory` on each development machine and check every pending task against the candidate. Record the decision and evidence in the release manifest. Run the guard on the clean merged checkout. Never copy fingerprints forward without reviewing the changes.
 - Test the final diff before opening or updating a PR. Follow the current `.github/workflows/ci.yml` and `CONTRIBUTING.md` for formatting, Clippy, feature checks, unit tests, and native desktop checks. Run relevant regressions after fixes. For documentation-only changes, verify commands, paths, links, and whitespace.
 - For inference changes, run the engine and Vulkan release tests serially with `cargo test --locked --release -p ocak-engine --lib -- --test-threads=1` and the same command for `ocak-vk`. Run applicable server tests, both real-model checks above, and `python -m unittest scripts.test_gpu_bench scripts.test_tune_placement` for benchmark changes. Inspect ignored tests before enabling any that require weights.
 - Review the complete branch diff against the verified base, run `git diff --check` and `git diff --cached --check`, and check for unrelated files. Summarize user-visible changes, tests and results, performance evidence when applicable, risks, and any skipped checks. Fix failures before marking ready. Never claim unrun checks passed.

@@ -2,6 +2,8 @@
 
 # Development
 
+Before a release, follow the [release checklist](RELEASE.md) to review every development checkout, match the release commit and verify the actual package.
+
 ## Requirements
 
 - **Rust**, stable (the CI pins 1.97.0 for clippy).
