@@ -130,8 +130,8 @@ fn linux(build: &Path, licenses: &Path, version: &str) -> Result<Vec<(String, Ve
         0o644,
     ));
     files.push((
-        "usr/share/icons/hicolor/scalable/apps/raptorllm.svg".into(),
-        fs::read("packaging/raptorllm.svg")?,
+        "usr/share/icons/hicolor/256x256/apps/raptorllm.png".into(),
+        fs::read("packaging/raptorllm.png")?,
         0o644,
     ));
     files.push(("usr/share/licenses/raptorllm/LICENSE".into(), fs::read("LICENSE")?, 0o644));

@@ -100,8 +100,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 const MINT: Color32 = Color32::from_rgb(126, 235, 220);
-const MUTED: Color32 = Color32::from_rgb(181, 186, 210);
-const INK: Color32 = Color32::from_rgb(14, 16, 32);
+const MUTED: Color32 = Color32::from_rgb(174, 199, 211);
+const INK: Color32 = Color32::from_rgb(10, 18, 27);
 const LILAC: Color32 = Color32::from_rgb(202, 186, 255);
 fn txt(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -110,7 +110,13 @@ fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 fn size(v: &Value) -> String {
-    v.as_f64().map(|n| format!("{:.2} GB", n / 1e9)).unwrap_or_else(|| "—".into())
+    match v.as_f64() {
+        Some(n) if n >= 1e9 => format!("{:.2} GB", n / 1e9),
+        Some(n) if n >= 1e6 => format!("{:.1} MB", n / 1e6),
+        Some(n) if n >= 1e3 => format!("{:.1} KB", n / 1e3),
+        Some(n) => format!("{n:.0} B"),
+        None => "—".into(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -126,12 +132,15 @@ enum Page {
 enum Job {
     Status,
     Queue,
+    Enqueue,
+    Destination,
     History,
     Chat,
     Save,
     Search,
     Files,
     Drive,
+    DriveCheck,
     Traces,
     Profile,
     Share,
@@ -286,6 +295,17 @@ impl Desktop {
                     self.status = result;
                 }
                 Job::Queue => self.queue = result,
+                Job::Enqueue => {
+                    if self.page == Page::Hub {
+                        self.page = Page::Downloads;
+                    }
+                    self.next_poll = Instant::now();
+                }
+                Job::Destination => {
+                    self.notice = "Download folder updated.".into();
+                    self.next_poll = Instant::now();
+                    self.refresh_reviewed_files();
+                }
                 Job::History => self.chat.history = result,
                 Job::Save => {
                     self.chat.revision = result["revision"].as_u64().unwrap_or_default();
@@ -298,8 +318,16 @@ impl Desktop {
                 Job::Search => self.library.results = result,
                 Job::Files => self.library.files = result,
                 Job::Drive => {
+                    if result["unloaded"] == true {
+                        self.notice = "Drive setting saved. The model was unloaded.".into();
+                    }
                     self.library.drive = result;
+                    self.library.checked_packs = false;
                     self.next_poll = Instant::now();
+                }
+                Job::DriveCheck => {
+                    self.library.drive = result;
+                    self.library.checked_packs = true;
                 }
                 Job::Issues => self.library.issues = result,
                 Job::Traces => self.traces.replace(result),

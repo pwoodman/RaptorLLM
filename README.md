@@ -17,8 +17,8 @@ Use graphics drivers with OpenGL support for the window and Vulkan support for n
 
 ## First conversation
 
-1. Open **My models → Add folder** and select a folder of GGUFs. Keep all shards together. To download a model instead, use **Model Hub**, select a pick or search Hugging Face, review the files and choose **Download**. Set `HF_TOKEN` before starting the app for gated repositories.
-2. Choose **Chat** on a model. Enter a message and press **Ctrl+Enter**. The first message loads the model. **Generation settings** controls the system prompt, sampling, thinking and reply limit. **Count tokens** estimates a native text prompt.
+1. Open **My models → Add folder** and select a folder of GGUFs. Keep all shards together. To download a model, open **Model Hub**, review the files, select a GGUF and choose **Download model**. Track file verification and resume interrupted transfers in **Downloads**. Set `HF_TOKEN` before starting the app for gated repositories.
+2. Select **Chat with this model** in **My models** or on an available completed download. Enter a message and press **Ctrl+Enter**. The first message loads the model. **Generation settings** controls the system prompt, sampling, thinking and reply limit. **Count tokens** estimates a native text prompt.
 3. **Recent** reopens saved conversations. Chat records are local, unencrypted and include the system prompt. Browser-local conversations and bookmarks are not imported. See [storage and limitations](docs/DESKTOP.md).
 4. **Performance** shows model placement, cache and inference history. Pin two saved requests to compare their rates and draft costs. Use **My models** to unload or change context. **Settings** controls GPU selection and the idle timeout. The default is 15 minutes.
 

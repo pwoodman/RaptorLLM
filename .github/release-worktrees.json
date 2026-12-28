@@ -41,6 +41,17 @@
         "crates/ocak-vk/shaders/qmv_q8.comp"
       ]
     },
+    "codex/model-workflow-ui": {
+      "changes": "2092f46c544637e4301b107dd9cc781624c8fd2039c267c3bbdfafa851497c88",
+      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
+      "decision": "superseded",
+      "reason": "The native sidebar, download-to-chat handoff and Drive controls replace the legacy browser changes.",
+      "evidence": [
+        "crates/ocak-cli/src/desktop/ui.rs",
+        "crates/ocak-cli/src/desktop/library.rs",
+        "ci/smoke_windows.py"
+      ]
+    },
     "codex/native-desktop": {
       "changes": "9c00fbf8b9431e8fbd0353efd670bceb08d29e1b90447f2e59836e2ca1126855",
       "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",

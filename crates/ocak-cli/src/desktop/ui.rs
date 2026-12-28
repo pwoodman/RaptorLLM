@@ -1,26 +1,26 @@
 use super::*;
 use egui::{vec2, Frame, Margin, Stroke};
 
-const PANEL: Color32 = Color32::from_rgb(28, 30, 53);
-const EDGE: Color32 = Color32::from_rgb(57, 60, 86);
+const PANEL: Color32 = Color32::from_rgb(18, 31, 43);
+const EDGE: Color32 = Color32::from_rgb(48, 70, 84);
 
 pub fn theme(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = INK;
     v.window_fill = PANEL;
     v.window_stroke = Stroke::new(1_f32, EDGE);
-    v.extreme_bg_color = Color32::from_rgb(18, 20, 40);
+    v.extreme_bg_color = Color32::from_rgb(10, 21, 31);
     v.faint_bg_color = Color32::from_white_alpha(9);
     v.weak_text_color = Some(MUTED);
     v.hyperlink_color = MINT;
-    v.selection.bg_fill = Color32::from_rgb(70, 62, 118);
-    v.selection.stroke = Stroke::new(1_f32, LILAC);
+    v.selection.bg_fill = Color32::from_rgb(28, 65, 70);
+    v.selection.stroke = Stroke::new(1_f32, MINT);
     for (state, fill) in [
         (&mut v.widgets.noninteractive, PANEL),
-        (&mut v.widgets.inactive, Color32::from_rgb(44, 46, 73)),
-        (&mut v.widgets.hovered, Color32::from_rgb(63, 63, 99)),
-        (&mut v.widgets.active, Color32::from_rgb(76, 65, 123)),
-        (&mut v.widgets.open, Color32::from_rgb(54, 54, 89)),
+        (&mut v.widgets.inactive, Color32::from_rgb(27, 43, 55)),
+        (&mut v.widgets.hovered, Color32::from_rgb(41, 63, 76)),
+        (&mut v.widgets.active, Color32::from_rgb(39, 78, 81)),
+        (&mut v.widgets.open, Color32::from_rgb(35, 57, 71)),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
@@ -28,11 +28,12 @@ pub fn theme(ctx: &egui::Context) {
         state.bg_stroke = Stroke::new(1_f32, EDGE);
         state.fg_stroke.color = Color32::from_rgb(239, 239, 251);
     }
-    v.widgets.active.bg_stroke.color = LILAC;
-    v.widgets.hovered.bg_stroke.color = Color32::from_rgb(125, 117, 174);
+    v.widgets.active.bg_stroke.color = MINT;
+    v.widgets.hovered.bg_stroke.color = Color32::from_rgb(109, 157, 169);
     // eframe receives the Windows theme after creation. Keep text and panels
     // in the same palette even when the system preference changes.
     ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::viewport::SystemTheme::Dark));
     ctx.all_styles_mut(|style| {
         style.visuals = v.clone();
         style.spacing.item_spacing = vec2(9., 9.);
@@ -48,23 +49,49 @@ pub fn icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!(concat!(env!("OUT_DIR"), "/raptor.png"))).expect("packaged desktop icon")
 }
 
-pub fn mark(ui: &mut Ui, size: f32) {
+fn raptor_texture(ui: &Ui) -> egui::TextureHandle {
     let id = egui::Id::new("raptor-mark");
-    let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+    ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
         let image = icon();
         let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba);
         let t = ui.ctx().load_texture("raptor", pixels, Default::default());
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
         t
-    });
-    ui.image((tex.id(), vec2(size, size)));
+    })
+}
+
+pub fn mark(ui: &mut Ui, width: f32) {
+    let tex = raptor_texture(ui);
+    let uv = egui::Rect::from_min_max(egui::pos2(0., 0.22), egui::pos2(1., 0.78));
+    ui.add(egui::Image::new((tex.id(), vec2(width, width * uv.height()))).uv(uv));
+}
+
+pub fn primary(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.into()).strong().color(INK)).fill(MINT)
+}
+
+fn frosted_rail(ui: &Ui) {
+    let rect = ui.max_rect().expand(14.);
+    let glow = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), (rect.top() + 235.).min(rect.bottom())));
+    let base = Color32::from_rgb(15, 27, 39);
+    ui.painter().rect_filled(rect, 0., base);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(glow.left_top(), Color32::from_rgb(32, 73, 83));
+    mesh.colored_vertex(glow.right_top(), Color32::from_rgb(19, 44, 60));
+    mesh.colored_vertex(glow.right_bottom(), base);
+    mesh.colored_vertex(glow.left_bottom(), base);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
+    ui.painter()
+        .line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1_f32, EDGE));
 }
 pub fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1_f32, EDGE))
         .inner_margin(16)
-        .corner_radius(10)
+        .corner_radius(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             body(ui);
@@ -175,14 +202,12 @@ impl Desktop {
         self.traces.show(ui, loading);
     }
     fn navigation(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            mark(ui, 42.);
-            ui.spacing_mut().item_spacing.x = 0.;
-            ui.label(RichText::new("Raptor").strong().size(21.));
-            ui.label(RichText::new("LLM").color(Color32::from_rgb(190, 208, 255)).size(21.));
+        frosted_rail(ui);
+        ui.vertical_centered(|ui| {
+            mark(ui, ui.available_width().min(184.));
+            ui.label(RichText::new("RaptorLLM").strong().size(22.));
         });
-        ui.weak(format!("Local engine  v{}", ocak_engine::release_version()));
-        ui.add_space(5.);
+        ui.add_space(12.);
         let active_downloads = list(&self.queue["downloads"])
             .iter()
             .filter(|j| matches!(txt(&j["state"]), "running" | "queued" | "verifying"))
@@ -206,9 +231,16 @@ impl Desktop {
                     Page::Downloads => active_downloads,
                     _ => 0,
                 };
-                let label = if count > 0 { format!("{name}    {count}") } else { name.to_owned() };
-                let button = egui::Button::selectable(self.page == page, label).corner_radius(10);
-                if ui.add_sized([ui.available_width(), 35.], button).clicked() {
+                let label = if count > 0 {
+                    format!("{name}  ·  {count}")
+                } else {
+                    name.to_owned()
+                };
+                let mut button = egui::Button::selectable(self.page == page, label).corner_radius(8);
+                if self.page == page {
+                    button = button.stroke(Stroke::new(1_f32, Color32::from_rgb(72, 130, 139)));
+                }
+                if ui.add_sized([ui.available_width(), 36.], button).clicked() {
                     self.page = page;
                     if page == Page::Activity {
                         self.get(Job::Traces, "traces");
@@ -219,8 +251,11 @@ impl Desktop {
                 }
             }
         });
-        ui.separator();
-        self.history(ui);
+        if self.page == Page::Chat {
+            ui.add_space(8.);
+            ui.separator();
+            self.history(ui);
+        }
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -270,7 +305,7 @@ impl eframe::App for Desktop {
             egui::SidePanel::left("nav")
                 .exact_width(218.)
                 .resizable(false)
-                .frame(Frame::new().inner_margin(14).fill(PANEL))
+                .frame(Frame::new().inner_margin(14))
                 .show(ctx, |ui| self.navigation(ui));
         }
         egui::CentralPanel::default()
@@ -283,7 +318,7 @@ impl eframe::App for Desktop {
                     ui.heading(NAV.iter().find(|(p, _)| *p == self.page).unwrap().1);
                     let active = &self.status["active"];
                     if !active.is_null() {
-                        let name = format!("●  {}  ·  {}", txt(&active["backend"]), txt(&active["id"]));
+                        let name = format!("{}  ·  {}", txt(&active["backend"]), txt(&active["id"]));
                         if ui
                             .add(egui::Button::new(RichText::new(&name).color(MINT)).truncate())
                             .on_hover_text(format!("Manage loaded model · {name}"))
@@ -315,9 +350,17 @@ impl eframe::App for Desktop {
                 if self.page == Page::Chat {
                     self.conversation(ui);
                 } else {
-                    let ready = ![Job::Chat, Job::Save, Job::Drive, Job::Search, Job::Files, Job::Update, Job::Share]
-                        .into_iter()
-                        .any(|j| self.busy(j));
+                    let ready = ![
+                        Job::Chat,
+                        Job::Save,
+                        Job::Drive,
+                        Job::DriveCheck,
+                        Job::Search,
+                        Job::Update,
+                        Job::Share,
+                    ]
+                    .into_iter()
+                    .any(|j| self.busy(j));
                     egui::ScrollArea::vertical().id_salt(self.page as usize).show(ui, |ui| {
                         ui.add_enabled_ui(ready || self.page == Page::Activity, |ui| match self.page {
                             Page::Library => self.models(ui),
