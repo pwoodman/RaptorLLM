@@ -1,0 +1,3 @@
+[alias]
+ui-build = "build --locked --profile ui -p ocak-cli --bin RaptorLLM"
+ui-test = "test --locked --profile ui -p ocak-cli --bin RaptorLLM"

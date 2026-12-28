@@ -55,3 +55,8 @@ opt-level = 1
 
 [profile.test]
 opt-level = 2
+
+[profile.ui]
+inherits = "dev"
+opt-level = 0
+debug = 0

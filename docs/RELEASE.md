@@ -32,7 +32,7 @@ Commit the review and run `python scripts/release_guard.py` from a clean checkou
 Once the PR is merged, fetch again. From the exact commit at `origin/main`, run the following final check with the intended tag.
 
 ```sh
-python scripts/release_guard.py --tag v1.4.0
+python scripts/release_guard.py --tag v1.5.0
 ```
 
 This command only checks readiness. Creating a tag or publishing requires separate authorization. Use the version in [drive/version.txt](../drive/version.txt). Do not reuse an existing release number or replace a published asset. A squash merge can leave a task tip outside the ancestry of main. Confirm the squash contains the reviewed work before recording that tip or retiring the branch.

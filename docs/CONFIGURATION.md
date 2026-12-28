@@ -4,6 +4,12 @@
 
 Open `RaptorLLM` for the native window. It accepts `--models-dir`, `--extra-models-dir`, `--gpu` and `--max-ctx`. Use [desktop settings](DESKTOP.md) to start an optional guest API.
 
+The desktop requests **250,000 tokens** by default. **Chat → Model settings** and **My models → Context window** share the same saved per-model override. Choose **Default** and save to return to the desktop default or your `--max-ctx` value. The model's training window and available memory can reduce the loaded context. Changing the effective window unloads that model if active.
+
+There is no default reply cap. Native chats use the space remaining after the prompt until the model finishes or you press **Stop**. Enable **Limit reply length** only for a shorter maximum. Sampling, thinking and reply limits apply to the selected model for this app session. System instructions belong to the conversation.
+
+Set **Thinking → On** to reveal the effort slider (Low, Medium or High). Effort is a request to the model, not a token budget. Native Qwen4 (`qwen4exp`) maps these positions to its supported `low`, `high` and `xhigh` values. Models without a reasoning-effort setting may ignore it. **Default** leaves the choice to the model.
+
 ## `raptor-server` options
 
 | Option | Default | Meaning |

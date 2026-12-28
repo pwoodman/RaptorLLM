@@ -20,6 +20,14 @@ On Linux, install the Debian package with apt or the Arch package with pacman as
 
 Use a current Rust toolchain, a native linker and a Vulkan shader compiler on PATH. On Windows, install Visual Studio C++ Build Tools with the matching architecture. On Ubuntu install build-essential and libvulkan-dev. For Ubuntu 22.04 use the pinned glslangValidator setup in the [package workflow](../.github/workflows/packages.yml). On Arch install base-devel, shaderc and vulkan-headers. Only the development and smoke test scripts need Python 3.
 
+### Fast desktop iteration
+
+From the repository root, use `cargo ui-build` to build only the native desktop executable and `cargo ui-test` to run its unit tests. Append a test filter, for example `cargo ui-test chat::tests`, to run just the chat tests. Both commands use the same incremental `ui` profile, so the first build compiles dependencies and shaders but later UI edits reuse them. The executable is `target/ui/RaptorLLM.exe` on Windows or `target/ui/RaptorLLM` on Linux.
+
+This profile skips optimization and debug symbols. Use the release build for model checks, performance measurements and packaging.
+
+### Release build
+
 Run at the repository root with the host toolchain matching the intended package.
 
 ```text
