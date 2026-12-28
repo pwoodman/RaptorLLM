@@ -1,6 +1,10 @@
 # Configuration
 
-## `ocakd` options
+## Desktop
+
+Open `RaptorLLM` for the native window. It accepts `--models-dir`, `--extra-models-dir`, `--gpu` and `--max-ctx`. Use [desktop settings](DESKTOP.md) to start an optional guest API.
+
+## `raptor-server` options
 
 | Option | Default | Meaning |
 | :--- | :--- | :--- |
@@ -14,32 +18,32 @@
 | `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and to the VRAM free at load time. |
 | `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `OCAK_NATIVE_VISION`. |
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
-| `--kv-pages N` | twice the context (`1Ã— + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `ocakd` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
+| `--kv-pages N` | twice the context (`1Ã— + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `raptor-server` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
 | `--api-key KEY` | â€” | Require a full-access key on the main and compatibility ports for `/v1/*` and `/metrics`. Repeat for multiple keys. Also `OCAK_API_KEY`. |
-| `--share-port N` | off | Start a separate chat and inference server on `127.0.0.1:N` for an HTTPS tunnel or proxy. Requires local-only administration. |
+| `--share-port N` | off | Start a separate inference API on `127.0.0.1:N` for an HTTPS tunnel or proxy. Requires local-only administration. |
 | `--share-key KEY` | â€” | Repeat for multiple guest keys, or use `OCAK_SHARE_KEYS` with a comma-separated list. |
 | `--share-open` | off | Allow anyone reaching the guest listener to run inference. We strongly recommend a key online. |
 | `--share-lan` | off | Bind the guest port to all IPv4 interfaces over unencrypted HTTP. |
 
 Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
 
-## `ocak` command line
+## `raptor-cli` command line
 
 | Command | Purpose |
 | :--- | :--- |
-| `ocak hw` | GPU / CPU / Vulkan / HIP telemetry and capabilities |
-| `ocak hw --measure` | Adds copy rates on the selected Vulkan device: host to VRAM and back, VRAM to VRAM, the copy queue at full width and at the narrow width prefill overlap uses. Host-memory reads bound every model that does not fit in VRAM (host layers, expert-cache fills, host-resident experts), so a low host figure explains slow offloaded decode: a PCIe 4.0 x16 card reads ~28 GB/s, 3.0 x16 or 4.0 x8 ~14, a chipset or x4 slot less. Run it with the GPU otherwise idle. RX 6700 XT: 28.3 / 28.2 / 152 / 28.3 / 14.3 GB/s. |
-| `ocak inspect` | List models in the models directory with architecture, size and quant types |
-| `ocak run --model M --prompt P` | Answer one prompt without a server (`--prompt-file FILE`, `-` for stdin, `--no-think`, `--raw`, `--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
-| `ocak bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |
-| `ocak count-test` | Long-context correctness check: continue "Counting: 1, 2, â€¦, N," on every native model |
-| `ocak parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
-| `ocak mtp-test` | Check that a model's MTP draft head agrees with the main model |
-| `ocak asr FILE` | Write down the speech in an audio file with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR: `--model` (default: Qwen3-ASR in the models directory), `--language tr` (Whisper, Cohere Transcribe), `--timestamps` (all but Qwen3-ASR), `--backend cpu` |
-| `ocak top` | Live terminal dashboard of a running `ocakd` (`--addr`, `--api-key`) |
+| `raptor-cli hw` | GPU / CPU / Vulkan / HIP telemetry and capabilities |
+| `raptor-cli hw --measure` | Adds copy rates on the selected Vulkan device: host to VRAM and back, VRAM to VRAM, the copy queue at full width and at the narrow width prefill overlap uses. Host-memory reads bound every model that does not fit in VRAM (host layers, expert-cache fills, host-resident experts), so a low host figure explains slow offloaded decode: a PCIe 4.0 x16 card reads ~28 GB/s, 3.0 x16 or 4.0 x8 ~14, a chipset or x4 slot less. Run it with the GPU otherwise idle. RX 6700 XT: 28.3 / 28.2 / 152 / 28.3 / 14.3 GB/s. |
+| `raptor-cli inspect` | List models in the models directory with architecture, size and quant types |
+| `raptor-cli run --model M --prompt P` | Answer one prompt without a server (`--prompt-file FILE`, `-` for stdin, `--no-think`, `--raw`, `--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
+| `raptor-cli bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |
+| `raptor-cli count-test` | Long-context correctness check: continue "Counting: 1, 2, â€¦, N," on every native model |
+| `raptor-cli parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
+| `raptor-cli mtp-test` | Check that a model's MTP draft head agrees with the main model |
+| `raptor-cli asr FILE` | Write down the speech in an audio file with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR: `--model` (default: Qwen3-ASR in the models directory), `--language tr` (Whisper, Cohere Transcribe), `--timestamps` (all but Qwen3-ASR), `--backend cpu` |
+| `raptor-cli top` | Live terminal dashboard of a running `raptor-server` (`--addr`, `--api-key`) |
 
-`ocak run` puts the prompt in the model's chat format, as `ocakd` does. The answer goes to stdout; the model's reasoning
+`raptor-cli run` puts the prompt in the model's chat format, as `raptor-server` does. The answer goes to stdout; the model's reasoning
 and the speeds go to stderr. `--prompt-file` and `--prompt` together send the file followed by the prompt, and piped input
 is read when neither is given. Without `--max-tokens` it runs until the model is done, and without `--max-ctx` the context
 is 8192 tokens or what a longer prompt needs.
@@ -117,7 +121,7 @@ Estimates stay local to each request and reset across 2,048-token context bands.
 Lookup and Drive can shorten or skip a proposal. Existing eligibility rules for
 images, constraints, other assistants and simultaneous requests still apply.
 
-Check the CLI load message or Studio's Deep Dive for the Qwen4 native policy,
+Check the CLI load message or the desktop Activity page for the Qwen4 native policy,
 draft limit and cache sizes. The depth counts show actual verification steps.
 The limit can change as the device replans memory. Explicit source disables
 and cache overrides still apply.
@@ -145,7 +149,7 @@ and cache overrides still apply.
 | `OCAK_REC_SNAP_MB=N` | Host-memory budget for recurrent-state snapshots used for prefix reuse on hybrid models (default 1536, `0` disables). A 27B DeltaNet model needs ~150 MiB per snapshot. |
 | `OCAK_REC_SNAP_MIN=N` | Shortest prompt (tokens) that gets recurrent-state snapshots (default 1024). Capturing one splits the prefill, which costs an extra pass over the weights (~0.2-0.4 s on a 27B), more than a short prompt is worth. |
 | `OCAK_REC_SNAP_EVERY=N` | Tokens between periodic recurrent-state snapshots during prefill (default 2048, rounded to 16). |
-| `OCAK_N_CPU_MOE=N` | MoE models on Vulkan / HIP (Xing, Inkling, Qwen3 MoE, Gemma 4 MoE): number of layers whose experts stay in host memory. By default derived from the free VRAM at load: as few layers as keep the weights plus a KV / scratch reserve on the device, so a card with room for the whole model keeps none in host memory. When the requested context does not fit next to those, more layers move (at most three quarters of them) and the log says so: a long `--max-ctx` costs some speed instead of being cut short. A set `N` is never changed. Free VRAM comes from amdgpu's sysfs when the selected GPU is AMD on Linux, else from the driver's `VK_EXT_memory_budget` (NVIDIA, Intel, Windows; `ocak hw` shows it; on an integrated GPU capped by the available RAM), else the device-local heap less 768 MiB. The same figure sizes the KV budget, the expert caches, the prefill chunks and the GPU / host layer split of every executor. Only with no figure at all does it fall back to 8 (Xing up to 11 GiB), 12 (Inkling) or 0 (Qwen3 / Gemma 4 MoE), the values for a 12 GB card. Greedy text does not depend on N as long as some layer is in host memory (checked with Qwen3-30B-A3B at N = 20 to 32); a card that holds the whole model (N = 0) may still word an answer to a short prompt differently. An N so large that no layer is resident (40 of 48 on a 12 GB card) loses the device. |
+| `OCAK_N_CPU_MOE=N` | MoE models on Vulkan / HIP (Xing, Inkling, Qwen3 MoE, Gemma 4 MoE): number of layers whose experts stay in host memory. By default derived from the free VRAM at load: as few layers as keep the weights plus a KV / scratch reserve on the device, so a card with room for the whole model keeps none in host memory. When the requested context does not fit next to those, more layers move (at most three quarters of them) and the log says so: a long `--max-ctx` costs some speed instead of being cut short. A set `N` is never changed. Free VRAM comes from amdgpu's sysfs when the selected GPU is AMD on Linux, else from the driver's `VK_EXT_memory_budget` (NVIDIA, Intel, Windows; `raptor-cli hw` shows it; on an integrated GPU capped by the available RAM), else the device-local heap less 768 MiB. The same figure sizes the KV budget, the expert caches, the prefill chunks and the GPU / host layer split of every executor. Only with no figure at all does it fall back to 8 (Xing up to 11 GiB), 12 (Inkling) or 0 (Qwen3 / Gemma 4 MoE), the values for a 12 GB card. Greedy text does not depend on N as long as some layer is in host memory (checked with Qwen3-30B-A3B at N = 20 to 32); a card that holds the whole model (N = 0) may still word an answer to a short prompt differently. An N so large that no layer is resident (40 of 48 on a 12 GB card) loses the device. |
 | `OCAK_DISABLE_MTP=1` | Turn speculative decoding off. |
 | `OCAK_DRAFT_MODEL` | Path of a small GGUF to use as a speculative-decoding draft model for dense (non-hybrid) models. The draft proposes tokens that the target verifies in one batched pass, so output is identical to normal decoding (greedy and seeded-sampled). The draft's vocabulary must be a prefix of the target's (same family, e.g. `gemma-3-1b-it` for `gemma-3-27b-it`); otherwise it is ignored with a message. It loads before the target so it gets its VRAM first. Worth it for models that do not fit in VRAM (PCIe-bound decode): Gemma 3 27B on a 12 GB card went from 2.9 to 4.5 tok/s (+53%) with the 1B draft; for models that fit in VRAM the draft costs about as much as it saves, and MoE models gain nothing when their experts live in host memory (a verify pass touches the experts of every drafted token: Qwen3-30B-A3B with a 1.7B draft accepted 100% of drafts and still ran at 30 tok/s, the same as without). A lone request runs on the single-request path and moves to a batched slot when another one arrives (see `OCAK_HYBRID_SOLO`). |
 | `OCAK_DRAFT_TOKENS` | Tokens drafted per verify step with a draft model (default 5, 1-12). Longer passes stop being free: on the Gemma 3 27B setup 4 and 6 were best and 8 was slower. |
@@ -162,6 +166,7 @@ and cache overrides still apply.
 | `OCAK_PROMPT_LOOKUP=0` | Turn off prompt-lookup speculative decoding, which models without an MTP drafter use by default: tokens that followed an earlier occurrence of the current `[6, 4, 3]`-gram are drafted (`3` tokens on recurrent/hybrid models incl. Nemotron-H Mamba-2, adaptive `3 -> 5 -> 7` tokens on pure-attention Vulkan models) and verified in one batched pass (lossless; backs off while drafts are rejected). Steps are timed: where a verify costs much more than a plain step (MoE models with experts in host memory), only longer matches are drafted. |
 | `OCAK_MTP_DRAFTS=1..3` | Maximum native draft depth (default 2 on Qwen4). The engine may select a shorter prefix or plain decoding. |
 | `RAPTOR_ADAPTIVE=0` | Use the previous acceptance heuristics and the previous default head cache target of 48 slots. Leave unset for automatic selection. |
+| `RAPTOR_RECYCLE_MISS=0` | Disable single-token recycling. Enabled by default or with `1`. During eligible solo greedy lookup a miss may propose one successor after three matching committed observations. The existing cost gate and target verifier still apply. Native MTP, dedicated drafters and ranked lookup take precedence. See [recycling measurements](DECODE-EXPERIMENTS.md#single-token-recycling). |
 | `RAPTOR_FIXED_DEPTH=1..3` | Diagnostic override for greedy solo native text generation, bounded by the reserved verifier and remaining tokens. Bypasses the adaptive cache limit. Leave unset for normal use. |
 | `OCAK_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |
 | `OCAK_SEED=N` | Fixed sampling seed (default: random per request). |
@@ -272,7 +277,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_VK_DELTANET_SG16=1` | Vulkan, for Intel Arc / Xe testing: the DeltaNet kernels (Qwen3.5/3.6/4 linear-attention layers) use 16-lane clusters and are pinned to 16-lane subgroups where the driver allows it. Ocak normally pins Intel to 32 lanes, and SIMD32 may run out of registers in these kernels on Xe. On an Iris Xe a 35-token prompt got 1-8% faster with it (two models, one run each) and decode did not change; more numbers are welcome. Output is the same either way (checked on AMD, where it runs at the native width). |
 | `OCAK_VK_COPY_QUEUE=0` | Vulkan: do not open the second (async compute) queue used for bulk copies alongside the main queue (`OCAK_QWEN4_STAGE_OVERLAP`). Only opened on discrete GPUs (an integrated GPU would copy RAM to RAM). With it, every buffer is shared by both queue families. |
 | `OCAK_COPYQ_GROUPS` | Vulkan copy queue: workgroups of the strided copy shader (default `3`, about 14 GB/s on an RX 6700 XT; `0` uses the driver's copy). At full PCIe speed (8+ workgroups or the driver copy, ~28 GB/s) the host reads slow the main queue's kernels about as much as the overlap saves. |
-| `OCAK_GPU_PROFILE=1` | After `ocak run` / `ocak bench`, print GPU time per kernel (dispatches are serialized while profiling). `=grid` splits it per dispatch shape. |
+| `OCAK_GPU_PROFILE=1` | After `raptor-cli run` / `raptor-cli bench`, print GPU time per kernel (dispatches are serialized while profiling). `=grid` splits it per dispatch shape. |
 | `OCAK_VK_PROF_RECORD=1` | Vulkan decode: every 64 tokens print the CPU time spent recording the command buffer versus submit + GPU + read-back, per token (with the split on, the first part is already running while recording continues). |
 | `OCAK_MTP_PROFILE=1` | Print speculative decoding statistics and timings. |
 | `OCAK_MTP_NOFILL=1` | Experiment: skip refilling the draft head's KV for accepted tokens. |

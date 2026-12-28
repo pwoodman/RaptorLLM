@@ -926,6 +926,7 @@ impl VkContext {
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
                 .map_or(shared_max, |v| v.min(shared_max));
+            let rdna4 = !light && vendor_id == 0x1002 && device_name.contains("RX 90");
             let pipelines = Pipelines::create(
                 &device,
                 use_push_desc,
@@ -938,11 +939,8 @@ impl VkContext {
                 dn16,
                 dn16_pin,
                 row_tiles || cfg!(test),
-                cfg!(test)
-                    || (!light
-                        && vendor_id == 0x1002
-                        && device_name.contains("RX 90")
-                        && !std::env::var("OCAK_VK_SINGLE").is_ok_and(|v| v == "0")),
+                cfg!(test) || (rdna4 && !std::env::var("OCAK_VK_SINGLE").is_ok_and(|v| v == "0")),
+                cfg!(test) || (rdna4 && chosen.info.discrete && int8_dot && std::env::var("OCAK_VK_PAIR").is_ok_and(|v| v == "1")),
                 coop,
                 cache,
             );
@@ -1582,6 +1580,9 @@ impl VkContext {
             mmq_prefill: self.use_mmq_prefill,
             coop: !self.pipelines.coop.is_empty(),
             row_tiles: self.row_tiles,
+            // Keep ordinary unit tests on the original kernels. The parity test opts in explicitly.
+            pair: !cfg!(test) && !self.pipelines.pair.is_empty(),
+            verify: !cfg!(test) && !self.pipelines.verify.is_empty(),
             flash_attn: true,
             attn_softcap: 0.0,
             attn_vis_end: 0,

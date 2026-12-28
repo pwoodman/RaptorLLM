@@ -1,3 +1,5 @@
+> Historical browser-interface notes. Use the [native Rust desktop guide](DESKTOP.md) for current application builds, packages and checks.
+
 # Chat controls verification
 
 The December 26, 2026 Windows build is **RaptorLLM-Chat-Controls-Windows-x64.zip**. The archive includes the server, CLI, offline preview, notices and [feature register](FEATURE-GAPS.md). The package check matched both HTML pages against the executable and verified the ZIP. The test server used a separate base folder and port. No model preferences were written to the regular server.

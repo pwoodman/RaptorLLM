@@ -1,6 +1,6 @@
-# The Ocak server (`ocakd`)
+# RaptorLLM API server
 
-`ocakd` loads GGUF models on demand from a models directory and serves them over HTTP with
+`raptor-server` loads GGUF models on demand from a models directory and serves them over HTTP with
 OpenAI- and Anthropic-compatible APIs. One native model is resident at a time; requests for
 another model unload the current one (or, if it is idle, the power governor already did).
 
@@ -9,7 +9,7 @@ loaded like any other: keep all parts in one folder; the catalog lists the model
 parts as one file. Opening a later part, or a model with a part missing, is refused naming the part.
 
 ```bash
-./target/release/ocakd --models-dir ~/models --port 8090
+./target/release/raptor-server --models-dir ~/models --port 8090
 ```
 
 All options and environment variables are listed in [CONFIGURATION.md](CONFIGURATION.md).
@@ -36,14 +36,13 @@ All options and environment variables are listed in [CONFIGURATION.md](CONFIGURA
 | `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (`tokens` is the text; a scanned PDF's page images are `images`, and `image_tokens` bounds what they cost from above), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
-| `GET` | `/ui` | Web dashboard |
 | `GET` | `/v1/ocak/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
 | `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
-| `GET` | `/v1/ocak/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `ocak chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
+| `GET` | `/v1/ocak/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `raptor-cli chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
 | `GET` | `/v1/ocak/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`) |
 | `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
 | `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.ocak-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
-| `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the web UI to keep chat attachments |
+| `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the desktop to keep chat attachments |
 
 `--compat-port N` serves the same routes on a second port (handy for clients that expect a fixed
 port; Ocak does not implement Ollama's `/api/*` endpoints).
@@ -52,16 +51,16 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
 
 - **OpenAI SDKs, Open WebUI, Continue, aider, …**: base URL `http://127.0.0.1:8090/v1`, any API
   key (or the one set with `--api-key`).
-- **Claude Code, OpenCode, Pi**: `ocak connect claude|opencode|pi` (v0.15.0 and newer) writes their settings from the
+- **Claude Code, OpenCode, Pi**: `raptor-cli connect claude|opencode|pi` (v0.15.0 and newer) writes their settings from the
   running server's models (`--model`, `--addr`, `--api-key`, `--context`, `--global`, `--dry-run`,
-  `--remove`; see `ocak connect --help`). For Claude Code it sets `ANTHROPIC_BASE_URL`,
+  `--remove`; see `raptor-cli connect --help`). For Claude Code it sets `ANTHROPIC_BASE_URL`,
   `ANTHROPIC_AUTH_TOKEN`, the model and its aliases, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (without
   it Claude Code assumes a 1M context for unknown models). By hand:
   ```bash
   ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_AUTH_TOKEN=local \
     CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 claude --model Qwen3.5-4B-Q4_K_M
   ```
-  Claude Code sends long system prompts and many tool definitions, so start `ocakd` with a
+  Claude Code sends long system prompts and many tool definitions, so start `raptor-server` with a
   context large enough for them (`--max-ctx 32768` or more if VRAM allows). If a prompt does
   not fit, `/v1/messages` returns the standard `prompt is too long` error, which makes Claude Code
   compact the conversation.
@@ -157,9 +156,8 @@ and password-protected ones are a 400 saying so. Up to 32 MiB and 2 million char
 uploaded file ids and URLs are refused. A 250-page PDF extracts in under a second; extracted text is cached per file, so
 a conversation that resends it pays once. The document still has to fit the context window.
 
-**Downloading models (web UI Download page).** Search GGUF repositories on Hugging Face, pick a quantization (the
-page marks what fits the GPU and recommends Q4_K_M) and download it, with the repository's vision projector when it has
-one. Files go to `<first models dir>/<owner>_<repo>/` (projectors renamed `mmproj-<model>-<quant>.gguf`), one download at
+**Downloading models in Model Hub.** Search GGUF repositories on Hugging Face, review files and select a quantization.
+For vision, download the corresponding projector separately. Files go to `<first models dir>/<owner>_<repo>/` (projectors renamed `mmproj-<model>-<quant>.gguf`), one download at
 a time, resumable (`.part` files: Cancel then Resume continues where it stopped), checked against the SHA-256 Hugging
 Face publishes, after a free-space check. A finished download rescans the models folders, so the model is in the menu
 without a restart. A split GGUF (`-00001-of-0000N`) is one entry, and all its parts are downloaded. The server contacts huggingface.co
@@ -221,7 +219,7 @@ returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be
 
 ## Security
 
-By default `ocakd` listens on `127.0.0.1` and only accepts requests whose `Host` header is a
+By default `raptor-server` listens on `127.0.0.1` and only accepts requests whose `Host` header is a
 loopback address (protection against DNS rebinding); cross-origin browser requests are refused.
 
 - `--api-key KEY` (or `OCAK_API_KEY`) requires `Authorization: Bearer KEY` or `x-api-key: KEY` on
@@ -231,15 +229,15 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
 
 ### Guest access
 
-Use [online sharing](../README.md#share-chat-and-the-api-online) to expose chat and inference on a separate
+Use [API sharing](../README.md#command-line-and-api) to expose inference on a separate
 port. We strongly recommend an API key and HTTPS when sharing online. With the main server bound to loopback,
-set `OCAK_SHARE_KEYS` to one or more comma-separated keys and run `RaptorLLM --share-port 8091`.
+set `OCAK_SHARE_KEYS` to one or more comma-separated keys and run `raptor-server --share-port 8091`.
 For open access, omit the keys and explicitly pass `--share-open`. To allow direct connections
 over a trusted network, add `--share-lan`.
 
-The guest port serves a public sign-in page at `/`. Guest keys use the same two authentication headers as
+Neither listener serves `/` or `/ui`. A protected guest listener authenticates every request first, returning 401 without a valid key and 404 for an authenticated request to either removed page. Guest keys use the same two authentication headers as
 the main server and authorize model listing, completions, chat, embeddings, audio transcription, Messages
-and token counting. Management, saved conversations, request traces, metrics and Studio are unavailable.
+and token counting. Management, saved conversations, request traces, and metrics are unavailable.
 Configure your proxy to preserve the public Host header and allow long-running requests. Browser requests
 with an Origin must match the guest host and port. All guests share the same inference resources and model
 catalog. For an internet deployment, configure request limits at the proxy.
@@ -259,24 +257,7 @@ To switch to open access, stop the share and explicitly restart it without a key
   The field disappears when the operation ends. Use residency to confirm success.
 - `GET /metrics`: Prometheus counters (requests, generated tokens, prefix-cache hits) and GPU
   gauges.
-- `/ui`: a chat and dashboard page (dark and light themes follow the system setting; chats grouped by day, starter
-  prompts, live GPU state, model load / sleep). The model is picked from the menu in the header (loaded model first, then
-  grouped by family and sorted by size, with a search box for long lists, and an Unload button), which shows each
-  model's state, size and inputs; the audio buttons are disabled for models without audio input. The settings panel
-  (gear button) holds the system prompt, reply length, thinking, the API key, and sampling overrides saved per model
-  (temperature, top-p, top-k, min-p, repeat / presence / frequency penalties, seed); fields left blank are not sent,
-  so the model's preset applies. Audio for Gemma 4: 📎 attaches audio files (anything the browser can
-  decode, including Opus / WebM / M4A, or drop them on the input) and 🎤 records from the microphone (needs localhost or
-  https); clips are converted in the browser to 16 kHz mono WAV and sent as `input_audio` parts. They stay in memory for
-  the page's lifetime and are resent with later turns.
-  Images for vision models: 📎, drop, or paste (screenshots) attaches PNG / JPEG / WebP / GIF / BMP / AVIF; the browser
-  scales each to at most 1568 px on the long side and sends it as a JPEG `image_url` part (transparency becomes
-  white). Models without image input refuse them. Attachments (documents, audio, images) are also uploaded to the
-  server, into `.ocak-attachments/` next to the models, so a chat keeps them across page reloads: the browser saves
-  only names, sizes and ids, and fetches the files again when the chat is opened or sent. Deleting a chat deletes
-  its attachments; the store keeps at most 4 GiB (least recently used go first, and a missing one shows as "no longer
-  on the server").
-- `ocak top --addr 127.0.0.1:8090`: the same telemetry in the terminal as a full-screen dashboard (bars for VRAM, GTT,
+- `raptor-cli top --addr 127.0.0.1:8090`: the same telemetry in the terminal as a full-screen dashboard (bars for VRAM, GTT,
   GPU load and RAM, a GPU-load history, the tokens per second of the last request, the loaded model's backend, KV format
   and allocated context, and every model with whether it is on the GPU, asleep in RAM or only on disk). `NO_COLOR`
   turns colours off; piped output prints plain frames. For an MoE model whose experts partly live in host memory it shows the VRAM expert cache: hit
@@ -291,7 +272,7 @@ The server unloads a model after 15 minutes of inactivity by default, including 
 The timer starts when the model loads and restarts after each reply. Unloading frees GPU memory.
 The next request reloads the model. Switching models or manually unloading can free memory sooner.
 
-Change **Unload idle models after** in **Settings → Runtime settings**. The server saves the value
+Change the idle timeout in **Settings → Runtime**. The server saves the value
 in `.raptorllm-idle-seconds` in the base models folder. A positive `--sleep-idle-seconds` flag
 overrides the saved value at startup.
 
@@ -315,7 +296,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now ocakd.service
 ```
 
-The unit runs `~/.local/bin/ocakd` on port 8090 (plus `--compat-port 11434`) and uses
+The unit runs `~/.local/bin/raptor-server` on port 8090 (plus `--compat-port 11434`) and uses
 `OCAK_MODELS_DIR` / the default models directory; edit its `ExecStart` line for other options.
 
 ## Failure handling
@@ -323,7 +304,7 @@ The unit runs `~/.local/bin/ocakd` on port 8090 (plus `--compat-port 11434`) and
 - **Lost GPU device.** If a request fails with a device-lost error (Vulkan `ERROR_DEVICE_LOST`, HIP
   launch failure / illegal address) after a driver reset, the running requests get the error, the model
   is unloaded and the next request reloads it on a fresh device, instead of every request failing until
-  `ocakd` restarts.
+  `raptor-server` restarts.
 - **Sleep / unload.** Persisting the disk prefix cache (`OCAK_KV_CACHE_FILE`) and releasing the device
   run on a blocking thread, so other requests are served meanwhile; no model loads until the old one has
   released its VRAM.
@@ -339,11 +320,11 @@ The unit runs `~/.local/bin/ocakd` on port 8090 (plus `--compat-port 11434`) and
 
 Use the exact ID from the current model list for load, sleep, context, Drive and delete operations. Models with colliding names receive a path-derived suffix. The base model folder remembers collisions in `.raptor-model-ids.json` so that removing one folder does not silently redirect a saved selection. A previously ambiguous name should be reselected. The server does not copy preferences to both files.
 
-Local status includes each model's revision and number of parts. Studio sends the selected revision in a quoted `If-Match` header on deletion. A stale selection or an ambiguous delete returns HTTP 409. Refresh the list before retrying. The revision is a cache invalidation key based on file metadata across all shards. Use a verified digest for content integrity.
+Local status includes each model's revision and number of parts. The desktop sends the selected revision in a quoted `If-Match` header on deletion. A stale selection or an ambiguous delete returns HTTP 409. Refresh the list before retrying. The revision is a cache invalidation key based on file metadata across all shards. Use a verified digest for content integrity.
 
 Native prompts that opt into protection are counted using the loaded tokenizer. Anthropic Messages also fails closed if counting fails. Legacy OpenAI callers allowing trimming can read `timings.dropped_tokens` or `usage.prompt_tokens_details.dropped_tokens` when usage is requested. This counts input removed at prompt preparation. It excludes later context shifts.
 
-Studio keeps a server revision per conversation. A PUT includes the current revision and the same ID as the route. On conflict, refresh before editing again. The server replaces a deleted or expired chat with a small deletion marker containing ID, revision and deletion state only. Devices apply these markers before uploading offline work. The 200-chat limit counts only live conversations. Deletion markers persist to prevent restoration by an old browser.
+The desktop keeps a server revision per conversation. A PUT includes the current revision and the same ID as the route. On conflict, refresh before editing again. The server replaces a deleted or expired chat with a small deletion marker containing ID, revision and deletion state only. Devices apply these markers before uploading offline work. The 200-chat limit counts only live conversations. Deletion markers persist to prevent restoration by a stale client.
 
 Model downloads reserve destination space for remaining staged bytes and a 1 GiB margin. Nested remote folders have distinct local names. Completed files retain their original names until the entire job verifies. An interrupted replacement can leave resumable partial files. A synced journal records the replacement plan before any renames. Publication hides the old first shard first and exposes its replacement last. Startup and download retries roll back an unfinished plan under a directory lock. Conflicting files stop recovery and produce a warning. Keep the journal, partial files and backups until resolved. A crash after journal removal may leave spare backups. This protects against process interruption and assumes a working filesystem.
 

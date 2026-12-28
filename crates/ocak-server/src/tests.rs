@@ -197,9 +197,9 @@ async fn end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep() {
     assert!(models["data"].as_array().unwrap().len() >= 2);
     // `ocak.max_ctx` is the served context of the resident model (null for the others).
     assert!(models["data"][0]["ocak"].get("max_ctx").is_some());
-    let (st_ui, ui_html) = call(&app, "GET", "/ui", None).await;
-    assert_eq!(st_ui, StatusCode::OK);
-    assert!(ui_html.contains("Message RaptorLLM") && ui_html.contains("/v1/chat/completions"));
+    for path in ["/", "/ui"] {
+        assert_eq!(call(&app, "GET", path, None).await.0, StatusCode::NOT_FOUND);
+    }
 
     // 2. Turn 1: OpenAI chat completion
     let sys_msg = "You are a helpful, concise computer architecture assistant answering questions accurately in English.";

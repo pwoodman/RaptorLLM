@@ -2,6 +2,8 @@
 
 ## Working agreement
 
+Review the relevant [feature map](docs/FEATURE-MAP.md) entries before editing. Update affected tasks, entry points and checks in the same PR.
+
 Persist through implementation and verification. If blocked, finish independent work and report the concrete blocker, completed work, and remaining checks. Preserve the user's files, settings, models, and concurrent work.
 
 ## Approved local models
@@ -30,33 +32,24 @@ If a file is missing or wrong, skip that model, report it, and continue other ch
 3. A new worktree contains committed files only. Check that it has this guide and the intended engine, frontend, and packaging sources. If needed, carry over just the required uncommitted inputs into the isolated tree. Keep a record of those inputs and exclude unrelated changes from the patch. Never reset, stash, clean, or switch another task's checkout.
 4. Keep build outputs, test state, logs, ports, and packages separate per worktree. Serialize GPU runs across worktrees. Stage only intended files. Keep weights, personal paths, credentials, caches, and local binaries out of Git.
 
-## Keep CLI and Windows desktop together
+## Native desktop standard
 
-For engine, inference, shader, server, frontend, or packaging changes, build and verify both `raptor-cli.exe` and `RaptorLLM.exe` from the same tested source and lockfile. The desktop executable embeds Model Hub and Studio. Rebuild the frontend before compiling the desktop executable.
+RaptorLLM is a Rust desktop application. Keep all product UI, installer, updater and packaging logic in Rust. Use the in-process engine with no browser launch, WebView, HTML assets, Node or required listener. Keep the separate raptor-server API and raptor-cli working. Preserve the model directory, user settings and chat history. Keep GPU kernels in their shader languages and development-only utilities separate from shipped code.
 
-Run from the worktree root in PowerShell with the Vulkan shader compiler on PATH. Use the worktree's own `target` directory. Install frontend dependencies with `npm.cmd --prefix frontend ci` on a fresh checkout or after lockfile changes.
-
-```powershell
-npm.cmd --prefix frontend test
-npm.cmd --prefix frontend run build
-cargo build --locked --release -p ocak-cli --bin RaptorLLM --bin raptor-cli
-python ci/third_party_licenses.py target/THIRD-PARTY-LICENSES.txt
-python ci/package_windows.py --build target/release --output target/RaptorLLM-Windows-x64.zip
-```
-
-- Stop on build errors. Check the package inputs in `ci/package_windows.py`. Preserve the embedded-page checks, bundled assets, notices, and launchers. Keep release versions, installer and updater metadata consistent when changing releases.
-- Extract the ZIP into a fresh directory. Verify both binaries against the release build. Check the CLI's `hw` output and start the packaged app on a free loopback port with isolated settings and model folders. Verify `/health`, `/`, `/ui`, and `/v1/ocak/status`. Exercise both approved models one at a time through CLI generation and desktop chat. Check the actual backend, response, and unload.
-- For a requested local update, back up existing artifacts and refresh the release binaries, portable ZIP, and extracted launch folder together. Confirm the executable users launch matches the tested build. Preserve models and settings. Avoid overwriting another task's newer build. State precisely which artifacts were updated.
+Build desktop, CLI, API and packaging tools together from one lockfile. Follow [docs/DESKTOP.md](docs/DESKTOP.md) for native Windows 11 x64 and ARM64, Ubuntu and Arch x86-64 packages. Verify executable architectures, assets, notices, CLI hardware output, the actual window, API health, status and absence of HTML routes. Run both approved models one at a time through CLI and desktop generation. Verify backend, response and unload. Distinguish cross-builds from native execution. Back up installed software before any requested local replacement.
 
 ## Performance and quality
 
+- Before repeating a decode experiment, check [the experiment log](docs/DECODE-EXPERIMENTS.md). Record the control, changed variable, evidence, decision and conditions for revisiting it, including negative results. Use a shared local `--history` JSONL file for paired CLI studies and `--repeat-reason` for intentional replications. Keep raw reports outside Git.
 - Preserve weight quantization, routing quality and cache precision. Prefer a compact, quality-tested KV cache. Keep a fully fitting model on the GPU. For overflow, account for live VRAM, KV, scratch and verification buffers. Distinguish GPU reads from system RAM from CPU computation. Measure placement changes on the actual hardware.
 - Compare baseline and candidate release builds on an otherwise idle GPU. Use `scripts/gpu_bench.py` with `--candidate-cli`, `--workloads audit code`, `--ctx 16384`, `--tokens 96`, and separate output files per model. Require native MTP for Qwen when testing defaults. Record hardware, driver, settings, hashes, placement, token counts, cache hits, and output agreement.
 - Report fresh single-request input and output tokens/s separately for both models. Keep startup, cached prompts, high-overlap edits, and aggregate throughput separate. The 2× goal requires both phases on both models in both run orders. Use `--require-double` to verify that claim. Report regressions and failed goals honestly. Check prior evidence in `docs/GPU-TESTING.md`, `docs/RDNA4-PLACEMENT.md`, and `docs/KV-COMPARISON.md`.
 
 ## Before a pull request
 
-- Test the final diff before opening or updating a PR. Follow the current `.github/workflows/ci.yml` and `CONTRIBUTING.md` for formatting, Clippy, feature checks, unit tests, and frontend checks. Run relevant regressions after fixes. For documentation-only changes, verify commands, paths, links, and whitespace.
+- Use the [release checklist](docs/RELEASE.md). Include all required sources and tests in the PR. When work remains local, name its branch and outstanding files in the handoff. Never describe a local package or unmerged PR as shipped.
+- Before tagging, fetch origin, review `python scripts/release_guard.py --inventory` on each development machine and check every pending task against the candidate. Record the decision and evidence in the release manifest. Run the guard on the clean merged checkout. Never copy fingerprints forward without reviewing the changes.
+- Test the final diff before opening or updating a PR. Follow the current `.github/workflows/ci.yml` and `CONTRIBUTING.md` for formatting, Clippy, feature checks, unit tests, and native desktop checks. Run relevant regressions after fixes. For documentation-only changes, verify commands, paths, links, and whitespace.
 - For inference changes, run the engine and Vulkan release tests serially with `cargo test --locked --release -p ocak-engine --lib -- --test-threads=1` and the same command for `ocak-vk`. Run applicable server tests, both real-model checks above, and `python -m unittest scripts.test_gpu_bench scripts.test_tune_placement` for benchmark changes. Inspect ignored tests before enabling any that require weights.
 - Review the complete branch diff against the verified base, run `git diff --check` and `git diff --cached --check`, and check for unrelated files. Summarize user-visible changes, tests and results, performance evidence when applicable, risks, and any skipped checks. Fix failures before marking ready. Never claim unrun checks passed.
 - Keep commits and PRs focused. Push, open a PR, merge, tag, or publish a release only when authorized. Verify required CI results before merging.

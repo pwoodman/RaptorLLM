@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RaptorLLM
+Comment=Run local GGUF models and chat offline
+Exec=RaptorLLM
+Icon=raptorllm
+Terminal=false
+Categories=Utility;
+StartupWMClass=raptorllm

@@ -1,12 +1,41 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 if __package__:
+    from . import tune_placement as tune
     from .tune_placement import candidates, choose
 else:
+    import tune_placement as tune
     from tune_placement import candidates, choose
 
 
 class PlacementTest(unittest.TestCase):
+    def test_calibration_excludes_concurrent_runs_and_overrides(self):
+        def fake(cmd, env, **kwargs):
+            self.assertFalse(any(k.upper().startswith(("OCAK_", "RAPTOR_")) for k in env))
+            with self.assertRaises(OSError), tune.bench_control.reservation():
+                self.fail("calibration released the GPU reservation early")
+            if cmd[-1] == "hw":
+                return subprocess.CompletedProcess(cmd, 0, b"[0] GPU (discrete, subgroup=32) *", b"")
+            log = b"Loaded test on Vulkan in 100 ms\nprompt: 30 tok (cache=0) 120 tok/s | decode: 96 tok 30 tok/s"
+            return subprocess.CompletedProcess(cmd, 0, b"test", log)
+
+        with tempfile.TemporaryDirectory() as d:
+            args = ["tune", "--cli", __file__, "--model", __file__, "--gpu", "GPU",
+                    "--out", str(Path(d) / "result.json")]
+            with (patch.object(sys, "argv", args), patch.dict(os.environ, OCAK_MTP_FROM="stale", RAPTOR_DRAFT="on"),
+                  patch.object(tempfile, "gettempdir", return_value=d), patch.object(subprocess, "run", fake),
+                  patch("sys.stdout")):
+                tune.main()
+                self.assertTrue(Path(args[-1]).is_file())
+                with tune.bench_control.reservation():
+                    pass
+
     def test_no_forced_cpu_without_spill(self):
         for layout in ({}, {"dense_spill": False}, {"host_layers": 0, "cpu_layers": 0}):
             self.assertEqual(candidates(layout), {})
@@ -14,8 +43,22 @@ class PlacementTest(unittest.TestCase):
         self.assertIn("cpu_overflow", candidates({"host_layers": 10, "cpu_layers": 0}))
         partial = dict(host_layers=15, cpu_layers=0, host_mib=6240, vram_layers=25, slots=31)
         self.assertNotIn("more_cache", candidates(dict(partial, host_budget_mib=6500)))
-        plans = candidates(dict(partial, host_budget_mib=14500))
+        self.assertNotIn("balance", candidates(partial))
+        plans = candidates(dict(partial, host_budget_mib=14500), balance=True)
+        self.assertEqual(plans["balance"], {"RAPTOR_CACHE_BALANCE": "1"})
+        self.assertNotIn("balance", candidates(dict(partial, cpu_layers=2), balance=True))
         self.assertEqual(plans["more_cache"], {"OCAK_QWEN4_GTT_EXPERTS_MB": "7072"})
+
+    def test_balance_needs_an_observed_placement_change(self):
+        rows = [dict(work="code", policy=policy, cached=0, sha256="ok", input_tokens=10,
+                     output_tokens=96, prefill=rate, decode=rate, host_layers=15, slots=34, cpu_layers=0)
+                for policy, rate in [("auto", 10), ("balance", 12)] for _ in range(2)]
+        self.assertEqual(choose(rows, ["code"], 2)[0], "auto")
+        for entry in rows[2:]:
+            entry.update(host_layers=16, slots=46)
+        self.assertEqual(choose(rows, ["code"], 2)[0], "balance")
+        rows[-1]["slots"] = 34
+        self.assertEqual(choose(rows, ["code"], 2)[0], "auto")
 
     def test_recommendation_needs_all_samples_and_identical_text(self):
         workloads = ["code", "audit"]

@@ -309,6 +309,8 @@ pub struct Decision {
     pub(super) reason: &'static str,
     source: &'static str,
     pub(super) requested: usize,
+    /// A recency miss produced a candidate, possibly declined by the cost gate.
+    pub(super) recycled: bool,
     proposed: usize,
     verified: usize,
     accepted: usize,

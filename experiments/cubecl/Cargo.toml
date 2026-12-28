@@ -1,0 +1,12 @@
+[package]
+name = "raptor-cubecl-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cubecl = { version = "=0.11.4", features = ["vulkan"] }
+bytemuck = "1"
+ocak-vk = { path = "../../crates/ocak-vk" }

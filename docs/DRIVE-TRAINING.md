@@ -4,7 +4,7 @@ This local experiment uses the target GGUF to produce its own training and devel
 
 ## Run the workflow
 
-Start in the repository root on Windows with Vulkan, the shader compiler on PATH and an idle GPU. Use a fresh worktree-local output directory. Build the frontend and both applications according to the project guide. The additional build target is the training example.
+Start in the repository root on Windows with Vulkan, the shader compiler on PATH and an idle GPU. Use a fresh worktree-local output directory. Build the desktop, CLI and server together using the [native build guide](DESKTOP.md). The additional build target is the training example.
 
 ```powershell
 cargo build --locked --release -p ocak-cli --example drive_train

@@ -5,20 +5,20 @@ Raptor Drive proposes short continuations of code using token sequences from a c
 ## Choose a drafter
 
 1. Open **My models** and add the folder containing the GGUF. You can also download a model in Model Hub.
-2. Expand **Raptor Drive** directly on the model card. The version beside the name is the runtime shipped with the engine. The compatibility check reads GGUF metadata and the tokenizer without loading the GPU weights.
-3. Choose an option below. Downloading or changing a setting unloads that target if active. The next load applies the saved choice. This replaces the previous saved pack for this model.
-4. Open Chat and load the model. To test coding, set Thinking to Off and temperature to zero. Ask for a complete edited file or code with recurring patterns. Expand Raptor Drive on that model to check proposed and accepted token counts since load.
+2. Expand **Raptor Drive** on the model card to see compatibility and the current mode. The version shown is the runtime shipped with the engine. The check reads GGUF metadata and the tokenizer without loading the GPU weights.
+3. Choose an option below. The confirmation shows whether the change will unload the active model or replace its saved pack. The saved choice applies the next time the model loads.
+4. Select **Chat with this model**. To test coding, set Thinking to Off and temperature to zero. Ask for a complete edited file or code with recurring patterns. Open **Performance** and inspect the request history to check draft counts.
 
-The model card, server log and `raptor-cli run` show the Drive runtime release. For loaded rules that match a published pack in the bundled catalog, they also show **pack vX.Y.Z**. This is separate from the pack file format. A custom build may have no published version. Use **Check GitHub** to identify newer downloads by their SHA-256.
+The model card, server log and `raptor-cli run` show the Drive runtime release. For loaded rules that match a published pack in the bundled catalog, they also show **pack vX.Y.Z**. This is separate from the pack file format. A custom build may have no published version. Use **Check for compatible packs** to find published versions for your model.
 
 | Option | Behavior |
 | --- | --- |
 | Automatic | Build in memory from the bundled corpus on load, even offline. |
-| Build locally | Fit a token n-gram model with the selected tokenizer. Optionally paste extra code, one example per line, up to 4,096 bytes per line and 64 KiB total. A CPU performs this step. |
-| Check GitHub | List compatible versions from the [catalog](https://github.com/pwoodman/RaptorLLM/tree/main/drive). See measured output rates and test details before choosing. Checking leaves your model loaded and saved pack unchanged. |
-| Download a version | Fetch the selected GitHub release asset. Verify size, SHA-256, format, target fingerprint, token IDs and rule count before saving. Select an older version here to roll back. |
-| Restore automatic | Remove this model's saved override. |
-| Turn off | Disable Raptor Drive for this target. The engine's original MTP and prompt lookup settings still apply. |
+| Build Drive pack | Fit a token n-gram model with the selected tokenizer. Optionally paste extra code, one example per line, up to 4,096 bytes per line and 64 KiB total. A CPU performs this step. |
+| Check for compatible packs | List compatible versions from the [catalog](https://github.com/pwoodman/RaptorLLM/tree/main/drive). You can check while the model is loaded. |
+| Download Drive pack | Fetch the selected GitHub release asset. Verify size, SHA-256, format, target fingerprint, token IDs and rule count before saving. Select an older version here to roll back. |
+| Use automatic mode | Remove this model's saved override. |
+| Turn off Raptor Drive | Disable Raptor Drive for this target. The engine's original MTP and prompt lookup settings still apply. |
 
 The initial packs cover **Muse Glimmer 1.5 30B** (dense) and **Qwen4 35B A3B** (MoE). They contain prediction tables learned from 60 small, original coding templates with identifier variations. They contain no third-party GGUF weights. The training step counts next-token frequencies over variable-length contexts. It does not fine-tune neural weights. A single template per coding profile provides limited coverage. For specialization add representative patterns from your own code. Avoid confidential fragments. The trainer can preserve subsequences as token IDs. Saved packs reside under `.raptor-drive` in the base models folder. A model identifier determines the saved filename. An incompatible pack falls back to automatic mode.
 
@@ -32,7 +32,7 @@ Dense prediction requires at least three context tokens. MoE uses five and appli
 
 ## Packaging and updates
 
-The setup EXE installs under the current user's LocalAppData Programs folder. Start contains **RaptorLLM** and **Update RaptorLLM**. Close both binaries before updating. A portable user can run **Update RaptorLLM.cmd** in the extracted directory. Run `powershell -NoProfile -File .\update.ps1 -CheckOnly` for a read-only check. The updater uses the stable release version, exact ZIP name, size and SHA-256 supplied by GitHub. It refuses downgrades and malformed downloads. It relies on the security of the publishing account and HTTPS. Windows binaries are unsigned. Never expose the administrative port to the internet.
+For the first upgrade from the browser edition, run the native setup EXE directly. It installs under the current user's LocalAppData Programs folder. Close the desktop, CLI and server before updating. Choose **Update RaptorLLM** from Start or run `raptor-update.exe` in a portable installation. The updater checks the stable release version, architecture, installer size and SHA-256 supplied by GitHub. Windows binaries are unsigned. Keep the administration port on loopback.
 
 Engine releases use v-prefixed tags. Drafter releases have separate tags and never require a Windows installer rebuild for a compatible pack. Use [the maintainer guide](https://github.com/pwoodman/RaptorLLM/blob/main/docs/DRAFTER-RELEASES.md) to add a version or reproduce a benchmark.
 

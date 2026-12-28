@@ -1,0 +1,432 @@
+{
+  "models": [
+    {
+      "name": "Qwen4",
+      "author": "Alibaba",
+      "icon": "qwen",
+      "params": 35,
+      "description": "Long documents, code, and visual reasoning with 3B active parameters.",
+      "tasks": [
+        "Coding",
+        "Reasoning",
+        "General",
+        "Vision"
+      ],
+      "quant": "UD-IQ4_XS",
+      "size": 32036540704,
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "file": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "created": "2026-12-03",
+      "downloads": 44439967
+    },
+    {
+      "name": "Muse Glimmer 1.5",
+      "author": "Meta",
+      "icon": "meta",
+      "params": 30,
+      "description": "Analyze images, reason through problems, and call tools.",
+      "tasks": [
+        "Vision",
+        "Reasoning",
+        "General"
+      ],
+      "quant": "Q4_K",
+      "size": 15686273440,
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "file": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "created": "2026-12-10",
+      "downloads": 1743989
+    },
+    {
+      "name": "Cascade 3",
+      "author": "NVIDIA",
+      "icon": "nvidia",
+      "params": 30,
+      "description": "A hybrid expert model for multi-step tasks and tool use.",
+      "tasks": [
+        "Reasoning",
+        "Coding",
+        "General"
+      ],
+      "quant": "Q4_K_M",
+      "size": 24725747968,
+      "repo": "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "file": "Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf",
+      "created": "2026-12-21",
+      "downloads": 88660
+    },
+    {
+      "name": "Gemma 4",
+      "author": "Google",
+      "icon": "gemma",
+      "params": 12,
+      "description": "Interpret photos, documents, and audio with a matching projector.",
+      "tasks": [
+        "Vision",
+        "General",
+        "Reasoning"
+      ],
+      "quant": "Q4_K_M",
+      "size": 7121861440,
+      "repo": "unsloth/gemma-4-12b-it-GGUF",
+      "file": "gemma-4-12b-it-Q4_K_M.gguf",
+      "created": "2026-05-29",
+      "downloads": 2444582
+    },
+    {
+      "name": "NemoChonk Nano",
+      "author": "Mistral AI",
+      "icon": "mistral",
+      "params": 95,
+      "description": "A large preview model for complex prompts and coding tasks.",
+      "tasks": [
+        "Coding",
+        "Reasoning",
+        "General"
+      ],
+      "quant": "UD-IQ2_XXS",
+      "size": 26760020512,
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "file": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+      "created": "2026-12-18",
+      "downloads": 3248624
+    },
+    {
+      "name": "LFM3",
+      "author": "Liquid AI",
+      "icon": "liquid",
+      "params": 1.7,
+      "description": "Lightweight local chat for machines with limited memory.",
+      "tasks": [
+        "General"
+      ],
+      "quant": "Q4_K_M",
+      "size": 1099627808,
+      "repo": "LiquidAI/LFM3-1.7B-GGUF",
+      "file": "LFM3-1.7B-Q4_K_M.gguf",
+      "created": "2026-10-24",
+      "downloads": 476536
+    },
+    {
+      "name": "Qwen3.8",
+      "author": "Alibaba",
+      "icon": "qwen",
+      "params": 27,
+      "description": "Code generation and extended reasoning with a dense model.",
+      "tasks": [
+        "Coding",
+        "Reasoning",
+        "General"
+      ],
+      "quant": "UD-Q4_K_M",
+      "size": 16564259744,
+      "repo": "unsloth/Qwen3.8-27B-GGUF",
+      "file": "Qwen3.8-27B-UD-Q4_K_M.gguf",
+      "created": "2026-08-13",
+      "downloads": 8276511
+    },
+    {
+      "name": "Dory 2.0",
+      "author": "NVIDIA",
+      "icon": "nvidia",
+      "params": 4,
+      "description": "A compact looped architecture for instructions and tool use.",
+      "tasks": [
+        "General",
+        "Reasoning"
+      ],
+      "quant": "BF16",
+      "size": 8243634912,
+      "repo": "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+      "file": "NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf",
+      "created": "2026-12-22",
+      "downloads": 58433
+    },
+    {
+      "name": "MiniCPM5",
+      "author": "OpenBMB",
+      "icon": "cpm",
+      "params": 15,
+      "description": "An efficient expert model for structured responses and tools.",
+      "tasks": [
+        "General",
+        "Coding",
+        "Reasoning"
+      ],
+      "quant": "Q4_K_M",
+      "size": 9115883936,
+      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "file": "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+      "created": "2026-11-18",
+      "downloads": 435347
+    },
+    {
+      "name": "Gemma 4 A4B",
+      "author": "Google",
+      "icon": "gemma",
+      "params": 26,
+      "description": "Read and reason about images with four billion active parameters.",
+      "tasks": [
+        "Vision",
+        "General",
+        "Reasoning",
+        "Coding"
+      ],
+      "quant": "UD-Q4_K_M",
+      "size": 16947541728,
+      "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+      "file": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+      "created": "2026-04-01",
+      "downloads": 4843525
+    },
+    {
+      "name": "Gemma 4",
+      "author": "Google",
+      "icon": "gemma",
+      "params": 31,
+      "description": "A dense model for multilingual tasks, code, and image analysis.",
+      "tasks": [
+        "Vision",
+        "Coding",
+        "Reasoning",
+        "General"
+      ],
+      "quant": "Q4_K_M",
+      "size": 18323733440,
+      "repo": "unsloth/gemma-4-31B-it-GGUF",
+      "file": "gemma-4-31B-it-Q4_K_M.gguf",
+      "created": "2026-04-01",
+      "downloads": 1124380
+    },
+    {
+      "name": "Gemma 4",
+      "author": "Google",
+      "icon": "gemma",
+      "params": "E2",
+      "description": "Compact multimodal chat with image and audio support.",
+      "tasks": [
+        "Vision",
+        "General"
+      ],
+      "quant": "Q4_K_M",
+      "size": 3106738272,
+      "repo": "unsloth/gemma-4-E2B-it-GGUF",
+      "file": "gemma-4-E2B-it-Q4_K_M.gguf",
+      "created": "2026-04-01",
+      "downloads": 1427904
+    },
+    {
+      "name": "Gemma 4",
+      "author": "Google",
+      "icon": "gemma",
+      "params": "E4",
+      "description": "Read screenshots and summarize recordings on smaller machines.",
+      "tasks": [
+        "Vision",
+        "General"
+      ],
+      "quant": "Q4_K_M",
+      "size": 4977171584,
+      "repo": "unsloth/gemma-4-E4B-it-GGUF",
+      "file": "gemma-4-E4B-it-Q4_K_M.gguf",
+      "created": "2026-04-01",
+      "downloads": 1239544
+    },
+    {
+      "name": "Gemma 4 A4B QAT",
+      "author": "Google",
+      "icon": "gemma",
+      "params": 26,
+      "description": "Quantization-aware training for a smaller vision and text download.",
+      "tasks": [
+        "Vision",
+        "General"
+      ],
+      "quant": "UD-Q4_K_XL",
+      "size": 14249047104,
+      "repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+      "file": "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+      "created": "2026-06-05",
+      "downloads": 320267
+    },
+    {
+      "name": "Gemma 4 QAT",
+      "author": "Google",
+      "icon": "gemma",
+      "params": 12,
+      "description": "A quantization-aware variant for visual questions and documents.",
+      "tasks": [
+        "Vision",
+        "General"
+      ],
+      "quant": "UD-Q4_K_XL",
+      "size": 6716356800,
+      "repo": "unsloth/gemma-4-12b-it-qat-GGUF",
+      "file": "gemma-4-12B-it-qat-UD-Q4_K_XL.gguf",
+      "created": "2026-06-05",
+      "downloads": 207186
+    },
+    {
+      "name": "Qwen3 VL",
+      "author": "Alibaba",
+      "icon": "qwen",
+      "params": 8,
+      "description": "Extract text and answer questions about charts and screenshots.",
+      "tasks": [
+        "Vision"
+      ],
+      "quant": "Q4_K_M",
+      "size": 5027785568,
+      "repo": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+      "file": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+      "created": "2025-10-30",
+      "downloads": 405065
+    },
+    {
+      "name": "GLM-4.7 Flash",
+      "author": "Z.ai",
+      "icon": "zai",
+      "params": 30,
+      "description": "Multi-step reasoning, code editing, and structured tool calls.",
+      "tasks": [
+        "Coding",
+        "Reasoning"
+      ],
+      "quant": "Q4_K_M",
+      "size": 18312339808,
+      "repo": "unsloth/GLM-4.7-Flash-GGUF",
+      "file": "GLM-4.7-Flash-Q4_K_M.gguf",
+      "created": "2026-01-20",
+      "downloads": 315266
+    },
+    {
+      "name": "Devstral Small 2",
+      "author": "Mistral AI",
+      "icon": "mistral",
+      "params": 24,
+      "description": "A software engineering specialist for repository-wide changes.",
+      "tasks": [
+        "Coding"
+      ],
+      "quant": "Q4_K_M",
+      "size": 14334446752,
+      "repo": "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
+      "file": "Devstral-Small-2-24B-Instruct-2512-Q4_K_M.gguf",
+      "created": "2025-12-10",
+      "downloads": 185031
+    },
+    {
+      "name": "Qwen3.5 A3B",
+      "author": "Alibaba",
+      "icon": "qwen",
+      "params": 35,
+      "description": "An expert model for coding, multi-step plans, and tool calls.",
+      "tasks": [
+        "Coding",
+        "Reasoning"
+      ],
+      "quant": "Q4_K_M",
+      "size": 22016023168,
+      "repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
+      "file": "Qwen3.5-35B-A3B-Q4_K_M.gguf",
+      "created": "2026-02-24",
+      "downloads": 582546
+    },
+    {
+      "name": "MiniCPM5",
+      "author": "OpenBMB",
+      "icon": "cpm",
+      "params": 2,
+      "description": "A small dense model for quick local writing and chat.",
+      "tasks": [
+        "General"
+      ],
+      "quant": "Q4_K_M",
+      "size": 1561318368,
+      "repo": "openbmb/MiniCPM5-2B-GGUF",
+      "file": "MiniCPM5-2B-Q4_K_M.gguf",
+      "created": "2026-09-05",
+      "downloads": 705087
+    },
+    {
+      "name": "Qwen3.5",
+      "author": "Alibaba",
+      "icon": "qwen",
+      "params": 9,
+      "description": "Code review, debugging, and instruction following on one device.",
+      "tasks": [
+        "Coding",
+        "General",
+        "Reasoning"
+      ],
+      "quant": "Q4_K_M",
+      "size": 5680522464,
+      "repo": "unsloth/Qwen3.5-9B-GGUF",
+      "file": "Qwen3.5-9B-Q4_K_M.gguf",
+      "created": "2026-02-28",
+      "downloads": 3923182
+    }
+  ],
+  "picks": {
+    "Top 10": [
+      "unsloth/Qwen4-35B-A3B-GGUF",
+      "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "unsloth/gemma-4-12b-it-GGUF",
+      "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "LiquidAI/LFM3-1.7B-GGUF",
+      "unsloth/Qwen3.8-27B-GGUF",
+      "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+      "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "unsloth/gemma-4-26B-A4B-it-GGUF"
+    ],
+    "General": [
+      "unsloth/Qwen4-35B-A3B-GGUF",
+      "unsloth/gemma-4-12b-it-GGUF",
+      "LiquidAI/LFM3-1.7B-GGUF",
+      "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+      "unsloth/gemma-4-26B-A4B-it-GGUF",
+      "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "openbmb/MiniCPM5-2B-GGUF",
+      "unsloth/gemma-4-E4B-it-GGUF"
+    ],
+    "Coding": [
+      "unsloth/Qwen4-35B-A3B-GGUF",
+      "unsloth/Qwen3.8-27B-GGUF",
+      "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
+      "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "unsloth/GLM-4.7-Flash-GGUF",
+      "unsloth/Qwen3.5-35B-A3B-GGUF",
+      "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "unsloth/gemma-4-31B-it-GGUF",
+      "unsloth/Qwen3.5-9B-GGUF"
+    ],
+    "Reasoning": [
+      "unsloth/Qwen4-35B-A3B-GGUF",
+      "bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "unsloth/Qwen3.8-27B-GGUF",
+      "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "unsloth/gemma-4-26B-A4B-it-GGUF",
+      "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF",
+      "unsloth/GLM-4.7-Flash-GGUF",
+      "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "unsloth/gemma-4-12b-it-GGUF"
+    ],
+    "Vision": [
+      "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "unsloth/Qwen4-35B-A3B-GGUF",
+      "unsloth/gemma-4-12b-it-GGUF",
+      "unsloth/gemma-4-26B-A4B-it-GGUF",
+      "unsloth/gemma-4-E4B-it-GGUF",
+      "unsloth/gemma-4-31B-it-GGUF",
+      "unsloth/gemma-4-E2B-it-GGUF",
+      "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
+      "unsloth/gemma-4-12b-it-qat-GGUF",
+      "unsloth/Qwen3-VL-8B-Instruct-GGUF"
+    ]
+  }
+}

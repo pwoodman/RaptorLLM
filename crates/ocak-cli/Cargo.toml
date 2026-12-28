@@ -7,6 +7,10 @@ license.workspace = true
 
 [[bin]]
 name = "RaptorLLM"
+path = "src/desktop/main.rs"
+
+[[bin]]
+name = "raptor-server"
 path = "src/bin/ocakd.rs"
 
 [[bin]]
@@ -14,6 +18,13 @@ name = "raptor-cli"
 path = "src/bin/ocak.rs"
 
 [dependencies]
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+tower = { version = "0.5", features = ["util"] }
+futures.workspace = true
+uuid.workspace = true
+url = "2"
+base64 = "0.22"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
@@ -31,3 +42,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 sha2.workspace = true
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }

@@ -142,8 +142,8 @@ fn healthy(agent: &ureq::Agent, base: &str) -> bool {
 fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
     let exe = std::env::current_exe()
         .ok()
-        .map(|p| p.with_file_name(format!("RaptorLLM{}", std::env::consts::EXE_SUFFIX)));
-    let program = exe.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("RaptorLLM"));
+        .map(|p| p.with_file_name(format!("raptor-server{}", std::env::consts::EXE_SUFFIX)));
+    let program = exe.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("raptor-server"));
     let mut cmd = Command::new(&program);
     cmd.args(["--host", "127.0.0.1", "--port", port, "--max-ctx", &opts.max_ctx.to_string()]);
     if let Some(d) = &opts.models_dir {
@@ -159,7 +159,7 @@ fn start_server(opts: &ChatOpts, port: &str) -> Result<Spawned> {
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let child = cmd
         .spawn()
-        .with_context(|| format!("starting {} (is RaptorLLM installed next to raptor-cli?)", program.display()))?;
+        .with_context(|| format!("starting {} (is raptor-server installed next to raptor-cli?)", program.display()))?;
     SERVER_PID.store(child.id() as i32, Ordering::SeqCst);
     Ok(Spawned(child))
 }
@@ -899,14 +899,14 @@ pub fn run(opts: ChatOpts) -> Result<()> {
         }
         _server = Some(start_server(&opts, port)?);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut spin = Spinner::start(&format!("no server at {addr}, starting RaptorLLM"), p, ui.fancy);
+        let mut spin = Spinner::start(&format!("no server at {addr}, starting raptor-server"), p, ui.fancy);
         if !ui.fancy {
-            eprintln!("no server at {addr}, starting RaptorLLM...");
+            eprintln!("no server at {addr}, starting raptor-server...");
         }
         while !healthy(&agent, &base) {
             if Instant::now() > deadline {
                 spin.stop();
-                bail!("RaptorLLM did not come up within 60 s (try running `RaptorLLM --port {port}` to see why)");
+                bail!("RaptorLLM did not come up within 60 s (try running `raptor-server --port {port}` to see why)");
             }
             std::thread::sleep(Duration::from_millis(250));
         }

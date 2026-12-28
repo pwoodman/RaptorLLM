@@ -748,7 +748,7 @@ pub async fn run(opts: TopOpts) -> anyhow::Result<()> {
                 Err(e) => {
                     let _ = writeln!(
                         frame,
-                        " {}raptor-cli top{}  {clean}\n\n  {}{} Waiting for RaptorLLM…{}\n  {}{e}{}\n\n  Start it with {}RaptorLLM{} or point at another one with {}--addr host:port{}.",
+                        " {}raptor-cli top{}  {clean}\n\n  {}{} Waiting for RaptorLLM…{}\n  {}{e}{}\n\n  Start it with {}raptor-server{} or point at another one with {}--addr host:port{}.",
                         p.bold, p.reset, p.yellow, SPIN[tick % 4], p.reset, p.dim, p.reset, p.bold, p.reset, p.bold, p.reset
                     );
                 }

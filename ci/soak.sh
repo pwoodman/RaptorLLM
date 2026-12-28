@@ -13,8 +13,8 @@ STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ocak"
 mkdir -p "$STATE"
 STAMP=$(date +%F-%H%M)
 LOG="$STATE/soak-$STAMP.log"; SLOG="$STATE/soak-$STAMP.server.log"; JSON="$STATE/soak-$STAMP.json"
-BIN=${OCAKD:-target/release/ocakd}
-[ -x "$BIN" ] || { echo "no $BIN: cargo build --release -p ocak-cli --bin ocakd"; exit 2; }
+BIN=${OCAKD:-target/release/raptor-server}
+[ -x "$BIN" ] || { echo "no $BIN: cargo build --release -p ocak-cli --bin raptor-server"; exit 2; }
 if curl -s -m 2 "localhost:$PORT/v1/models" >/dev/null; then echo "port $PORT is already in use"; exit 2; fi
 
 "$BIN" --port "$PORT" --models-dir "$MODELS" > "$SLOG" 2>&1 &

@@ -94,6 +94,32 @@ fn slot_mtp_interleaving_pauses_only_live_drafters() {
 }
 
 #[test]
+fn slot_mtp_failed_rollback_or_save_cannot_seed_next_turn() {
+    for (rollback_ok, save_ok) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut slot = draft_slot();
+        slot.done = true;
+        slot.finish = super::FinishReason::Cancelled;
+        slot.tokens = vec![1, 2, 3];
+        slot.eval_len = 3;
+        slot.park_snap = Some(Some((vec![1, 2], vec![42])));
+        let outcome = rollback_ok.then_some(()).ok_or_else(|| EngineError::Backend("rollback".into()));
+        let save = save_ok.then_some(()).ok_or_else(|| EngineError::Backend("save".into()));
+        let result = slot.finish_mtp_step(outcome, save);
+        assert_eq!(slot.rec_slot, Some(0)); // close_slot still owns the allocation.
+        let history = evaluated_history(&slot.tokens, slot.eval_len, 0);
+        if rollback_ok && save_ok {
+            assert!(result.is_ok() && slot.park_snap.is_some());
+            let next = [parked(0, history.unwrap(), 0, true)];
+            assert_eq!(slot_park_match(&next, &[1, 2, 3, 4]), Some((3, 0)));
+            assert_eq!(slot_park_match(&next, &[1, 2, 9, 4]), None);
+        } else {
+            assert!(result.is_err() && slot.park_snap.is_none());
+            assert_eq!(history, None);
+        }
+    }
+}
+
+#[test]
 fn slot_history_never_includes_an_unevaluated_tail() {
     let tokens = [1, 2, 3, 4];
     assert_eq!(evaluated_history(&tokens, 3, 3), Some(&tokens[..3]));
@@ -856,6 +882,7 @@ fn qwen3moe_slots_and_lookup_match_plain() {
 /// A dense model with part of every FFN on the CPU (`fit::CpuSplit`) must give the text it gives from VRAM: alone,
 /// with prompt-lookup drafts and in slots, where the GPU reads the host-memory part. One model per decode path (Gemma 4
 /// steps through the batched one). Skips absent models.
+#[cfg(feature = "vulkan")]
 #[test]
 fn cpu_split_matches_vram() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -997,6 +1024,7 @@ fn hybrid_multi_slot_matches_solo_generate() {
     multi_slot_matches_solo(&model, &prompts, 2048, 256);
 }
 
+#[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "requires an exclusive Vulkan GPU and OCAK_QWEN4_TEST_MODEL with MTP"]
 fn qwen4_slot_mtp_matches_plain_and_streams() {

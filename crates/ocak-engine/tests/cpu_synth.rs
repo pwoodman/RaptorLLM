@@ -235,6 +235,273 @@ const PT: [u32; 4] = [0, 1, 2, 3];
 #[cfg(any(feature = "vulkan", feature = "hip"))]
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A one-layer residual model with one-hot embeddings. Token t predicts t+1
+/// independently of context, so a specific lookup miss can be arranged exactly.
+#[cfg(feature = "vulkan")]
+fn build_recycling_fixture(path: &std::path::Path) {
+    let mut vocab = vec!["<unk>".to_owned(), "<s>".into(), "</s>".into(), "▁".into()];
+    vocab.extend((b'a'..=b'z').map(|b| char::from(b).to_string()));
+    vocab.extend((vocab.len()..V).map(|i| format!("tok{i}")));
+    let kvs = [
+        Kv::Str("general.architecture", "llama".into()),
+        Kv::U32("llama.block_count", 1),
+        Kv::U32("llama.context_length", 256),
+        Kv::U32("llama.embedding_length", E as u32),
+        Kv::U32("llama.feed_forward_length", E as u32),
+        Kv::U32("llama.attention.head_count", 2),
+        Kv::U32("llama.attention.head_count_kv", 2),
+        Kv::U32("llama.rope.dimension_count", 32),
+        Kv::F32("llama.rope.freq_base", 10000.),
+        Kv::F32("llama.attention.layer_norm_rms_epsilon", 1e-5),
+        Kv::Str("tokenizer.ggml.model", "llama".into()),
+        Kv::Strs("tokenizer.ggml.tokens", vocab),
+        Kv::Floats("tokenizer.ggml.scores", (0..V).map(|i| -(i as f32)).collect()),
+        Kv::Ints("tokenizer.ggml.token_type", (0..V).map(|i| if i < 3 { 3 } else { 1 }).collect()),
+        Kv::U32("tokenizer.ggml.bos_token_id", 1),
+        Kv::U32("tokenizer.ggml.eos_token_id", 2),
+        Kv::Bool("tokenizer.ggml.add_bos_token", true),
+    ];
+    let mut ts = Vec::new();
+    for name in ["output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"] {
+        ts.push(T {
+            name: format!("{name}.weight"),
+            dims: vec![E as u64],
+            data: vec![1.; E],
+            rotate: false,
+        });
+    }
+    for name in [
+        "token_embd",
+        "output",
+        "blk.0.attn_q",
+        "blk.0.attn_k",
+        "blk.0.attn_v",
+        "blk.0.attn_output",
+        "blk.0.ffn_gate",
+        "blk.0.ffn_up",
+        "blk.0.ffn_down",
+    ] {
+        let rows = if matches!(name, "token_embd" | "output") { V } else { E };
+        let mut data = vec![0.; rows * E];
+        for t in 0..rows {
+            match name {
+                "output" => data[((t + 1) % V) * E + t] = 1.,
+                "token_embd" | "blk.0.attn_q" | "blk.0.attn_k" | "blk.0.attn_v" => data[t * E + t] = 1.,
+                _ => {}
+            }
+        }
+        ts.push(T {
+            name: format!("{name}.weight"),
+            dims: vec![E as u64, rows as u64],
+            data,
+            rotate: false,
+        });
+    }
+    write_gguf(path, &kvs, &ts);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "exclusive Vulkan device, RAPTOR_STEP_TRACE=1 and no model overrides, synthetic only"]
+fn vk_recycling_default_matches_plain_greedy() {
+    use ocak_engine::{sampler::SamplerParams, BackendKind, DraftChoice, EngineOptions, GenRequest, NativeEngine};
+
+    let _lock = GPU_LOCK.lock().unwrap();
+    for key in [
+        "OCAK_MTP_FROM",
+        "OCAK_DFLASH_MODEL",
+        "OCAK_PROMPT_LOOKUP",
+        "RAPTOR_RECYCLE_MISS",
+        "RAPTOR_RANKED_LOOKUP",
+    ] {
+        assert!(std::env::var_os(key).is_none(), "clear {key} for the isolated default test");
+    }
+    assert_eq!(std::env::var("RAPTOR_STEP_TRACE").as_deref(), Ok("1"));
+    let dir = std::env::temp_dir().join(format!("ocak-recycling-synth-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("synthetic.gguf");
+    build_recycling_fixture(&path);
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 128,
+        kv_pages: 16,
+    };
+    let req = GenRequest {
+        prompt: "".into(),
+        parse_special: false,
+        max_tokens: 6,
+        sampler: SamplerParams::greedy(),
+        stop: vec![],
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: vec![],
+    };
+    // [6,7,8] has no earlier match. Three distinct contexts supply evidence for 8.
+    // Token 7 establishes the plain-step cost, then verification crosses a KV page.
+    // A fresh engine keeps the previous case's timing samples out of the gate.
+    for (witnesses, expected) in [([9, 9, 9], Some("bonus")), ([10, 10, 10], Some("correction")), ([9, 9, 10], None)] {
+        let [a, b, c] = witnesses;
+        let prompt = [1, 12, 8, a, 13, 8, b, 14, 8, c, 15, 16, 17, 6];
+        let mut engine = NativeEngine::load_with_draft(&path, opts.clone(), DraftChoice::Off).unwrap();
+        assert!(engine.backend_name().starts_with("vulkan"), "{}", engine.backend_name());
+        let with = engine.benchmark_generation(&req, Some(&prompt), false).unwrap();
+        engine.set_prompt_lookup(false);
+        let plain = engine.benchmark_generation(&req, Some(&prompt), false).unwrap();
+        eprintln!(
+            "backend={} kv={} witnesses={witnesses:?} tokens={:?}",
+            engine.backend_name(),
+            engine.kv_format(),
+            with.tokens
+        );
+        assert_eq!(plain.tokens, [7, 8, 9, 10, 11, 12]);
+        assert_eq!(with.tokens, plain.tokens);
+        assert_eq!(with.text, plain.text);
+        assert_eq!(with.finish_reason, plain.finish_reason);
+        assert_eq!(plain.timings.drafts.lookup.proposed, 0);
+        assert_eq!(with.timings.drafts.lookup.proposed, usize::from(expected.is_some()));
+        assert_eq!(with.timings.drafts.lookup.accepted, usize::from(expected == Some("bonus")));
+        let trace = serde_json::to_value(with.drafting.trace.as_ref().unwrap()).unwrap();
+        let step = &trace["steps"][1];
+        assert_eq!(step["recycled"], expected.is_some());
+        let Some(next) = expected else {
+            assert_eq!(step["source"], "plain");
+            continue;
+        };
+        assert_eq!(step["source"], "lookup");
+        assert_eq!(step["verified"], 1);
+        assert_eq!(step["accepted"], u64::from(next == "bonus"));
+        assert_eq!(step["next"], next);
+        assert_eq!(step["rollback"], next == "correction");
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+/// Reuse a loaded target across many requests, including changing witnesses.
+/// Run in separate processes with the fallback unset and explicitly disabled.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "exclusive Vulkan device and isolated settings, synthetic only"]
+fn vk_recycling_request_matrix() {
+    use ocak_engine::{sampler::SamplerParams, BackendKind, DraftChoice, EngineOptions, GenRequest, NativeEngine};
+    let _lock = GPU_LOCK.lock().unwrap();
+    for key in ["OCAK_MTP_FROM", "OCAK_DFLASH_MODEL", "OCAK_PROMPT_LOOKUP", "RAPTOR_RANKED_LOOKUP"] {
+        assert!(std::env::var_os(key).is_none(), "clear {key} for the isolated test");
+    }
+    let enabled = std::env::var_os("RAPTOR_RECYCLE_MISS").is_none();
+    if !enabled {
+        assert_eq!(std::env::var("RAPTOR_RECYCLE_MISS").as_deref(), Ok("0"));
+    }
+    let traced = std::env::var("RAPTOR_STEP_TRACE").is_ok_and(|s| s == "1");
+    let dir = std::env::temp_dir().join(format!("ocak-matrix-synth-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("fixture.gguf");
+    build_recycling_fixture(&path);
+    let opts = EngineOptions {
+        backend: BackendKind::Vulkan,
+        max_ctx: 256,
+        kv_pages: 24,
+    };
+    let mut engine = NativeEngine::load_with_draft(&path, opts, DraftChoice::Off).unwrap();
+    assert!(engine.backend_name().starts_with("vulkan"));
+    let mut req = GenRequest {
+        prompt: "".into(),
+        parse_special: false,
+        max_tokens: 20,
+        sampler: SamplerParams::greedy(),
+        stop: vec![],
+        json_mode: false,
+        json_schema: None,
+        logprobs: None,
+        thinking: None,
+        images: vec![],
+    };
+    // Do not reset the cost gate between requests. Exercise carryover from wrong predictions.
+    let mut verified = 0usize;
+    let mut rejected = 0usize;
+    for round in 0..8 {
+        for index in 0..8 {
+            let case = if round % 2 == 0 { index } else { 7 - index };
+            let mut prompt = vec![1];
+            for id in (8..24).step_by(2) {
+                for tag in 30..33 {
+                    let wrong = case == 1 || case == 2 && id % 4 == 0 || case == 3 && tag == 32;
+                    prompt.extend([tag, id, id + if wrong { 2 } else { 1 }]);
+                }
+            }
+            // A recency match must win even with the fallback enabled.
+            if case == 4 {
+                prompt.extend(5..26);
+            }
+            prompt.extend(std::iter::repeat_n(35, round));
+            prompt.extend([27, 5, 6]);
+            req.max_tokens = if case == 5 { 1 + round } else { 20 };
+            req.logprobs = (case == 6).then_some(2);
+            req.sampler = SamplerParams::greedy();
+            if case == 7 {
+                req.sampler.temperature = 0.2;
+                req.sampler.seed = 42;
+            }
+            let mut run = |lookup: bool| {
+                engine.set_prompt_lookup(lookup);
+                engine.benchmark_generation(&req, Some(&prompt), false).unwrap()
+            };
+            let (candidate, plain) = if round % 2 == 0 {
+                (run(true), run(false))
+            } else {
+                let control = run(false);
+                (run(true), control)
+            };
+            assert_eq!(candidate.tokens, plain.tokens, "case {case} round {round}");
+            assert_eq!(candidate.text, plain.text);
+            assert_eq!(candidate.finish_reason, plain.finish_reason);
+            assert_eq!(plain.timings.drafts.lookup.proposed, 0);
+            let lookup = candidate.timings.drafts.lookup;
+            if case != 4 && (!enabled || matches!(case, 3 | 6 | 7)) {
+                assert_eq!(lookup.proposed, 0, "unexpected draft in case {case}");
+            }
+            // A cost gate may decline a match after an expensive verification.
+            // Every token actually proposed on either exact fixture must agree.
+            if matches!(case, 0 | 4) {
+                assert_eq!(lookup.proposed, lookup.accepted);
+            }
+            if case == 1 {
+                assert_eq!(lookup.accepted, 0);
+            }
+            if case != 4 {
+                verified += lookup.proposed;
+                rejected += lookup.proposed - lookup.accepted;
+            }
+            if traced {
+                let trace = serde_json::to_value(candidate.drafting.trace.as_ref().unwrap()).unwrap();
+                let steps = trace["steps"].as_array().unwrap();
+                let recycled = steps.iter().filter(|step| step["recycled"] == true).count();
+                if !enabled || matches!(case, 3 | 4 | 6 | 7) {
+                    assert_eq!(recycled, 0);
+                }
+                if enabled && case == 0 {
+                    assert!(recycled > 0);
+                }
+            }
+            eprintln!(
+                "matrix enabled={enabled} round={round} case={case} proposed={} accepted={} tokens={} lookup_ms={:.6} plain_ms={:.6}",
+                lookup.proposed,
+                lookup.accepted,
+                candidate.tokens.len(),
+                candidate.timings.predicted_ms,
+                plain.timings.predicted_ms
+            );
+        }
+    }
+    eprintln!("matrix verified={verified} rejected={rejected}");
+    drop(engine);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    assert_eq!(verified > 0, enabled);
+}
+
 fn tokens() -> Vec<u32> {
     (0..21).map(|i| (i * 11 + 3) % V as u32).collect() // crosses a KV page boundary
 }

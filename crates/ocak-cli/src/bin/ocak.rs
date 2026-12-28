@@ -12,6 +12,7 @@ use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "raptor-cli", version = ocak_engine::release_version(), about = "RaptorLLM command line and terminal dashboard")]
+#[command(long_version = concat!(env!("RAPTOR_BUILD"), " cli"))]
 struct Cli {
     /// Select GPU by 0-based index (from `raptor-cli hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, global = true, env = "OCAK_GPU")]

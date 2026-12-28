@@ -376,14 +376,21 @@ impl<'a> Recorder<'a> {
             WType::IQ2S => 3,
             _ => usize::MAX,
         };
-        let several = qmvqr_index(ty).filter(|_| batch > 1 && self.row_tiles);
+        let pipes = &self.ctx.pipelines;
+        let specialized = match batch {
+            1 => pipes.single.get(single),
+            // The narrower opt-in pair pipeline takes precedence at exactly two rows.
+            2 if self.pair => pipes.pair.get(single),
+            2..=4 if self.verify => pipes.verify.get(single),
+            _ => None,
+        };
+        let pipeline = specialized.unwrap_or_else(|| match qmvqr_index(ty).filter(|_| batch > 1 && self.row_tiles) {
+            Some(i) if batch > 8 => &pipes.qmvqr16[i],
+            Some(i) => &pipes.qmvqr[i],
+            None => &pipes.qmvq[qi],
+        });
         self.dispatch_raw(
-            match several {
-                Some(i) if batch > 8 => &self.ctx.pipelines.qmvqr16[i],
-                Some(i) => &self.ctx.pipelines.qmvqr[i],
-                None if batch == 1 => self.ctx.pipelines.single.get(single).unwrap_or(&self.ctx.pipelines.qmvq[qi]),
-                None => &self.ctx.pipelines.qmvq[qi],
-            },
+            pipeline,
             &[w.buf, q8, q8, y.buf, self.ctx.iq_buf],
             bytemuck::cast_slice(&pc),
             m.div_ceil(rpw),

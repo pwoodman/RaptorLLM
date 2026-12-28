@@ -1,5 +1,5 @@
 //! Multi-protocol HTTP/SSE server: OpenAI, Anthropic `/v1/messages`, Embeddings, Audio/ASR,
-//! Prometheus `/metrics`, Admin SSE, embedded `/ui`, and RX 6700 XT WarmSleep watchdog.
+//! Prometheus `/metrics`, Admin SSE, and RX 6700 XT WarmSleep watchdog.
 pub mod batch;
 mod contexts;
 mod documents;
@@ -114,8 +114,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         tracing::warn!("Remote administration is open. We strongly recommend an API key. Use --share-port for guest access.");
     }
     inference_routes(&state)
-        .route("/", get(raptor_page))
-        .route("/ui", get(ui_page))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/ocak/sharing", get(sharing::status).post(sharing::update))

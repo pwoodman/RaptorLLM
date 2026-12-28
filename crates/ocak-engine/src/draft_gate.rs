@@ -169,13 +169,30 @@ impl Mean {
 #[derive(Debug, Default)]
 pub(crate) struct DepthGate {
     cost: [Mean; 8],
+    // Either conditional acceptance per position or realized extra tokens
+    // per verification width. Both are local to one request and context band.
     position: [Mean; 7],
+    realized: bool,
     steps: usize,
     selected: usize,
     band: Option<usize>,
 }
 
 impl DepthGate {
+    pub(crate) fn configured() -> Self {
+        Self {
+            realized: std::env::var("RAPTOR_DEPTH_YIELD").is_ok_and(|s| s == "1"),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self {
+            realized: self.realized,
+            ..Self::default()
+        };
+    }
+
     pub(crate) fn observe(&mut self, depth: usize, accepted: usize, secs: f64) {
         if depth >= self.cost.len() || accepted > depth || !secs.is_finite() || secs <= 0.0 {
             return;
@@ -183,6 +200,14 @@ impl DepthGate {
         let cost = &mut self.cost[depth];
         let sample = if cost.count >= 3 { secs.min(4. * cost.value) } else { secs };
         cost.observe(sample);
+        if self.realized {
+            // Keep the same sample weights as cost[depth], including zero
+            // accepts. A bad three-row proposal cannot penalize width one.
+            if depth > 0 {
+                self.position[depth - 1].observe(accepted as f64);
+            }
+            return;
+        }
         // Only an accepted prefix and, at most, its first mismatch have labels.
         for i in 0..depth.min(accepted + 1) {
             self.position[i].observe(if i < accepted { 1. } else { 0. });
@@ -193,6 +218,10 @@ impl DepthGate {
         let time = self.cost[k];
         if time.count < 3 {
             return None;
+        }
+        if self.realized {
+            let extra = if k == 0 { 0. } else { self.position[k - 1].value };
+            return Some((1. + extra) / time.value);
         }
         let (mut survival, mut progress) = (1., 1.);
         for p in &self.position[..k] {
@@ -212,13 +241,20 @@ impl DepthGate {
         let band = context / 2048;
         if self.band != Some(band) {
             if self.band.is_some() {
-                *self = Self::default();
+                self.reset();
             }
             self.band = Some(band);
             self.selected = fallback.min(cap);
         }
         self.steps += 1;
-        if native {
+        if native && self.realized {
+            // Include plain decode even when every proposal matches. A slow
+            // verifier can lose at perfect acceptance. Three observations per
+            // width suffice to compare rates, then reuse the periodic probes.
+            if self.steps <= 3 * (cap + 1) {
+                return self.steps % (cap + 1);
+            }
+        } else if native {
             // Time a small set of real steps at each safe width. Avoid the
             // extra plain steps on short, highly predictable answers.
             if self.steps <= 12 {
@@ -304,6 +340,55 @@ mod adaptive_tests {
         assert!(recovered);
         assert_eq!(g.choose(2, 1, 4096, true), 1);
         assert_eq!(g.cost[0].count, 0);
+    }
+
+    #[test]
+    fn realized_yield_isolates_widths_and_prices_rejections() {
+        let mut gate = DepthGate {
+            realized: true,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            gate.observe(0, 0, 0.012);
+            gate.observe(1, 1, 0.015);
+            gate.observe(3, 0, 0.014);
+        }
+        assert_eq!(gate.rate(3), Some(1. / 0.014));
+        assert_eq!(gate.rate(1), Some(2. / 0.015));
+        // A three-token Drive match should be truncated to the profitable width.
+        assert_eq!(gate.choose(3, 3, 100, false), 1);
+        gate.observe(1, 2, 0.001);
+        gate.observe(3, 3, f64::NAN);
+        assert_eq!(gate.cost[1].count, 4);
+        assert_eq!(gate.position[2].count, 4);
+    }
+
+    #[test]
+    fn realized_yield_can_pause_perfect_native_and_recover() {
+        for cap in 1..=3 {
+            let mut gate = DepthGate {
+                realized: true,
+                ..Default::default()
+            };
+            for _ in 0..3 * (cap + 1) {
+                let k = gate.choose(cap, 1, 100, true);
+                assert!(k <= cap);
+                let secs = if k == 0 { 0.010 } else { 0.025 * (k + 1) as f64 };
+                gate.observe(k, k, secs);
+            }
+            assert!(gate.cost[..=cap].iter().all(|c| c.count == 3));
+            assert_eq!(gate.choose(cap, 1, 100, true), 0);
+            for _ in 0..160 {
+                let k = gate.choose(cap, 1, 100, true);
+                assert!(k <= cap);
+                gate.observe(k, k, if k == 0 { 0.010 } else { 0.003 });
+            }
+            assert!(gate.selected > 0);
+            assert_eq!(gate.choose(1, 1, 2048, true), 1);
+            assert!(gate.realized && gate.rate(1).is_none());
+            gate.reset();
+            assert!(gate.realized && gate.band.is_none());
+        }
     }
 
     #[test]

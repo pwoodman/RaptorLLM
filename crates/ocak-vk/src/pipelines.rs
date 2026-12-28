@@ -288,6 +288,9 @@ pub(crate) struct Pipelines {
     /// Integer-dot small-batch matvecs, indexed by qmmq_index.
     pub(crate) qmvq: Vec<PipelineBundle>,
     pub(crate) single: Vec<PipelineBundle>,
+    /// Two-token verification, same first two indices as single.
+    pub(crate) pair: Vec<PipelineBundle>,
+    pub(crate) verify: Vec<PipelineBundle>,
     /// The same for several tokens, 4 rows per subgroup (`qmv_q8r.comp`); by `qmvqr_index`. Empty where they are not used.
     pub(crate) qmvqr: Vec<PipelineBundle>,
     /// `qmvqr` for 9 to 16 tokens.
@@ -466,6 +469,8 @@ impl Pipelines {
         .chain(self.qmmq256.iter())
         .chain(self.qmvq.iter())
         .chain(self.single.iter())
+        .chain(self.pair.iter())
+        .chain(self.verify.iter())
         .chain(self.qmvqr.iter())
         .chain(self.qmvqr16.iter())
         .chain(self.qmvqi.iter())
@@ -615,6 +620,7 @@ impl Pipelines {
         dn16_pin: bool,
         row_tiles: bool,
         single: bool,
+        pair: bool,
         coop: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
@@ -1163,12 +1169,16 @@ impl Pipelines {
                 3,
                 8,
             )?,
-            moe_cache_resolve: bp(
-                include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_resolve.spv")),
-                "moe_cache_resolve",
-                4,
-                20,
-            )?,
+            moe_cache_resolve: if std::env::var("OCAK_VK_RANK_CACHE").is_ok_and(|s| s == "1") {
+                bp(include_bytes!(concat!(env!("OUT_DIR"), "/rank_cache.spv")), "rank_cache", 4, 20)?
+            } else {
+                bp(
+                    include_bytes!(concat!(env!("OUT_DIR"), "/moe_cache_resolve.spv")),
+                    "moe_cache_resolve",
+                    4,
+                    20,
+                )?
+            },
             moe_stage_listed: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_stage_listed.spv")),
                 "moe_stage_listed",
@@ -1538,6 +1548,37 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q5_1.spv")), "qmmq_q5_1", 5, 40)?,
                 bp(qmm_spv!("/qmmq_mxfp4.spv", "/qmmq16_mxfp4.spv"), "qmmq_mxfp4", 5, 40)?,
             ],
+            verify: {
+                // Same first two indices as single. A missing entry falls
+                // back to the normal row-tiled or generic multi-token shader.
+                let mode = std::env::var("OCAK_VK_VERIFY").unwrap_or_default();
+                let mut variants = Vec::new();
+                if cfg!(test) || matches!(mode.as_str(), "1" | "q4k") {
+                    variants.push(bp(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/verify_q4_k.spv")),
+                        "verify_q4_k",
+                        5,
+                        32,
+                    )?);
+                    if cfg!(test) || mode == "1" {
+                        variants.push(bp(
+                            include_bytes!(concat!(env!("OUT_DIR"), "/verify_iq3_s.spv")),
+                            "verify_iq3_s",
+                            5,
+                            32,
+                        )?);
+                    }
+                }
+                variants
+            },
+            pair: if pair {
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/pair_q4_k.spv")), "pair_q4_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/pair_iq3_s.spv")), "pair_iq3_s", 5, 32)?,
+                ]
+            } else {
+                Vec::new()
+            },
             single: if single {
                 vec![
                     bp(include_bytes!(concat!(env!("OUT_DIR"), "/single_q4_k.spv")), "single_q4_k", 5, 32)?,

@@ -627,6 +627,110 @@ fn dense_decode_full_sign_bits_and_offset_tails() {
     }
 }
 
+fn verify_case(ty: WType, k: usize, m: usize, batch: usize, rounds: usize) {
+    let c = ctx();
+    assert_eq!(c.pipelines.verify.len(), 2);
+    let mut rng = Lcg(114);
+    let mut data = vec![0u8; 16];
+    data.extend(rand_weights(ty, k, m, &mut rng));
+    let x: Vec<f32> = (0..k * batch + 4).map(|_| rng.f()).collect();
+    let w = c.create_device_buffer_from_slice(&data).unwrap();
+    let x = c.create_device_buffer_from_slice(bytemuck::cast_slice(&x)).unwrap();
+    let mut out = vec![-999.0f32; batch * m + 8];
+    let y = c.create_device_buffer_from_slice(bytemuck::cast_slice(&out)).unwrap();
+    c.upload_flush();
+    let run = |verify: bool, repeat: usize| {
+        let start = std::time::Instant::now();
+        let mut rec = c.begin();
+        rec.verify = verify;
+        for _ in 0..repeat {
+            assert!(rec.qmv_int8_dispatch(ty, &w, 16, &x, 4, &y, 4, k as u32, m as u32, batch as u32));
+            rec.barrier();
+        }
+        rec.finish_and_wait().unwrap();
+        start.elapsed().as_secs_f64() * 1e6 / repeat as f64
+    };
+    run(false, 1);
+    let mut expected = out.clone();
+    c.download(&y, 0, bytemuck::cast_slice_mut(&mut expected)).unwrap();
+    c.upload(&y, 0, bytemuck::cast_slice(&out)).unwrap();
+    run(true, 1);
+    c.download(&y, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+    assert_eq!(&out[..4], &[-999.; 4]);
+    assert_eq!(&out[4 + m * batch..], &[-999.; 4]);
+    for (idx, (a, b)) in out.iter().zip(&expected).enumerate() {
+        assert!(a.is_finite() && a.to_bits() == b.to_bits(), "{ty:?} b={batch} idx={idx} {a} vs {b}");
+    }
+    if rounds > 0 {
+        let a = run(false, rounds);
+        let b = run(true, rounds);
+        let b2 = run(true, rounds);
+        let a2 = run(false, rounds);
+        eprintln!("{ty:?} {m}x{k} b={batch} ABBA us {a:.2} {b:.2} {b2:.2} {a2:.2}");
+    }
+}
+
+#[test]
+fn vk_verify_reuse_matches_default() {
+    for ty in [WType::Q4K, WType::IQ3S] {
+        for batch in 2..=4 {
+            verify_case(ty, 1280, 41, batch, 0);
+            verify_case(ty, 6656, 129, batch, 0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "synthetic verification benchmark"]
+fn vk_verify_reuse_bench() {
+    for ty in [WType::Q4K, WType::IQ3S] {
+        for batch in 2..=4 {
+            verify_case(ty, 6656, 6656, batch, 30);
+        }
+    }
+}
+
+#[test]
+fn vk_pair_matches_both_activation_rows_bitwise() {
+    let c = ctx();
+    assert_eq!(c.pipelines.pair.len(), 2);
+    let mut rng = Lcg(1181);
+    let m = 19usize; // Last workgroup is partial for both formats.
+    for (ty, offset, k) in [
+        (WType::IQ3S, 4usize, 1280usize), // odd block count alternates row alignment
+        (WType::IQ3S, 0, 6656),
+        (WType::Q4K, 16, 19968),
+        (WType::Q4K, 4, 1280), // unaligned for the vector path, uses the original pipeline
+    ] {
+        let mut raw = vec![0u8; offset];
+        raw.extend(rand_weights(ty, k, m, &mut rng));
+        let w = c.create_device_buffer(raw.len() as u64).unwrap();
+        c.upload(&w, 0, &raw).unwrap();
+        let input: Vec<f32> = (0..2 * k + 4).map(|_| rng.f()).collect();
+        let x = c.create_device_buffer((input.len() * 4) as u64).unwrap();
+        c.upload(&x, 0, bytemuck::cast_slice(&input)).unwrap();
+        let guard = 0x7fc01234u32;
+        let mut out = vec![guard; 2 * m + 2];
+        let y = c.create_device_buffer((out.len() * 4) as u64).unwrap();
+        let mut run = |pair: bool| {
+            out.fill(guard);
+            c.upload(&y, 0, bytemuck::cast_slice(&out)).unwrap();
+            let mut rec = c.begin();
+            rec.pair = pair;
+            rec.row_tiles = true;
+            assert!(rec.qmv_int8_dispatch(ty, &w, offset as u64, &x, 4, &y, 1, k as u32, m as u32, 2));
+            rec.finish_and_wait().unwrap();
+            c.download(&y, 0, bytemuck::cast_slice_mut(&mut out)).unwrap();
+            assert_eq!(out[0], guard);
+            assert_eq!(out[2 * m + 1], guard);
+            assert!(out[1..=2 * m].iter().all(|&bits| f32::from_bits(bits).is_finite()));
+            assert_ne!(out[1..=m], out[m + 1..=2 * m]);
+            out.clone()
+        };
+        assert_eq!(run(false), run(true), "{ty:?}, k={k}, offset={offset}");
+    }
+}
+
 #[test]
 fn vk_matvec_batch_matches_single_bitwise() {
     // Speculative decoding (MTP) verifies drafts with a multi-token matvec; it must reproduce

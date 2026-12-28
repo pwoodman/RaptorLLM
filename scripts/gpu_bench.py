@@ -1,5 +1,7 @@
 """Run reproducible, serial Vulkan comparisons with a local Raptor CLI and GGUF."""
 import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -72,7 +74,19 @@ def write_report(source, destination, first_day, last_day):
 HEADER = '"""Build a daily revenue report from order records."""'
 
 
+# Classify the task itself. Cached tokens are an independent measurement.
+WORKLOADS = {
+    "code": "code", "agent": "json", "cli": "tutorial", "website": "walkthrough",
+    "audit": "audit", "edit": "edit", "header": "edit", "copy": "copy",
+    "python": "code", "rust_edit": "code", "prose": "prose",
+}
+
+
 def prompt(workload):
+    if workload == "prose":
+        return ("Write a short story in five paragraphs about a night-shift train dispatcher "
+                "who discovers that the same passenger has left a different postcard each winter. "
+                "Use concrete sensory details, dialogue and a quiet ending. Write only the story.")
     if workload == "rust_edit":
         return ("Write a Rust iterator adapter that emits the first item and then every item "
                 "whose group key differs from its predecessor. Avoid cloning items. Include tests.")
@@ -108,6 +122,8 @@ def prompt(workload):
     if workload == "code":
         return ("Write a detailed tutorial about implementing a thread-safe queue in Rust. "
                 "Include an example, a performance discussion and three tests.")
+    if workload != "audit":
+        raise ValueError(f"Unknown benchmark workload: {workload}")
     # Exercise actual prompt processing with distinct, deterministic input records.
     records = [f"Batch {i}: line {i % 7} produced {80 + i % 19} parts with {i % 5} defects."
                for i in range(100)]
@@ -155,6 +171,9 @@ def parse_run(log):
     if placement:
         result.update(zip(("vram_layers", "vram_mib", "host_layers", "host_mib",
                            "cached_layers", "slots", "cpu_layers"), map(int, placement.groups())))
+        allocation = re.search(r"qwen4exp layer cache slots: (\[[0-9, ]+\])", log)
+        if allocation:
+            result["layer_slots"] = json.loads(allocation[1])
         budgets = re.search(r"qwen4exp expert budgets: VRAM (\d+) MiB, host-visible (\d+) MiB", log)
         if budgets:
             result["vram_budget_mib"], result["host_budget_mib"] = map(int, budgets.groups())
@@ -186,7 +205,11 @@ def validate_steps(row):
     for step in steps:
         n, verified, accepted = (step[k] for k in ("proposed", "verified", "accepted"))
         if not (0 <= accepted <= verified <= n and verified - accepted <= 1
+                and (not step.get("recycled") or (n == 0 or n == 1 and step["source"] == "lookup"))
                 and step["source"] in step["eligible"] and step["active_slots"] == 1
+                and (step["source"] in row["draft_sources"] if n else step["source"] == "plain")
+                and step["next"] in (None, "bonus", "correction", "target")
+                and int(step["next"] is not None) <= step["committed"]
                 and 0 <= step["committed"] <= accepted + 1
                 and all(math.isfinite(t) and t >= 0 for t in
                         [step["lookup_ms"], step["verify_ms"], step["restore_ms"], *step["position_ms"]])
@@ -229,6 +252,27 @@ def validate_steps(row):
     }:
         raise ValueError("Cache totals differ from layer counters")
 
+    # Sum elapsed time before dividing. EOG may be accepted without an emission.
+    # Preserve plain steps as a cost reference without reporting draft acceptance.
+    runtime["efficiency"] = {}
+    if any("recycled" in s for s in steps):
+        recycled = [s for s in steps if s.get("recycled")]
+        runtime["recycling"] = dict(candidates=len(recycled),
+                                    proposed=sum(s["proposed"] for s in recycled),
+                                    verified=sum(s["verified"] for s in recycled),
+                                    accepted=sum(s["accepted"] for s in recycled))
+    for source in sorted({s["source"] for s in steps}):
+        group = [s for s in steps if s["source"] == source]
+        ms = math.fsum(s["step_ms"] for s in group)
+        accepted = sum(s["accepted"] for s in group)
+        committed = sum(s["committed"] for s in group)
+        runtime["efficiency"][source] = dict(
+            steps=len(group), step_ms=ms, accepted=accepted, committed=committed,
+            accepted_per_step=accepted / len(group) if source != "plain" else None,
+            accepted_per_ms=accepted / ms if source != "plain" else None,
+            committed_per_ms=committed / ms,
+        )
+
 
 def model_files(model):
     """Identify adjacent split files without exporting directories."""
@@ -239,6 +283,47 @@ def model_files(model):
     return [{"name": p.name, "bytes": p.stat().st_size} for p in files]
 
 
+@contextmanager
+def experiment(args, header):
+    """Optional local history. The caller holds the cross-worktree reservation."""
+    summary = {}
+    if not args.history:
+        yield summary
+        return
+    # Free VRAM in hw changes between calls. Compare stable settings and prompt
+    # digests instead. File metadata flags a possible repeat, not weight identity.
+    config = {k: v for k, v in header.items() if k != "hardware"}
+    config.update(blocks=args.blocks, idle_timeout=args.idle_timeout,
+                  workloads=[(w, hashlib.sha256(prompt(w).encode()).hexdigest()) for w in args.workloads])
+    key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    args.history.parent.mkdir(parents=True, exist_ok=True)
+    with args.history.open("a+", encoding="utf-8") as log:
+        log.seek(0)
+        previous = None
+        for line in log:
+            entry = json.loads(line)
+            if not isinstance(entry, dict) or not {"experiment", "status", "report"} <= entry.keys():
+                raise ValueError("Expected a benchmark history file")
+            if entry["experiment"] == key and entry["status"] in ("passed", "missed"):
+                previous = entry
+        if previous and not args.repeat_reason:
+            raise ValueError(f"Matching experiment {key[:12]} already {previous['status']} "
+                             f"({previous['report']}). Review it or supply --repeat-reason.")
+
+        def save(status, **details):
+            entry = dict(experiment=key, report=args.out.name, status=status,
+                         utc=datetime.now(timezone.utc).isoformat(), **details)
+            print(json.dumps(entry, allow_nan=False), file=log, flush=True)
+
+        save("started", config=config, reason=args.repeat_reason)
+        try:
+            yield summary
+        except BaseException as exc:
+            save("interrupted", error=type(exc).__name__, **summary)
+            raise
+        save("missed" if summary["failures"] else "passed", **summary)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=Path("target/release/raptor-cli" +
@@ -246,7 +331,9 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="GGUF or first shard")
     parser.add_argument("--gpu", required=True, help="Vulkan device name substring or index")
     parser.add_argument("--out", type=Path, required=True, help="New JSONL file")
-    parser.add_argument("--workloads", nargs="+", choices=["code", "agent", "cli", "website", "audit", "edit", "header", "copy", "python", "rust_edit"], default=["code"])
+    parser.add_argument("--history", type=Path, help="Append results and check for repeats in this local JSONL log")
+    parser.add_argument("--repeat-reason", type=str.strip, help="Reason for intentionally repeating a logged trial")
+    parser.add_argument("--workloads", nargs="+", choices=list(WORKLOADS), default=["code"])
     parser.add_argument("--tokens", type=int, default=96)
     parser.add_argument("--ctx", type=int, default=16384)
     parser.add_argument("--q8-kv", action="store_true", help="Use Q8 KV for both variants")
@@ -259,7 +346,9 @@ def main():
                         help="Upper bound for Qwen cached experts per layer in both arms")
     parser.add_argument("--kernel-profile", action="store_true", help="Save separate Vulkan profiling diagnostics")
     variant = parser.add_mutually_exclusive_group()
-    variant.add_argument("--trial", choices=sorted(control.TRIALS | control.EXPERIMENTS))
+    trials = control.TRIALS | control.EXPERIMENTS | control.PERF_TRIALS
+    variant.add_argument("--trial", choices=sorted(trials))
+    variant.add_argument("--cache-priorities", help="Comma-separated layer scores from expert_profile.py for B")
     variant.add_argument("--drive-pack", type=Path, help="Compare Drive off against a specific .raptor on the same CLI")
     parser.add_argument("--driver", help="GPU driver version for a public pack report")
     variant.add_argument("--gtt", type=int, help="Qwen4 host-visible expert budget in MiB for B")
@@ -276,6 +365,18 @@ def main():
     parser.add_argument("--require-double", action="store_true",
                         help="Fail unless every adjacent AB or BA pair doubles both fresh input and output")
     args = parser.parse_args()
+    if args.repeat_reason is not None and (not args.history or not args.repeat_reason):
+        parser.error("A nonempty --repeat-reason requires --history")
+    if args.history and args.history.resolve() == args.out.resolve():
+        parser.error("--history and --out must be distinct files")
+    if args.cache_priorities is not None:
+        scores = args.cache_priorities.split(",")
+        if not all(re.fullmatch(r"[0-9]{2,3}", s) and 50 <= int(s) <= 150 for s in scores):
+            parser.error("Invalid cache priorities, expected comma-separated scores in 50..150")
+    if args.trial == "balance" and args.host_mib is not None:
+        parser.error("Explicit host budgets disable automatic placement")
+    if args.trial == "depth-yield" and args.plain:
+        parser.error("Depth selection requires drafting")
     fixed = (args.trial or "").startswith("fixed-")
     if fixed:
         if args.drafts not in (None, 3) or not args.require_mtp:
@@ -286,11 +387,12 @@ def main():
         parser.error("Run performance gates without step instrumentation")
     if args.step_trace and args.trial == "step-trace":
         parser.error("Use --trial step-trace alone for the overhead comparison")
-    if args.trial == "ranked-lookup":
+    lookup_trial = args.trial in ("ranked-lookup", "recycle-miss")
+    if lookup_trial:
         args.step_trace = True
     if args.step_trace or args.trial == "step-trace":
         args.measure = True
-    if args.plain and (args.trial == "ranked-lookup" or args.require_mtp or args.no_mtp
+    if args.plain and (lookup_trial or args.require_mtp or args.no_mtp
                        or args.drafts or args.lookup_block or args.drive_pack):
         parser.error("--plain conflicts with speculation options")
     gain = args.min_decode_gain
@@ -303,7 +405,7 @@ def main():
     if args.require_mtp and args.no_mtp:
         parser.error("--require-mtp conflicts with --no-mtp")
     if gain is not None and not (args.candidate_cli or args.drive_pack or args.gtt is not None
-                                 or args.trial or args.no_mtp or args.no_row_tiles or args.no_coop or args.lookup_block):
+                                 or args.trial or args.cache_priorities or args.no_mtp or args.no_row_tiles or args.no_coop or args.lookup_block):
         parser.error("--min-decode-gain needs a candidate binary or B settings")
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
@@ -346,8 +448,12 @@ def main():
     overrides = {}
     metadata = {}
     if args.trial:
-        overrides.update((control.TRIALS | control.EXPERIMENTS)[args.trial])
+        overrides.update(trials[args.trial])
         metadata["trial"] = args.trial
+        if lookup_trial:
+            # Freeze the original recency-only control even on default-on builds.
+            metadata["variant_a"] = {"RAPTOR_RECYCLE_MISS": "0"}
+            env.update(metadata["variant_a"])
     if args.kernel_profile:
         metadata["kernel_profile"] = True
     if args.drive_pack:
@@ -359,6 +465,8 @@ def main():
                          driver=args.driver, variant_a={"RAPTOR_DRAFT": "off"})
         env.update(RAPTOR_DRAFT="off", OCAK_MTP_PROFILE="1")
         overrides["RAPTOR_DRAFT"] = "on"
+    if args.cache_priorities:
+        overrides["RAPTOR_CACHE_PRIORITIES"] = args.cache_priorities
     if args.gtt is not None:
         overrides["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.gtt)
     if args.no_mtp:
@@ -382,17 +490,20 @@ def main():
     if args.require_double and not paired:
         parser.error("--require-double needs a candidate binary or B settings")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    mismatch = False
-    with control.reservation(args.idle_timeout or 0), args.out.open("x", encoding="utf-8") as f:
+    header = dict(model=model.name, shards=model_files(model), gpu=device, measure=args.measure,
+                  split="regression", require_mtp=args.require_mtp, hardware=hw.split("Strata:")[0],
+                  context=args.ctx, flags={"backend": "vk", "temperature": 0, "thinking": False},
+                  tokens=args.tokens, common=common, variant_b=overrides, seed=42,
+                  cli_sha256=hashlib.sha256(args.cli.read_bytes()).hexdigest(),
+                  candidate_sha256=candidate_hash, require_double=args.require_double, **metadata)
+    with (control.reservation(args.idle_timeout or 0), experiment(args, header) as summary,
+          args.out.open("x", encoding="utf-8") as f):
         def record(row):
             print(json.dumps(row), file=f, flush=True)
 
-        record(dict(model=model.name, shards=model_files(model), gpu=device, measure=args.measure,
-                    split="regression", require_mtp=args.require_mtp, hardware=hw.split("Strata:")[0],
-                    context=args.ctx, flags={"backend": "vk", "temperature": 0, "thinking": False},
-                    tokens=args.tokens, common=common, variant_b=overrides, seed=42,
-                    cli_sha256=hashlib.sha256(args.cli.read_bytes()).hexdigest(),
-                    candidate_sha256=candidate_hash, require_double=args.require_double, **metadata))
+        record(header)
+        summary["medians"] = []
+        failures = summary["failures"] = []
         request_id = 0
         for workload in args.workloads:
             rows = []
@@ -411,11 +522,17 @@ def main():
                 try:
                     proc.check_returncode()
                     row = parse_run(log)
+                    if variant == "B" and args.cache_priorities:
+                        sizes = row.get("layer_slots", [])
+                        if len(sizes) != len(scores) or len(set(sizes) - {0}) < 2:
+                            raise ValueError("No unequal layer allocation observed on the candidate")
                 except (ValueError, subprocess.CalledProcessError):
                     print(log[-2500:], file=sys.stderr)
                     raise
                 request_id += 1
-                row.update(workload=workload, variant=variant, request_id=request_id, order=len(rows), limit=args.tokens,
+                row.update(workload=workload, regime=WORKLOADS[workload],
+                           overlap="high" if workload in ("copy", "edit", "header") else "fresh",
+                           variant=variant, request_id=request_id, order=len(rows), limit=args.tokens,
                            prompt_sha256=hashlib.sha256(prompt(workload).encode()).hexdigest(),
                            wall_s=round(time.monotonic() - start, 3),
                            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
@@ -426,7 +543,7 @@ def main():
                                         or bool(row["after"].get("other_runners")))
                     if row["contended"]:
                         print(f"{workload}: load detected after {variant}, repeat this block", file=sys.stderr)
-                        mismatch = True
+                        failures.append(f"{workload} request {request_id} contended")
                 if args.measure:
                     measured = re.search(r"^\[runtime-measure\] (.+)$", log, re.M)
                     if not measured:
@@ -436,6 +553,14 @@ def main():
                         raise ValueError("Unexpected prompt trimming")
                     if args.step_trace or (args.trial == "step-trace" and variant == "B"):
                         validate_steps(row)
+                        print(workload, variant, "per-source efficiency", row["runtime"]["efficiency"], flush=True)
+                        if args.trial == "recycle-miss":
+                            counts = row["runtime"].get("recycling")
+                            if variant == "B" and counts is None:
+                                raise ValueError("Candidate did not report recycling diagnostics")
+                            if variant == "A" and counts and counts["candidates"]:
+                                raise ValueError("Recycling active on control")
+                            print(workload, variant, "recycling", counts, flush=True)
                         if fixed and variant == "B":
                             depths = [s["proposed"] for s in row["runtime"]["trace"]["steps"] if s["source"] == "native"]
                             if max(depths, default=0) != int(args.trial[-1]):
@@ -456,7 +581,8 @@ def main():
                         raise ValueError("Drive unexpectedly enabled for the control")
                 if workload == "copy":
                     row["correct_copy"] = proc.stdout.decode().replace("\r\n", "\n").strip() == prompt("copy").split("\n\n", 1)[1].strip()
-                    mismatch |= not row["correct_copy"]
+                    if not row["correct_copy"]:
+                        failures.append(f"{workload} request {request_id} incorrect copy")
                 if not proc.stdout.strip() or row["cached"] or row["output_tokens"] <= 0:
                     raise ValueError("Empty answer or unexpected prompt cache hit")
                 if (args.gtt is not None or args.host_mib is not None) and "host_mib" not in row:
@@ -474,7 +600,7 @@ def main():
                     row["blocks"] = re.findall(r"\[mtp-profile\] block accepted=(\d+/\d+)", log)
                     if workload in ("edit", "header") and variant == "B" and not row["blocks"]:
                         print(f"{workload}: no long matches were verified", file=sys.stderr)
-                        mismatch = True
+                        failures.append(f"{workload} request {request_id} no verified blocks")
                 if workload in ("edit", "header"):
                     answer = proc.stdout.decode().replace("\r\n", "\n").strip()
                     expected = (EDIT_SOURCE.replace("summarize(", "summarize_orders(")
@@ -482,7 +608,7 @@ def main():
                     row["correct_edit"] = answer == expected.strip()
                     if not row["correct_edit"]:
                         print(f"{workload}: output does not match the requested edit", file=sys.stderr)
-                    mismatch |= not row["correct_edit"]
+                        failures.append(f"{workload} request {request_id} incorrect edit")
                 record(row)
                 print({k: v for k, v in row.items() if k != "runtime"}, flush=True)
                 if args.require_mtp and not (row.get("mtp_attached") and row.get("native_drafted", 0) > 0 and not row["mtp_warnings"]):
@@ -490,27 +616,33 @@ def main():
                 rows.append(row)
             for v in sorted({r["variant"] for r in rows}):
                 group = [r for r in rows if r["variant"] == v]
-                print(workload, v, "medians", {k: statistics.median(r[k] for r in group)
-                                               for k in ("load_ms", "prefill", "decode", "wall_s")})
+                medians = {k: statistics.median(r[k] for r in group)
+                           for k in ("load_ms", "prefill", "decode", "wall_s")}
+                print(workload, v, "medians", medians)
+                summary["medians"].append(dict(workload=workload, variant=v, **medians))
             if len({(r["input_tokens"], r["output_tokens"], r["stdout_sha256"]) for r in rows}) != 1:
                 print(f"{workload}: greedy output or token counts differed", file=sys.stderr)
-                mismatch = True
-            if args.trial == "ranked-lookup" and not any(
+                failures.append(f"{workload} output or token count mismatch")
+            if lookup_trial and not any(
                     r["variant"] == "B" and "lookup" in s["eligible"]
                     for r in rows for s in r["runtime"]["trace"]["steps"]):
                 raise ValueError("Lookup unavailable on candidate")
+            if args.trial == "recycle-miss" and not any(
+                    r["runtime"]["recycling"]["verified"] for r in rows if r["variant"] == "B"):
+                print(f"{workload}: no recycled tokens reached verification", file=sys.stderr)
+                failures.append(f"{workload} no verified recycling candidates")
             for key in ("token_sha256", "text_sha256"):
                 observed = {r["runtime"][key] for r in rows if key in r.get("runtime", {})}
                 if len(observed) > 1:
                     print(f"{workload}: {key} differed", file=sys.stderr)
-                    mismatch = True
+                    failures.append(f"{workload} {key} mismatch")
             if fixed:
                 placements = {(r["vram_layers"], r["host_layers"], r["cpu_layers"], r["slots"],
                                tuple(i for i, _ in r["runtime"]["layers"]), r["runtime"]["kv"],
                                r["runtime"]["draft_memory"]["verify_device_bytes"]) for r in rows}
                 if len(placements) != 1:
                     print(f"{workload}: unmatched placement or verifier reservation", file=sys.stderr)
-                    mismatch = True
+                    failures.append(f"{workload} different placement or reservation")
             if paired:
                 for metric in ("prefill", "decode"):
                     print(workload, metric, "paired", control.paired(rows, metric))
@@ -522,15 +654,15 @@ def main():
                         if before <= 0 or after * 100 < before * (100 + gain):
                             print(f"{workload} pair {i // 2 + 1} decode below +{gain:g}% "
                                   f"({before} -> {after} tok/s)", file=sys.stderr)
-                            mismatch = True
+                            failures.append(f"{workload} pair {i // 2 + 1} decode below +{gain:g}%")
                     if not args.require_double:
                         continue
                     for metric in ("prefill", "decode"):
                         if a[metric] <= 0 or b[metric] < 2 * a[metric]:
                             print(f"{workload} pair {i // 2 + 1} {metric} below 2x "
                                   f"({a[metric]} -> {b[metric]} tok/s)", file=sys.stderr)
-                            mismatch = True
-    return int(mismatch)
+                            failures.append(f"{workload} pair {i // 2 + 1} {metric} below 2x")
+    return int(bool(failures))
 
 
 if __name__ == "__main__":
