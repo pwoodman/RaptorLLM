@@ -26,7 +26,7 @@ struct Args {
     models_dir: Option<PathBuf>,
     #[arg(long)]
     extra_models_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = 16384)]
+    #[arg(long, default_value_t = 250_000)]
     max_ctx: usize,
     #[arg(long, env = "OCAK_GPU")]
     gpu: Option<String>,
@@ -375,8 +375,9 @@ impl Desktop {
                 1 if !self.busy(Job::Update) && active["id"] == id => {
                     self.smoke_result["backend"] = active["backend"].clone();
                     self.chat.input = "Reply with just the word hello.".into();
-                    self.chat.limit = 96;
-                    self.chat.thinking = Some(false);
+                    let settings = self.chat.generation(&id);
+                    settings.limit = Some(96);
+                    settings.thinking = Some(false);
                     self.submit();
                     self.smoke_step = 2;
                 }
@@ -409,4 +410,10 @@ impl Drop for Desktop {
             job.abort();
         }
     }
+}
+
+#[test]
+fn desktop_context_default_and_override() {
+    assert_eq!(Args::parse_from(["RaptorLLM"]).max_ctx, 250_000);
+    assert_eq!(Args::parse_from(["RaptorLLM", "--max-ctx", "8192"]).max_ctx, 8192);
 }

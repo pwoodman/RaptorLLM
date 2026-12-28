@@ -50,6 +50,38 @@ fn catalog() -> &'static Value {
     static DATA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("catalog.json")).expect("packaged catalog"))
 }
+
+const CATEGORIES: [&str; 5] = ["Top 10", "General", "Coding", "Reasoning", "Vision"];
+
+fn curated_models(category: &str, query: &str) -> Vec<&'static Value> {
+    let models = list(&catalog()["models"]);
+    if query.trim().is_empty() {
+        return list(&catalog()["picks"][category])
+            .iter()
+            .filter_map(|repo| models.iter().find(|m| m["repo"] == *repo))
+            .collect();
+    }
+    let query = query.to_lowercase();
+    models
+        .iter()
+        .filter(|model| {
+            let tasks = list(&model["tasks"]);
+            if category != CATEGORIES[0] && !tasks.iter().any(|task| task == category) {
+                return false;
+            }
+            let fields = ["name", "author", "description", "quant", "repo", "file"];
+            let text = fields
+                .iter()
+                .map(|key| txt(&model[*key]))
+                .chain(tasks.iter().map(txt))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            query.split_whitespace().all(|term| text.contains(term))
+        })
+        .collect()
+}
+
 fn repo_id(input: &str) -> Option<String> {
     let input = input.trim().strip_prefix("https://huggingface.co/").unwrap_or(input.trim());
     let mut parts = input.split('/');
@@ -133,26 +165,33 @@ impl Desktop {
         for m in models {
             let id = txt(&m["id"]);
             let active = self.status["active"]["id"] == id;
+            let text = m["is_mmproj"] != true && list(&m["modalities"]).iter().any(|v| v == "text");
+            let native_text = text && m["engine"] == "native-vulkan";
             ui.push_id(id, |ui| {
                 super::ui::card(ui, |ui| {
                     ui.label(RichText::new(id).size(17.).strong());
-                    ui.weak(format!(
-                        "{}   ·   {}   ·   {}   ·   {}   ·   {}",
-                        txt(&m["arch"]),
-                        txt(&m["quant"]),
-                        size(&m["size_bytes"]),
-                        txt(&m["engine"]),
-                        match txt(&m["residency"]) {
+                    ui.horizontal_wrapped(|ui| {
+                        let state = match txt(&m["residency"]) {
                             "active_gpu" => "Loaded",
                             "warm_sleep" => "Unloaded",
                             "cold_catalog" => "On disk",
                             other => other,
-                        }
-                    ));
+                        };
+                        ui.colored_label(if active { MINT } else { MUTED }, state);
+                        ui.separator();
+                        ui.strong(size(&m["size_bytes"]));
+                        ui.weak(txt(&m["arch"]));
+                        ui.weak(txt(&m["engine"]));
+                    });
+                    let quant = txt(&m["quant"]);
+                    if !quant.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(format!("Quantization: {quant}")).small().color(MUTED)).truncate())
+                            .on_hover_text(quant);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if !m["is_mmproj"].as_bool().unwrap_or(false) {
-                            let text = list(&m["modalities"]).iter().any(|v| v == "text");
                             if text && ui.add(super::ui::primary("Chat with this model")).clicked() {
+                                self.chat.estimate = Value::Null;
                                 self.selected = id.to_owned();
                                 self.page = Page::Chat;
                             }
@@ -163,7 +202,7 @@ impl Desktop {
                             {
                                 self.post(Job::Update, &format!("models/{}/{op}", escape(id)), json!({}));
                             }
-                            if text && m["engine"] == "native-vulkan" && self.status["drive_available"] == true {
+                            if native_text && self.status["drive_available"] == true {
                                 let open = self.library.drive["model"] == id;
                                 if ui.button(if open { "Hide Raptor Drive" } else { "Raptor Drive" }).clicked() {
                                     self.library.drive = Value::Null;
@@ -199,19 +238,9 @@ impl Desktop {
                             self.library.confirmation.clear();
                         }
                     }
-                    if m["engine"] == "native-vulkan" {
-                        ui.collapsing("Context window", |ui| {
-                            let n = self
-                                .library
-                                .context
-                                .entry(id.into())
-                                .or_insert(m["context_override"].as_u64().unwrap_or(0) as usize);
-                            ui.add(egui::DragValue::new(n).range(0..=262144).speed(128));
-                            let n = *n;
-                            ui.weak(format!("0 uses the default. Current request is {} tokens.", m["requested_context"]));
-                            if ui.button("Apply context and unload").clicked() {
-                                self.post(Job::Update, "context", json!({"model":id,"context":n}));
-                            }
+                    if native_text {
+                        ui.collapsing(format!("Context window · {} tokens", m["requested_context"]), |ui| {
+                            self.context_settings(ui, &m)
                         });
                     }
                     if self.library.drive["model"] == id {
@@ -221,6 +250,50 @@ impl Desktop {
             });
         }
     }
+    pub(super) fn context_settings(&mut self, ui: &mut Ui, model: &Value) {
+        let id = txt(&model["id"]);
+        let active = self.status["active"]["id"] == id;
+        let saved = model["context_override"].as_u64().unwrap_or_default() as usize;
+        let max = model["training_context"].as_u64().filter(|n| *n > 0).unwrap_or(262144).min(262144) as usize;
+        let pending = self.busy(Job::Update) || self.busy(Job::Estimate);
+        let context = self.library.context.entry(id.to_owned()).or_insert(saved);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Context window");
+            ui.weak(format!("Requested: {}", model["requested_context"]));
+            if active {
+                ui.colored_label(MINT, format!("Loaded: {}", self.status["active"]["max_ctx"]));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(context, 0, "Default");
+            for (value, label) in [(16384, "16K"), (65536, "64K"), (131072, "128K"), (250_000, "250K")] {
+                if value <= max {
+                    ui.selectable_value(context, value, label);
+                }
+            }
+            if max >= 2048 {
+                if *context == 0 {
+                    if ui.button("Custom").clicked() {
+                        *context = (model["requested_context"].as_u64().unwrap_or_default() as usize).clamp(2048, max);
+                    }
+                } else {
+                    ui.add(egui::DragValue::new(context).range(2048..=max).speed(128));
+                }
+            }
+        });
+        let value = *context;
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!pending && value != saved, ui::primary("Save context")).clicked() {
+                self.chat.estimate = Value::Null;
+                self.post(Job::Update, "context", json!({"model":id,"context":value}));
+            }
+            ui.weak(format!("Maximum: {max} tokens"));
+        });
+        if active && value != saved {
+            ui.weak("Changing the effective context unloads this model.");
+        }
+    }
+
     fn drive(&mut self, ui: &mut Ui, id: &str) {
         let d = self.library.drive.clone();
         let active = self.status["active"]["id"] == id;
@@ -346,17 +419,30 @@ impl Desktop {
         }
     }
     pub fn hub(&mut self, ui: &mut Ui) {
+        if self.busy(Job::Files) {
+            ui.label("Looking up GGUF files…");
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
+            let width = ui.available_width() - if self.library.query.is_empty() { 150. } else { 220. };
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.library.query)
-                    .hint_text("Filter picks, search Hugging Face, or paste owner/repository")
-                    .desired_width(400.),
+                    .hint_text("Filter models or paste owner/repository")
+                    .margin(egui::Margin::symmetric(10, 7))
+                    .desired_width(width),
             );
             if response.changed() {
                 self.library.results = Value::Null;
                 self.library.files = Value::Null;
             }
+            if !self.library.query.is_empty() && ui.button("Clear").clicked() {
+                self.library.query.clear();
+                self.library.results = Value::Null;
+                self.library.files = Value::Null;
+                response.request_focus();
+            }
             if ui.button("Search online").clicked() || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                self.library.files = Value::Null;
                 if let Some(repo) = repo_id(&self.library.query) {
                     self.open_repo(&repo);
                 } else {
@@ -367,10 +453,6 @@ impl Desktop {
                 }
             }
         });
-        if self.busy(Job::Files) {
-            ui.label("Looking up GGUF files…");
-            return;
-        }
         if !self.library.files.is_null() {
             if ui.button("Back to results").clicked() {
                 self.library.files = Value::Null;
@@ -381,10 +463,18 @@ impl Desktop {
             self.review_files(ui);
             return;
         }
-        let cats = ["Top 10", "General", "Coding", "Reasoning", "Vision"];
         ui.horizontal_wrapped(|ui| {
-            for (i, name) in cats.iter().enumerate() {
-                if ui.selectable_value(&mut self.library.category, i, *name).clicked() {
+            for (i, name) in CATEGORIES.iter().enumerate() {
+                let label = if i == 0 && !self.library.query.trim().is_empty() {
+                    "All"
+                } else {
+                    *name
+                };
+                if ui
+                    .selectable_label(self.library.results.is_null() && self.library.category == i, label)
+                    .clicked()
+                {
+                    self.library.category = i;
                     self.library.results = Value::Null;
                 }
             }
@@ -400,32 +490,48 @@ impl Desktop {
             }
             return;
         }
-        let cat = cats[self.library.category];
-        let query = self.library.query.trim().to_lowercase();
-        let models = list(&catalog()["models"]);
-        let picks: Vec<_> = if query.is_empty() {
-            list(&catalog()["picks"][cat])
-                .iter()
-                .filter_map(|repo| models.iter().find(|m| m["repo"] == *repo))
-                .collect()
-        } else {
-            models.iter().filter(|m| m.to_string().to_lowercase().contains(&query)).collect()
-        };
+        let picks = curated_models(CATEGORIES[self.library.category], &self.library.query);
         if picks.is_empty() {
-            ui.label("No curated models match. Try another filter or search Hugging Face.");
+            ui::card(ui, |ui| {
+                ui.heading("No matching models");
+                ui.weak("Try another category or use Search online to look on Hugging Face.");
+                if ui.button("Reset filters").clicked() {
+                    self.library.query.clear();
+                    self.library.category = 0;
+                }
+            });
         }
-        for model in picks {
-            super::ui::card(ui, |ui| {
-                ui.label(RichText::new(txt(&model["name"])).strong().size(18.));
-                ui.label(txt(&model["description"]));
-                ui.weak(format!(
-                    "{}   ·   {}   ·   {}",
-                    txt(&model["repo"]),
-                    txt(&model["quant"]),
-                    size(&model["size"])
-                ));
-                if ui.button("Review files").clicked() {
-                    self.open_repo(txt(&model["repo"]));
+        let columns = if ui.available_width() >= 890. { 2 } else { 1 };
+        for row in picks.chunks(columns) {
+            ui.columns(columns, |cells| {
+                for (cell, model) in cells.iter_mut().zip(row) {
+                    ui::card(cell, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(txt(&model["name"])).strong().size(19.));
+                            let params = &model["params"];
+                            let count = params.as_str().map(str::to_owned).unwrap_or_else(|| params.to_string());
+                            ui.colored_label(LILAC, format!("{count}B"));
+                            ui.weak(txt(&model["author"]));
+                        });
+                        ui.vertical(|ui| {
+                            if columns > 1 {
+                                ui.set_min_height(2. * ui.text_style_height(&egui::TextStyle::Body));
+                            }
+                            ui.label(txt(&model["description"]));
+                        });
+                        let repo = txt(&model["repo"]);
+                        ui.add(egui::Label::new(RichText::new(repo).small().color(MUTED)).truncate())
+                            .on_hover_text(repo);
+                        ui.horizontal(|ui| {
+                            ui.colored_label(MINT, size(&model["size"]));
+                            ui.weak(txt(&model["quant"]));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(RichText::new("Review files").color(MINT)).clicked() {
+                                    self.open_repo(repo);
+                                }
+                            });
+                        });
+                    });
                 }
             });
         }
@@ -591,6 +697,17 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn curated_search_respects_tasks_and_matches_across_fields() {
+        assert!(curated_models("Coding", "liquid").is_empty());
+        assert_eq!(curated_models("General", "liquid")[0]["name"], "LFM3");
+        let found = curated_models("Vision", "  GOOGLE   e4b ");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["params"], "E4");
+        assert!(curated_models("Top 10", "downloads").is_empty());
+        assert_eq!(curated_models("Top 10", "   ")[0]["repo"], catalog()["picks"]["Top 10"][0]);
+    }
+
     #[test]
     fn catalog_integrity() {
         for picks in catalog()["picks"].as_object().unwrap().values() {

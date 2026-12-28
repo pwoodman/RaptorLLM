@@ -1,8 +1,8 @@
 use super::*;
 use egui::{vec2, Frame, Margin, Stroke};
 
-const PANEL: Color32 = Color32::from_rgb(18, 31, 43);
-const EDGE: Color32 = Color32::from_rgb(48, 70, 84);
+pub(super) const PANEL: Color32 = Color32::from_rgb(18, 31, 43);
+pub(super) const EDGE: Color32 = Color32::from_rgb(48, 70, 84);
 
 pub fn theme(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
@@ -62,17 +62,27 @@ fn raptor_texture(ui: &Ui) -> egui::TextureHandle {
 
 pub fn mark(ui: &mut Ui, width: f32) {
     let tex = raptor_texture(ui);
-    let uv = egui::Rect::from_min_max(egui::pos2(0., 0.22), egui::pos2(1., 0.78));
-    ui.add(egui::Image::new((tex.id(), vec2(width, width * uv.height()))).uv(uv));
+    ui.add(egui::Image::new((tex.id(), vec2(width, width))));
 }
 
 pub fn primary(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).strong().color(INK)).fill(MINT)
 }
 
+fn sidebar_toggle(ui: &mut Ui, expanded: bool) -> egui::Response {
+    let label = if expanded { "Hide sidebar" } else { "Show sidebar" };
+    let response = ui.add(egui::Button::new("").min_size(vec2(34., 32.)).frame(false));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let stroke = Stroke::new(1.5_f32, if response.hovered() || response.has_focus() { MINT } else { MUTED });
+    let rect = egui::Rect::from_center_size(response.rect.center(), vec2(19., 16.));
+    ui.painter().rect_stroke(rect, 3, stroke, egui::StrokeKind::Middle);
+    ui.painter().vline(rect.left() + 6., rect.y_range(), stroke);
+    response.on_hover_text(label)
+}
+
 fn frosted_rail(ui: &Ui) {
     let rect = ui.max_rect().expand(14.);
-    let glow = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), (rect.top() + 235.).min(rect.bottom())));
+    let glow = egui::Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), (rect.top() + 160.).min(rect.bottom())));
     let base = Color32::from_rgb(15, 27, 39);
     ui.painter().rect_filled(rect, 0., base);
     let mut mesh = egui::Mesh::default();
@@ -105,6 +115,61 @@ const NAV: &[(Page, &str)] = &[
     (Page::Activity, "Performance"),
     (Page::Settings, "Settings"),
 ];
+
+fn nav_button(ui: &mut Ui, page: Page, name: &str, count: usize, selected: bool) -> egui::Response {
+    let id = ui.make_persistent_id(name);
+    let icon = egui::Atom::custom(id, vec2(20., 20.));
+    let mut button = egui::Button::selectable(selected, (icon, name))
+        .min_size(vec2(ui.available_width(), 33.))
+        .right_text(if count > 0 { count.to_string() } else { String::new() });
+    if selected {
+        button = button.stroke(Stroke::new(1_f32, Color32::from_rgb(72, 130, 139)));
+    }
+    let response = button.atom_ui(ui);
+    if let Some(rect) = response.rect(id) {
+        let stroke = Stroke::new(1.6_f32, if selected || response.response.hovered() { MINT } else { MUTED });
+        let p = ui.painter();
+        let at = |x, y| rect.center() + vec2(x, y);
+        let line = |points: &[(f32, f32)]| {
+            p.add(egui::Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
+        };
+        match page {
+            Page::Chat => line(&[
+                (-7., -6.),
+                (7., -6.),
+                (7., 4.),
+                (-1., 4.),
+                (-6., 8.),
+                (-6., 4.),
+                (-7., 4.),
+                (-7., -6.),
+            ]),
+            Page::Hub => {
+                p.circle_stroke(rect.center(), 8., stroke);
+                line(&[(-4., 4.), (-1., -1.), (4., -4.), (1., 1.), (-4., 4.)]);
+            }
+            Page::Library => {
+                for y in [-4., 0., 4.] {
+                    line(&[(-8., y), (0., y + 4.), (8., y)]);
+                }
+                line(&[(-8., -4.), (0., -8.), (8., -4.)]);
+            }
+            Page::Downloads => {
+                line(&[(0., -8.), (0., 3.)]);
+                line(&[(-5., -2.), (0., 3.), (5., -2.)]);
+                line(&[(-7., 3.), (-7., 7.), (7., 7.), (7., 3.)]);
+            }
+            Page::Activity => line(&[(-9., 0.), (-5., 0.), (-2., -7.), (2., 7.), (5., 0.), (9., 0.)]),
+            Page::Settings => {
+                for (x, y) in [(-3., -5.), (3., 0.), (-3., 5.)] {
+                    line(&[(-8., y), (8., y)]);
+                    p.circle_filled(at(x, y), 2., stroke.color);
+                }
+            }
+        }
+    }
+    response.response
+}
 
 impl Desktop {
     fn settings(&mut self, ui: &mut Ui) {
@@ -203,11 +268,22 @@ impl Desktop {
     }
     fn navigation(&mut self, ui: &mut Ui) {
         frosted_rail(ui);
-        ui.vertical_centered(|ui| {
-            mark(ui, ui.available_width().min(184.));
-            ui.label(RichText::new("RaptorLLM").strong().size(22.));
+        ui.horizontal(|ui| {
+            mark(ui, 43.);
+            ui.label(RichText::new("RaptorLLM").strong().size(21.));
         });
-        ui.add_space(12.);
+        ui.add_space(5.);
+        if ui
+            .add_enabled(
+                self.can_switch_chat(),
+                primary("+  New chat")
+                    .min_size(vec2(ui.available_width(), 36.))
+                    .right_text(RichText::new("Ctrl+N").small().color(INK)),
+            )
+            .clicked()
+        {
+            self.new_chat();
+        }
         let active_downloads = list(&self.queue["downloads"])
             .iter()
             .filter(|j| matches!(txt(&j["state"]), "running" | "queued" | "verifying"))
@@ -216,31 +292,12 @@ impl Desktop {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 4.;
             for &(page, name) in NAV {
-                let section = match page {
-                    Page::Chat => "WORKSPACE",
-                    Page::Hub => "MODELS",
-                    Page::Activity => "ENGINE",
-                    _ => "",
-                };
-                if !section.is_empty() {
-                    ui.add_space(6.);
-                    ui.label(RichText::new(section).small().color(MUTED));
-                }
                 let count = match page {
                     Page::Library => models,
                     Page::Downloads => active_downloads,
                     _ => 0,
                 };
-                let label = if count > 0 {
-                    format!("{name}  ·  {count}")
-                } else {
-                    name.to_owned()
-                };
-                let mut button = egui::Button::selectable(self.page == page, label).corner_radius(8);
-                if self.page == page {
-                    button = button.stroke(Stroke::new(1_f32, Color32::from_rgb(72, 130, 139)));
-                }
-                if ui.add_sized([ui.available_width(), 36.], button).clicked() {
+                if nav_button(ui, page, name, count, self.page == page).clicked() {
                     self.page = page;
                     if page == Page::Activity {
                         self.get(Job::Traces, "traces");
@@ -251,11 +308,8 @@ impl Desktop {
                 }
             }
         });
-        if self.page == Page::Chat {
-            ui.add_space(8.);
-            ui.separator();
-            self.history(ui);
-        }
+        ui.separator();
+        self.history(ui);
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -300,6 +354,14 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();
+        if self.can_switch_chat() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+            self.new_chat();
+        }
+        if self.can_switch_chat() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            egui::Popup::close_all(ctx);
+            self.sidebar = true;
+            self.chat.focus_search = true;
+        }
         self.status_bar(ctx);
         if self.sidebar {
             egui::SidePanel::left("nav")
@@ -311,12 +373,24 @@ impl eframe::App for Desktop {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(INK).inner_margin(Margin::same(20)))
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.small_button(if self.sidebar { "Hide menu" } else { "Show menu" }).clicked() {
+                ui.horizontal(|ui| {
+                    if sidebar_toggle(ui, self.sidebar).clicked() {
                         self.sidebar = !self.sidebar;
                     }
-                    ui.heading(NAV.iter().find(|(p, _)| *p == self.page).unwrap().1);
+                    let title = if self.page == Page::Chat {
+                        self.chat.title()
+                    } else {
+                        NAV.iter().find(|(p, _)| *p == self.page).unwrap().1
+                    };
                     let active = &self.status["active"];
+                    let reserve = if active.is_null() { 44. } else { 230. };
+                    ui.allocate_ui(vec2(ui.available_width() - reserve, 32.), |ui| {
+                        ui.add(egui::Label::new(RichText::new(title).strong().size(21.)).truncate())
+                            .on_hover_text(title);
+                    });
+                    if self.jobs.iter().any(|(j, _)| !matches!(j, Job::Queue | Job::Status | Job::Chat)) {
+                        ui.spinner();
+                    }
                     if !active.is_null() {
                         let name = format!("{}  ·  {}", txt(&active["backend"]), txt(&active["id"]));
                         if ui
@@ -327,13 +401,6 @@ impl eframe::App for Desktop {
                             self.page = Page::Library;
                             self.get(Job::Issues, "folders/library");
                         }
-                    } else if self.status.is_null() {
-                        ui.weak("Starting local engine");
-                    } else {
-                        ui.weak("No model loaded");
-                    }
-                    if self.jobs.iter().any(|(j, _)| !matches!(j, Job::Queue | Job::Status | Job::Chat)) {
-                        ui.spinner();
                     }
                 });
                 ui.separator();
