@@ -18,7 +18,7 @@ On Linux, install the Debian package with apt or the Arch package with pacman as
 
 ## Build and package
 
-Use a current Rust toolchain, a native linker and a Vulkan shader compiler on PATH. On Windows, install Visual Studio C++ Build Tools with the matching architecture. On Ubuntu install build-essential, glslc and libvulkan-dev. On Arch install base-devel, shaderc and vulkan-headers. Only the development and smoke test scripts need Python 3.
+Use a current Rust toolchain, a native linker and a Vulkan shader compiler on PATH. On Windows, install Visual Studio C++ Build Tools with the matching architecture. On Ubuntu install build-essential and libvulkan-dev. For Ubuntu 22.04 use the pinned glslangValidator setup in the [package workflow](../.github/workflows/packages.yml). On Arch install base-devel, shaderc and vulkan-headers. Only the development and smoke test scripts need Python 3.
 
 Run at the repository root with the host toolchain matching the intended package.
 

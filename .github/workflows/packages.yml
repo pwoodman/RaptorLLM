@@ -23,7 +23,16 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslc libvulkan-dev libgl1-mesa-dri libegl1 libxkbcommon0 xvfb xauth desktop-file-utils
+          sudo apt-get install -y libvulkan-dev libgl1-mesa-dri libegl1 libxkbcommon0 xvfb xauth desktop-file-utils unzip
+          # Jammy lacks a glslc package. Use the same glslang release as Windows.
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 -o glslang.zip https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-linux-x86_64-release.zip
+          echo 'ee144a7353953a92ab4f80847d352697fb5124b0b103a912ea6b005083f7d1ef  glslang.zip' | sha256sum --check
+          unzip -q glslang.zip bin/glslang
+          chmod +x bin/glslang
+          ln -s glslang bin/glslangValidator
+          bin/glslangValidator --version
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.97.0
