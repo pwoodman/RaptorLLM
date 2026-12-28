@@ -4,6 +4,8 @@
 
 Engine tags use `v1.1.0` style names. Pack tags use `drafter-<model-id>-v<version>`. Each pack has its own release, history, test report and raw measurements. The Windows updater follows the latest engine release. The pack publisher always passes `--latest=false`. Compatible pack updates require no new engine build. A new runtime algorithm or format still needs engine support.
 
+For local target-generated training and held-out domain measurements, see [Train and evaluate a domain drafter](DRIVE-TRAINING.md). Keep experimental v2 packs separate from the v1 release catalog.
+
 ## One-command Windows preparation
 
 From the repository root with the release CLI built, set `$model` to a GGUF or first shard and `$examples` to the original examples file. This example prepares a new local version. Choose a fresh version each time and use your GPU name.
@@ -28,7 +30,7 @@ Copy the previous version's `details.json` into this folder and update its model
 
 ## Test that exact file
 
-Close other GPU workloads. Choose the GPU and driver that actually ran the test. The command below requires native MTP for Qwen4. Omit `--require-mtp` for Muse. Both variants use the same release executable, weights, sampling settings and prompt. The tool verifies the pack hash reported by the CLI. It saves no prompts or generated text in the log.
+Close other GPU workloads. Choose the GPU and driver that actually ran the test. The command below requires native MTP for Qwen4. Omit `--require-mtp` for Muse. Every new Qwen measurement must report a positive native proposal count for each run. Only the original, unchanged Qwen 1.0.0 report predates this requirement. Both variants use the same release executable, weights, sampling settings and prompt. The tool verifies the pack hash reported by the CLI. It saves no prompts or generated text in the log.
 
 ```powershell
 $cli = "target/release/raptor-cli.exe"
@@ -36,7 +38,7 @@ $driver = (Get-CimInstance Win32_VideoController | Where-Object Name -Like '*906
 python scripts/gpu_bench.py --cli $cli --candidate-cli $cli --drive-pack "$folder/pack.raptor" --model $model --gpu "RX 9060 XT" --driver $driver --ctx 16384 --tokens 96 --workloads audit code copy --require-mtp --out "$folder/runs.jsonl"
 ```
 
-Review the log and exit code. Missing or incomplete runs require another test. Investigate output differences or a failed copy check before publishing. A high copy acceptance rate alone gives little evidence of better coding performance. Compare Rust and audit generation separately. Use the input rates and load times to distinguish inference from startup. The log contains GGUF filename, hardware information and hashes. Review it for private information before committing.
+Review the log and exit code. Missing or incomplete runs require another test. Catalog generation and publication both reject output differences or a failed exact-copy check. Keep failed experiments outside the release catalog. A high copy acceptance rate alone gives little evidence of better coding performance. Compare Rust and audit generation separately. Use the input rates and load times to distinguish inference from startup. The log contains GGUF filename, hardware information and hashes. Review it for private information before committing.
 
 ## Generate and publish
 

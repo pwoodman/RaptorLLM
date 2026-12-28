@@ -44,10 +44,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python ci/package_windows.py --release-dir target/windows-release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $setup = Get-Item target/windows-release/*setup.exe
-          $dest = Join-Path $env:RUNNER_TEMP 'Raptor Test Install'
-          $result = Start-Process -FilePath $setup.FullName -ArgumentList "/quiet `"/dir=$dest`"" -WindowStyle Hidden -Wait -PassThru
-          if ($result.ExitCode -ne 0 -or !(Test-Path -LiteralPath "$dest/update.ps1")) { throw "Setup failed" }
+          python ci/smoke_windows.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with: { name: windows, path: "target/windows-release/*" }
 

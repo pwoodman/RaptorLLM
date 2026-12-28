@@ -198,3 +198,5 @@ For another machine, choose its actual GPU name from `raptor-cli hw`. Use the sa
 * JSONL contains a hardware and build header followed by individual measurements. Load time comes from the engine. Prefill and decode rates exclude load. Wall time includes startup, generation and process shutdown. A fresh process can still benefit from OS file and shader caches.
 * A nonzero exit indicates a failed check or a run error. Compare token counts and SHA-256 of the visible CLI answer before interpreting speed. Matching text on these prompts does not establish general model accuracy, identical logits or sampled distribution equivalence.
 * Expert layer locations describe the backing storage for routed weights. Host-backed layers can use a VRAM cache and GPU computation. The placement log excludes other allocations such as dense weights, scratch and KV buffers.
+
+See [plain decoding diagnostics](DECODE-STUDY.md) to compare solo and concurrent generation with drafting disabled.
