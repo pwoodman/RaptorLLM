@@ -86,7 +86,10 @@ mod windows {
         let stage = tempfile::tempdir_in(dest)?;
         let backup = tempfile::tempdir_in(dest)?;
         let mut zip = ZipArchive::new(Cursor::new(payload))?;
-        let files = zip.file_names().map(PathBuf::from).collect::<Vec<_>>();
+        let files = zip
+            .file_names()
+            .map(|name| name.map(|s| PathBuf::from(s.as_ref())))
+            .collect::<Result<Vec<_>, _>>()?;
         for name in [
             "RaptorLLM.exe",
             "raptor-cli.exe",
