@@ -48,6 +48,10 @@ export type Trace = {
   stream: boolean
 }
 export type History = { session: string; rows: Trace[] }
+// Resolve against the complete history in selection order, before search, sort or pagination.
+export function pinnedRuns(rows: Trace[], ids: string[]) {
+  return ids.flatMap((id) => rows.find((r) => r.id === id) ?? [])
+}
 export type TracePage = History & { after?: string | null; limit?: number; since?: number }
 export function mergeHistory(previous: History, page: TracePage): History {
   if (!page.after || previous.rows.at(-1)?.id !== page.after) return page

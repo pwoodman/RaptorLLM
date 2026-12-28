@@ -1,12 +1,41 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 if __package__:
+    from . import tune_placement as tune
     from .tune_placement import candidates, choose
 else:
+    import tune_placement as tune
     from tune_placement import candidates, choose
 
 
 class PlacementTest(unittest.TestCase):
+    def test_calibration_excludes_concurrent_runs_and_overrides(self):
+        def fake(cmd, env, **kwargs):
+            self.assertFalse(any(k.upper().startswith(("OCAK_", "RAPTOR_")) for k in env))
+            with self.assertRaises(OSError), tune.bench_control.reservation():
+                self.fail("calibration released the GPU reservation early")
+            if cmd[-1] == "hw":
+                return subprocess.CompletedProcess(cmd, 0, b"[0] GPU (discrete, subgroup=32) *", b"")
+            log = b"Loaded test on Vulkan in 100 ms\nprompt: 30 tok (cache=0) 120 tok/s | decode: 96 tok 30 tok/s"
+            return subprocess.CompletedProcess(cmd, 0, b"test", log)
+
+        with tempfile.TemporaryDirectory() as d:
+            args = ["tune", "--cli", __file__, "--model", __file__, "--gpu", "GPU",
+                    "--out", str(Path(d) / "result.json")]
+            with (patch.object(sys, "argv", args), patch.dict(os.environ, OCAK_MTP_FROM="stale", RAPTOR_DRAFT="on"),
+                  patch.object(tempfile, "gettempdir", return_value=d), patch.object(subprocess, "run", fake),
+                  patch("sys.stdout")):
+                tune.main()
+                self.assertTrue(Path(args[-1]).is_file())
+                with tune.bench_control.reservation():
+                    pass
+
     def test_no_forced_cpu_without_spill(self):
         for layout in ({}, {"dense_spill": False}, {"host_layers": 0, "cpu_layers": 0}):
             self.assertEqual(candidates(layout), {})

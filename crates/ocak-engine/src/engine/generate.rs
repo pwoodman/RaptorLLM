@@ -841,14 +841,10 @@ impl NativeEngine {
         let fixed = crate::draft_gate::fixed_depth()
             .filter(|_| self.native_mtp && use_mtp && verify_greedy && !has_images)
             .map(|k| k.min(n_drafts));
-        let ranked = use_lookup
-            && self.prompt_lookup
-            && !has_images
-            && verify_greedy
-            && !use_self
-            && !use_draft
-            && !use_dflash
-            && std::env::var("RAPTOR_RANKED_LOOKUP").is_ok_and(|s| s == "1");
+        let greedy_lookup = use_lookup && self.prompt_lookup && !has_images && verify_greedy && !use_self && !use_draft && !use_dflash;
+        let ranked = greedy_lookup && std::env::var("RAPTOR_RANKED_LOOKUP").is_ok_and(|s| s == "1");
+        let recycle = greedy_lookup && !ranked && crate::lookup::Successors::enabled(std::env::var_os("RAPTOR_RECYCLE_MISS").as_deref());
+        let mut successors = None;
         let mut suffix = None;
         let auto = crate::draft_gate::automatic()
             && (use_mtp || use_lookup)
@@ -1023,6 +1019,7 @@ impl NativeEngine {
                 logits_buf.copy_from_slice(self.exec.logits());
                 eval_len = shifted.len();
                 suffix = None;
+                successors = None;
                 tokens = shifted;
                 continue 'gen;
             }
@@ -1220,10 +1217,15 @@ impl NativeEngine {
                             None => {
                                 let (mut ids, len) = if ranked && k > 0 {
                                     suffix.get_or_insert_with(crate::lookup::SuffixIndex::new).propose(&tokens, k)
+                                } else if recycle && k > 0 {
+                                    successors.get_or_insert_with(crate::lookup::Successors::new).propose(&tokens, k)
                                 } else {
                                     lookup_draft(&tokens, k)
                                 };
-                                let mut worth = self.lookup_gate.worth(len);
+                                // A recycled singleton must clear the same gate as the weakest
+                                // ordinary match. It still goes through full target verification.
+                                let recycled = recycle && len == 0 && !ids.is_empty();
+                                let mut worth = self.lookup_gate.worth(if recycled { 3 } else { len });
                                 if auto && worth && !ids.is_empty() {
                                     let keep = lookup_cost.choose(ids.len(), ids.len(), pos, false);
                                     worth = keep > 0;
@@ -1233,6 +1235,7 @@ impl NativeEngine {
                                 }
                                 if let Some(d) = &mut decision {
                                     d.requested = k;
+                                    d.recycled = recycled;
                                     d.lookup_ms += t0.elapsed().as_secs_f64() * 1000.;
                                     d.reason = if k == 0 {
                                         "budget"

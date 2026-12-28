@@ -44,6 +44,103 @@ pub(crate) fn lookup_draft(tokens: &[u32], k: usize) -> (Vec<u32>, usize) {
     if k == 0 || len < 4 {
         return (Vec::new(), 0);
     }
+    // Every 6- or 4-gram also ends in the last three tokens. Scan their shared
+    // endpoint once, keeping the newest match in each tier. The start of a
+    // winning n-gram must lie inside the window even if its left extension does not.
+    let lo = len.saturating_sub(WINDOW);
+    let mut best = None;
+    let mut need = 3;
+    let last = tokens[len - 1];
+    let mut high = len;
+    while high > lo + 3 {
+        let low = high.saturating_sub(64).max(lo + 3);
+        // Slice membership can skip a whole chunk of unrelated tokens at once.
+        if tokens[high - 2] == last || tokens[low - 1..high - 1].contains(&last) {
+            for end in (low..high).rev() {
+                if tokens[end - 1] != last || tokens[end - 3..end - 1] != tokens[len - 3..len - 1] {
+                    continue;
+                }
+                if need >= 4 && (end < lo + 4 || tokens[end - 4] != tokens[len - 4]) {
+                    continue;
+                }
+                let same = tokens[..end - 3].iter().rev().zip(tokens[..len - 3].iter().rev());
+                let matched = 3 + same.take(MAX_MATCH - 3).take_while(|(a, b)| a == b).count();
+                let available = matched.min(end - lo);
+                if available >= need {
+                    if available >= 6 {
+                        return (tokens[end..][..k.min(len - end)].to_vec(), matched);
+                    }
+                    best = Some((end, matched));
+                    need = if available >= 4 { 6 } else { 4 };
+                }
+            }
+        }
+        high = low;
+    }
+    match best {
+        Some((end, matched)) => (tokens[end..][..k.min(len - end)].to_vec(), matched),
+        None => (Vec::new(), 0),
+    }
+}
+
+#[cfg(test)]
+#[path = "lookup/recency.rs"]
+mod recency;
+
+/// A bounded, request-local fallback for greedy lookup misses.
+/// Only observe tokens already committed by the caller. A slot collision or a
+/// contradictory successor starts a new run of evidence.
+pub(crate) struct Successors {
+    entries: Box<[(u32, u32, u32)]>,
+    indexed: usize,
+}
+
+impl Successors {
+    const SIZE: usize = 1024;
+
+    pub fn enabled(setting: Option<&std::ffi::OsStr>) -> bool {
+        setting.is_none_or(|value| value == "1")
+    }
+
+    pub fn new() -> Self {
+        Self {
+            entries: vec![(0, 0, 0); Self::SIZE].into_boxed_slice(),
+            indexed: 0,
+        }
+    }
+
+    /// The caller discards this table on context shift or handoff. Repeated
+    /// queries at the same position never reinforce a tentative prediction.
+    pub fn propose(&mut self, history: &[u32], room: usize) -> (Vec<u32>, usize) {
+        let (mut chain, matched) = lookup_draft(history, room);
+        if room > 0 && chain.is_empty() && !history.is_empty() {
+            for pair in history[self.indexed.saturating_sub(1)..].windows(2) {
+                let (from, next) = (pair[0], pair[1]);
+                let slot = &mut self.entries[from as usize % Self::SIZE];
+                if (slot.0, slot.1) == (from, next) {
+                    slot.2 = (slot.2 + 1).min(3);
+                } else {
+                    *slot = (from, next, 1);
+                }
+            }
+            self.indexed = history.len();
+            let id = history[history.len() - 1];
+            let (from, next, count) = self.entries[id as usize % Self::SIZE];
+            if from == id && count == 3 {
+                chain.push(next);
+            }
+        }
+        (chain, matched)
+    }
+}
+
+#[cfg(test)]
+fn original_lookup(tokens: &[u32], k: usize) -> (Vec<u32>, usize) {
+    const WINDOW: usize = 32 * 1024;
+    let len = tokens.len();
+    if k == 0 || len < 4 {
+        return (Vec::new(), 0);
+    }
     let lo = len.saturating_sub(WINDOW);
     for n in [6usize, 4usize, 3usize] {
         if len < n + 1 {
@@ -240,6 +337,40 @@ impl LookupGate {
 #[cfg(test)]
 mod tests {
     use super::{block_draft, lookup_draft, LookupGate, SuffixIndex};
+
+    #[test]
+    fn miss_only_preserves_matches_and_learns_committed_edges() {
+        let mut table = super::Successors::new();
+        let mut ids = vec![1, 2, 8, 1, 2, 9, 1];
+        for _ in 0..5 {
+            assert_eq!(table.propose(&ids, 7), (vec![], 0));
+        }
+        ids.extend([2, 10, 1]);
+        assert_eq!(table.propose(&ids, 0), (vec![], 0));
+        assert_eq!(table.propose(&ids, 7), (vec![2], 0));
+        assert_eq!(super::Successors::new().propose(&[1], 7), (vec![], 0));
+        // A correction invalidates the earlier run. The missed guess was never learned.
+        ids.extend([6, 11, 1]);
+        assert_eq!(table.propose(&ids, 7), (vec![], 0));
+        ids.extend([6, 12, 1, 6, 13, 1]);
+        assert_eq!(table.propose(&ids, 7), (vec![6], 0));
+        let collision = 1 + super::Successors::SIZE as u32;
+        ids.extend([6, collision, 6, 14, 1]);
+        assert_eq!(table.propose(&ids, 7), (vec![], 0));
+        ids.extend([5, 15, 1, 5, 16, 1, 5, 17, 1, 5, 19, 2, 8, 1]);
+        assert_eq!(table.propose(&ids, 7), super::lookup_draft(&ids, 7));
+        assert_eq!(table.propose(&ids, 7).0[0], 2);
+    }
+
+    #[test]
+    fn recycling_defaults_on_and_respects_explicit_opt_out() {
+        use super::Successors;
+        use std::ffi::OsStr;
+        assert!(Successors::enabled(None));
+        assert!(Successors::enabled(Some(OsStr::new("1"))));
+        assert!(!Successors::enabled(Some(OsStr::new("0"))));
+        assert!(!Successors::enabled(Some(OsStr::new("invalid"))));
+    }
 
     #[test]
     fn frequency_beats_recent_divergence_and_stays_request_local() {

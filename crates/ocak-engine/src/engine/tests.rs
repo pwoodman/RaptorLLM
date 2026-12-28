@@ -856,6 +856,7 @@ fn qwen3moe_slots_and_lookup_match_plain() {
 /// A dense model with part of every FFN on the CPU (`fit::CpuSplit`) must give the text it gives from VRAM: alone,
 /// with prompt-lookup drafts and in slots, where the GPU reads the host-memory part. One model per decode path (Gemma 4
 /// steps through the batched one). Skips absent models.
+#[cfg(feature = "vulkan")]
 #[test]
 fn cpu_split_matches_vram() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -997,6 +998,7 @@ fn hybrid_multi_slot_matches_solo_generate() {
     multi_slot_matches_solo(&model, &prompts, 2048, 256);
 }
 
+#[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "requires an exclusive Vulkan GPU and OCAK_QWEN4_TEST_MODEL with MTP"]
 fn qwen4_slot_mtp_matches_plain_and_streams() {

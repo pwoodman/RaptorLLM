@@ -16,6 +16,7 @@ from pathlib import Path
 EXPERIMENTS = {
     "step-trace": {"RAPTOR_STEP_TRACE": "1"},
     "ranked-lookup": {"RAPTOR_RANKED_LOOKUP": "1"},
+    "recycle-miss": {"RAPTOR_RECYCLE_MISS": "1"},
     **{f"fixed-{i}": {"RAPTOR_FIXED_DEPTH": str(i)} for i in (1, 2, 3)},
 }
 

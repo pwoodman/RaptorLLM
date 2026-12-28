@@ -202,6 +202,52 @@ export function draftSources(row?: Trace) {
   )
 }
 
+// These are accepted drafts only. Whole-step time includes rejected work and recovery.
+export function draftEfficiency(c?: DraftCounters) {
+  const valid = c && c.steps > 0 && c.accepted >= 0 && c.accepted <= c.proposed
+  return {
+    perStep: valid ? c.accepted / c.steps : null,
+    perMs: valid && c.step_ms > 0 && Number.isFinite(c.step_ms) ? c.accepted / c.step_ms : null,
+  }
+}
+
+// Match recorded conditions only. The journal intentionally omits the prompt and output.
+export function comparisonWarnings(a: Trace, b: Trace) {
+  const warnings: string[] = []
+  if ([a, b].some((t) => t.status !== 'success' || (t.gen_tokens ?? 0) <= 0))
+    warnings.push('Both runs must be successful generations.')
+  if (a.choices !== 1 || b.choices !== 1) warnings.push('Both runs must have one recorded choice.')
+  if (!a.model || !a.quant || a.model !== b.model || a.quant !== b.quant)
+    warnings.push('Model or quantization differs or is unknown.')
+  if (a.source !== b.source || a.endpoint !== b.endpoint || a.stream !== b.stream)
+    warnings.push('Request source, endpoint or streaming mode differs.')
+  if (
+    a.prompt_tokens == null ||
+    a.prompt_tokens !== b.prompt_tokens ||
+    a.cached_tokens == null ||
+    a.cached_tokens !== b.cached_tokens ||
+    a.gen_tokens !== b.gen_tokens
+  )
+    warnings.push('Token counts or prompt cache use differ or are unknown.')
+  if (
+    a.num_ctx == null ||
+    a.num_ctx !== b.num_ctx ||
+    a.max_tokens !== b.max_tokens ||
+    a.reasoning_effort !== b.reasoning_effort ||
+    a.reasoning_max_tokens !== b.reasoning_max_tokens
+  )
+    warnings.push('Check context, output limit and reasoning settings.')
+  if (
+    a.temperature == null ||
+    a.temperature !== b.temperature ||
+    a.top_k !== b.top_k ||
+    a.top_p !== b.top_p ||
+    (a.temperature > 0 && (a.seed == null || a.seed !== b.seed || a.top_k == null || a.top_p == null))
+  )
+    warnings.push('Sampling settings differ or are unknown.')
+  return warnings
+}
+
 // Each verified step advances one base token plus the emitted draft prefix.
 // Time the whole step, including misses, catch-up and rollback.
 export function stepRate(c?: DraftCounters) {

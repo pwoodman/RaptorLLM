@@ -4,6 +4,59 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 
+test('saved runs show only measured per-source rates and suppress unsafe or undefined changes', async () => {
+  const server = await createServer({
+    configFile: false,
+    server: { middlewareMode: true, hmr: false },
+    optimizeDeps: { noDiscovery: true },
+  })
+  try {
+    const { TraceComparison, TraceLog } = await server.ssrLoadModule('/src/TraceLog.tsx')
+    const mtp = { steps: 10, accepted: 8, proposed: 16, step_ms: 400, setup_ms: 20, verify_ms: 165 }
+    const a = {
+      id: 'one',
+      model: 'tiny',
+      timestamp: 1000,
+      status: 'success',
+      choices: 1,
+      quant: 'Q4',
+      gen_tokens: 20,
+      prompt_tokens: 50,
+      cached_tokens: 0,
+      num_ctx: 2048,
+      temperature: 0,
+      prompt_speed: 500,
+      gen_speed: 40,
+      drafting: { mtp, plain: { steps: 5, proposed: 0 } },
+    }
+    const b = {
+      ...a,
+      id: 'two',
+      timestamp: 2000,
+      gen_speed: 50,
+      prompt_speed: 400,
+      drafting: { mtp: { ...mtp, step_ms: 0 }, lookup: { ...mtp, accepted: 0 } },
+    }
+    const html = (right) => renderToStaticMarkup(createElement(TraceComparison, { a, b: right }))
+    const comparison = html(b)
+    assert.match(comparison, /Decode \(tok\/s\)<\/th><td>40<\/td><td>50<\/td><td>\+25%/)
+    assert.match(comparison, /Prefill \(tok\/s\)<\/th><td>500<\/td><td>400<\/td><td>-20%/)
+    assert.match(comparison, /Cached tokens<\/th><td>0<\/td><td>0<\/td><td>—/)
+    assert.match(comparison, /AT\/ms<\/th><td>0[.,]02<\/td><td>—<\/td><td>—/)
+    assert.match(comparison, /Prompt lookup/)
+    assert.match(comparison, /Accepted \/ step<\/th><td>—<\/td><td>0<\/td><td>—/)
+    assert.doesNotMatch(comparison, /NaN|Infinity|plain|Changes hidden/)
+    const legacy = html({ ...b, drafting: null, choices: null, status: 'error' })
+    assert.match(legacy, /Changes hidden/)
+    assert.doesNotMatch(legacy, /[+-]\d+%|NaN|Infinity/)
+    const log = renderToStaticMarkup(createElement(TraceLog, { rows: [a, b] }))
+    assert.equal(log.match(/aria-label="Compare · tiny/g).length, 4)
+    assert.equal(log.match(/aria-pressed="false"/g).length, 4)
+  } finally {
+    await server.close()
+  }
+})
+
 test('Deep Dive separates verified sources and keeps inactive head costs visible', async () => {
   const server = await createServer({
     configFile: false,

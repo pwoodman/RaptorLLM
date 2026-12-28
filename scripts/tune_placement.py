@@ -9,8 +9,10 @@ import subprocess
 import sys
 
 if __package__:
+    from . import bench_control
     from .gpu_bench import parse_run, prompt, selected_gpu
 else:
+    import bench_control
     from gpu_bench import parse_run, prompt, selected_gpu
 
 
@@ -80,9 +82,14 @@ def main():
     args = parser.parse_args()
     if args.tokens < 32 or args.ctx <= args.tokens or args.out.exists():
         parser.error("Need at least 32 output tokens, a larger context and an unused report path")
+    with bench_control.reservation():
+        calibrate(args)
+
+
+def calibrate(args):
     model = args.model.resolve(strict=True)
     cli = [str(args.cli.resolve(strict=True)), "--gpu", args.gpu]
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("OCAK_")}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OCAK_", "RAPTOR_"))}
     hw = subprocess.run(cli + ["hw"], capture_output=True, env=env, check=True, timeout=60)
     gpu = selected_gpu(hw.stdout.decode(errors="replace"))
     rows, policies = [], {"auto": {}}

@@ -1,7 +1,17 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { ArrowDown, ArrowUp, Download, Search, X, ChevronLeft, ChevronRight } from 'lucide-react'
-import { benchmark, type Trace } from './telemetry'
-import { draftNames, draftSources, pct, ms } from './diagnostics'
+import {
+  ArrowDown,
+  ArrowUp,
+  Download,
+  Search,
+  X,
+  ChevronLeft,
+  ChevronRight,
+  Plus,
+  ArrowLeftRight,
+} from 'lucide-react'
+import { benchmark, pinnedRuns, type Trace } from './telemetry'
+import { comparisonWarnings, draftEfficiency, draftNames, draftSources, pct, ms } from './diagnostics'
 import { RequestTimeline } from './DeepDive'
 
 const columns = {
@@ -40,6 +50,138 @@ function value(t: Trace, k: Column) {
 
 function quantLabel(t: Trace) {
   return t.quant && !t.model.toLowerCase().includes(t.quant.toLowerCase()) ? t.quant : ''
+}
+
+type Reading = number | null | undefined
+const measured = (v: Reading): v is number => v != null && Number.isFinite(v) && v >= 0
+
+export function TraceComparison({
+  a,
+  b,
+  swap,
+  close,
+}: {
+  a: Trace
+  b: Trace
+  swap: () => void
+  close: () => void
+}) {
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    ref.current?.showModal()
+  }, [])
+  const warnings = comparisonWarnings(a, b)
+  const sources = new Set([...draftSources(a), ...draftSources(b)])
+  function metric(name: string, left: Reading, right: Reading, digits = 0) {
+    const format = (v: Reading) =>
+      measured(v) ? v.toLocaleString(undefined, { maximumFractionDigits: digits }) : '—'
+    const change =
+      !warnings.length && measured(left) && left > 0 && measured(right) ? (right / left - 1) * 100 : null
+    return (
+      <tr>
+        <th scope="row">{name}</th>
+        <td>{format(left)}</td>
+        <td>{format(right)}</td>
+        <td>
+          {change != null && Number.isFinite(change)
+            ? change.toLocaleString(undefined, { maximumFractionDigits: 1, signDisplay: 'exceptZero' }) + '%'
+            : '—'}
+        </td>
+      </tr>
+    )
+  }
+  return (
+    <dialog
+      ref={ref}
+      className="run-compare"
+      aria-label="Compare saved runs"
+      onClose={close}
+      onClick={(e) => {
+        if (e.target === ref.current) ref.current.close()
+      }}
+    >
+      <section>
+        <div className="metric-line">
+          <h2>Compare saved runs</h2>
+          <button onClick={swap}>
+            <ArrowLeftRight /> Swap A/B
+          </button>
+          <button aria-label="Close comparison" onClick={() => ref.current?.close()}>
+            <X />
+          </button>
+        </div>
+        <div className="run-pair">
+          {[a, b].map((t, i) => (
+            <div key={t.id}>
+              <strong>
+                {i ? 'B' : 'A'} · {value(t, 'model')}
+              </strong>
+              <span>
+                {value(t, 'timestamp')} · {t.source}
+              </span>
+              <span>
+                {t.status} · {t.choices ?? '—'} {t.choices === 1 ? 'choice' : 'choices'} · {t.id.slice(0, 8)}
+              </span>
+            </div>
+          ))}
+        </div>
+        {warnings.length > 0 && <p className="run-warning">Changes hidden. {warnings.join(' ')}</p>}
+        <p>
+          These runs may use different prompts or hardware. History cannot confirm speedup, memory use or
+          output parity.
+        </p>
+        <table aria-label="Recorded run metrics">
+          <thead>
+            <tr>
+              <th scope="col">Metric</th>
+              <th scope="col">A</th>
+              <th scope="col">B</th>
+              <th scope="col">B vs A</th>
+            </tr>
+          </thead>
+          <tbody>
+            {metric('Prefill (tok/s)', a.prompt_speed, b.prompt_speed, 2)}
+            {metric('Decode (tok/s)', a.gen_speed, b.gen_speed, 2)}
+            {metric('First token (ms)', a.ttft_ms, b.ttft_ms, 1)}
+            {metric('Prompt tokens', a.prompt_tokens, b.prompt_tokens)}
+            {metric('Cached tokens', a.cached_tokens, b.cached_tokens)}
+            {metric('Generated tokens', a.gen_tokens, b.gen_tokens)}
+          </tbody>
+          {[...sources].map((source) => {
+            const x = a.drafting?.[source],
+              y = b.drafting?.[source]
+            const left = draftEfficiency(x),
+              right = draftEfficiency(y)
+            return (
+              <tbody key={source}>
+                <tr>
+                  <th colSpan={4} scope="rowgroup">
+                    {draftNames[source]}
+                  </th>
+                </tr>
+                {metric('Verify steps', x?.steps, y?.steps)}
+                {metric('Accepted drafts', x?.accepted, y?.accepted)}
+                {metric('Accepted / step', left.perStep, right.perStep, 2)}
+                {metric('AT/ms', left.perMs, right.perMs, 5)}
+                {metric('Draft & setup (ms)', x?.setup_ms, y?.setup_ms, 2)}
+                {metric('Verification (ms)', x?.verify_ms, y?.verify_ms, 2)}
+                {metric('Whole steps (ms)', x?.step_ms, y?.step_ms, 2)}
+              </tbody>
+            )
+          })}
+        </table>
+        {sources.size > 0 ? (
+          <p>
+            AT/ms counts accepted drafts per millisecond of whole steps, including setup, verification and
+            recovery.
+          </p>
+        ) : (
+          <p>Neither run recorded draft proposals.</p>
+        )}
+        <p>— indicates missing data or an unavailable comparison.</p>
+      </section>
+    </dialog>
+  )
 }
 
 function Drawer({ trace: t, close }: { trace: Trace; close: () => void }) {
@@ -123,6 +265,7 @@ function Drawer({ trace: t, close }: { trace: Trace; close: () => void }) {
         {fields(detail)}
         {draftSources(t).map((key) => {
           const c = t.drafting![key]!
+          const efficiency = draftEfficiency(c)
           return (
             <div key={key}>
               <h2>{draftNames[key]}</h2>
@@ -130,6 +273,8 @@ function Drawer({ trace: t, close }: { trace: Trace; close: () => void }) {
                 'Accepted / proposed': c.accepted + ' / ' + c.proposed + ' · ' + pct(c.accepted, c.proposed),
                 'Output share': pct(c.accepted, t.gen_tokens ?? 0),
                 'Verify steps': c.steps,
+                'Accepted drafts / step': efficiency.perStep?.toFixed(2),
+                'Accepted drafts / ms': efficiency.perMs?.toFixed(5),
                 'Draft & setup': ms(c.setup_ms),
                 Verification: ms(c.verify_ms),
                 'Total step time': ms(c.step_ms),
@@ -170,6 +315,32 @@ export function TraceLog({
   const [desc, reverse] = useState(true)
   const [search, query] = useState('')
   const [selected, open] = useState<Trace>()
+  const [pins, pin] = useState<string[]>([])
+  const [comparing, compare] = useState(false)
+  const pair = useMemo(() => pinnedRuns(rows, pins), [rows, pins])
+  function pinButton(t: Trace) {
+    const index = pair.findIndex((r) => r.id === t.id)
+    const label = index >= 0 ? 'Remove ' + (index === 0 ? 'A' : 'B') : 'Compare'
+    return (
+      <button
+        className="run-pin"
+        aria-pressed={index >= 0}
+        title={label}
+        aria-label={label + ' · ' + t.model + ' · ' + value(t, 'timestamp') + ' · ' + t.id.slice(0, 8)}
+        disabled={index < 0 && pair.length === 2}
+        onClick={(e) => {
+          e.stopPropagation()
+          const ids = pair.map((r) => r.id)
+          if (index >= 0) ids.splice(index, 1)
+          else ids.push(t.id)
+          pin(ids)
+          compare(ids.length === 2)
+        }}
+      >
+        {index === 0 ? 'A' : index === 1 ? 'B' : <Plus />}
+      </button>
+    )
+  }
   const [page, go] = useState(0)
   const limit = 50
   const q = search.trim().toLowerCase()
@@ -227,6 +398,23 @@ export function TraceLog({
           </label>
         </div>
       </div>
+      {!!rows.length && (
+        <div className="run-tools">
+          <span role="status">
+            {pair.length === 0
+              ? 'Select two runs to compare'
+              : pair.length === 1
+                ? 'A selected · Choose run B'
+                : 'Two runs selected'}
+          </span>
+          {pair.length === 2 && (
+            <button aria-haspopup="dialog" onClick={() => compare(true)}>
+              Compare A/B
+            </button>
+          )}
+          {pair.length > 0 && <button onClick={() => pin([])}>Clear</button>}
+        </div>
+      )}
       <div className="trace-sort filters">
         <select
           aria-label="Sort request history"
@@ -255,19 +443,23 @@ export function TraceLog({
       <div className="trace-table" ref={table}>
         <div className="trace-cards">
           {visible.map((t) => (
-            <button key={t.id} aria-haspopup="dialog" onClick={() => open(t)}>
-              <strong>{value(t, 'model')}</strong>
-              <span className={'result ' + t.status}>{t.status}</span>
-              <span>
-                {value(t, 'timestamp')} · {t.source}
-              </span>
-              <span>{t.gen_speed != null && value(t, 'gen_speed') + ' tok/s'}</span>
-            </button>
+            <div key={t.id}>
+              {pinButton(t)}
+              <button aria-haspopup="dialog" onClick={() => open(t)}>
+                <strong>{value(t, 'model')}</strong>
+                <span className={'result ' + t.status}>{t.status}</span>
+                <span>
+                  {value(t, 'timestamp')} · {t.source}
+                </span>
+                <span>{t.gen_speed != null && value(t, 'gen_speed') + ' tok/s'}</span>
+              </button>
+            </div>
           ))}
         </div>
         <table aria-label="Inference traces">
           <thead>
             <tr>
+              <th scope="col">A/B</th>
               {keys.map((k) => (
                 <th key={k} aria-sort={k === sort ? (desc ? 'descending' : 'ascending') : 'none'}>
                   <button
@@ -287,6 +479,7 @@ export function TraceLog({
           <tbody>
             {visible.map((t) => (
               <tr key={t.id} onClick={() => open(t)}>
+                <td>{pinButton(t)}</td>
                 {keys.map((k) => (
                   <td key={k}>
                     {k === 'model' ? (
@@ -346,6 +539,14 @@ export function TraceLog({
         </div>
       )}
       {selected && <Drawer trace={selected} close={() => open(undefined)} />}
+      {comparing && pair.length === 2 && (
+        <TraceComparison
+          a={pair[0]}
+          b={pair[1]}
+          close={() => compare(false)}
+          swap={() => pin([pair[1].id, pair[0].id])}
+        />
+      )}
     </section>
   )
 }

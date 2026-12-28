@@ -64,6 +64,8 @@ For the CLI or server, set `$env:OCAK_KV_QUANT = 'q8'` in PowerShell before laun
 
 ## Inspect a run
 
+In **Request history**, select **+** beside two saved runs to compare them. Your selections stay pinned as you sort or change pages. **Compare A/B** reopens the comparison. Check the model, settings and cache use before interpreting timing differences.
+
 Select **Metrics & Observability** or click the status bar at the bottom of any workspace tab. Each server session starts on **All saved runs**. Filter by time, source or model to compare generation speed, time to first token (TTFT), the chart and request history. The browser remembers the time range during that server session. Hardware readings always describe the current machine.
 
 Select **Deep Dive** in the status bar or next to **Overview** to inspect the loaded model, layer placement and request timing. Select a row in **Request history** for saved timings, including older loads and previous server sessions. Live layer profiles are available only while the model is loaded.
@@ -101,6 +103,8 @@ Open **Settings → API server → Online sharing**. Sharing is off by default. 
 On a trusted network, **Direct network access** listens on all IPv4 interfaces. Guests can open `http://YOUR-LAN-IP:8091/` if the firewall permits it. This connection uses unencrypted HTTP.
 
 ## Command line and development
+
+Single-token recycling is on by default for eligible greedy requests. When prompt lookup misses, the engine can try a previously observed successor and verify it with the target model. Wrong guesses can slow decoding. Set `RAPTOR_RECYCLE_MISS=0` before starting the CLI or desktop to disable it. The source repository records measurements and limitations in `docs/DECODE-EXPERIMENTS.md`.
 
 The bottom-right corner shows the loaded model and RaptorLLM release. Select the model name to open **My models**. In the terminal, `raptor-cli run` prints the model ID and release on stderr, leaving stdout for the reply. `raptor-cli chat` and `raptor-cli top` show the connected server’s release when available. Use `raptor-cli --version` to check the local CLI.
 

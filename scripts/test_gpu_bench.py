@@ -31,6 +31,43 @@ class BenchTest(unittest.TestCase):
         temp.start()
         self.addCleanup(temp.stop)
 
+    def test_history_detects_repeats_and_allows_recovery(self):
+        with tempfile.TemporaryDirectory() as d:
+            history = Path(d) / "history.jsonl"
+            argv = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__,
+                    "--gpu", "RTX", "--history", str(history), "--driver", "32", "--require-double",
+                    "--out", str(Path(d) / "first.jsonl")]
+            def fake(cmd, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                return subprocess.CompletedProcess(cmd, 0, b"reply", LOG.encode())
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake),
+                  patch("sys.stdout"), patch("sys.stderr")):
+                self.assertEqual(bench.main(), 1)
+                argv[-1] = str(Path(d) / "again.jsonl")
+                with self.assertRaisesRegex(ValueError, "already missed"):
+                    bench.main()
+                self.assertFalse(Path(argv[-1]).exists())
+                argv.extend(["--repeat-reason", "repeat after cooling"])
+                self.assertEqual(bench.main(), 1)
+                del argv[-2:]
+                argv[argv.index("--driver") + 1] = "33"
+                with self.assertRaises(FileExistsError):
+                    bench.main()
+                argv[-1] = str(Path(d) / "new.jsonl")
+                self.assertEqual(bench.main(), 1)
+            log = history.read_text(encoding="utf-8")
+            self.assertNotIn("thread-safe queue", log)
+            self.assertNotIn(json.dumps(d)[1:-1], log)
+            events = list(map(json.loads, log.splitlines()))
+            self.assertEqual([e["status"] for e in events[1::2]], ["missed", "missed", "interrupted", "missed"])
+            self.assertEqual(events[0]["experiment"], events[2]["experiment"])
+            self.assertNotEqual(events[2]["experiment"], events[4]["experiment"])
+            self.assertEqual(events[2]["reason"], "repeat after cooling")
+            self.assertEqual(events[1]["medians"][1]["decode"], 73.1)
+            self.assertEqual(len(events[1]["failures"]), 4)
+            self.assertIn("code pair 2 decode below 2x", events[1]["failures"])
+
     def test_lock_excludes_other_runners_and_releases(self):
         with bench.control.reservation():
             with self.assertRaises(OSError), bench.control.reservation():
@@ -97,10 +134,117 @@ class BenchTest(unittest.TestCase):
             with patch.object(sys, "argv", args), patch("sys.stderr"), self.assertRaises(SystemExit):
                 bench.main()
 
+    def test_recycling_counts_declines_and_excludes_plain_and_timing_trials(self):
+        self.assertNotIn("recycle-miss", bench.control.TRIALS)
+        self.assertEqual(bench.control.EXPERIMENTS["recycle-miss"], {"RAPTOR_RECYCLE_MISS": "1"})
+        for option in ("--plain", "--require-double"):
+            args = ["bench", "--model", __file__, "--gpu", "GPU", "--out", "unused",
+                    "--trial", "recycle-miss", option]
+            with patch.object(sys, "argv", args), patch("sys.stderr"), self.assertRaises(SystemExit):
+                bench.main()
+        common = dict(context=20, active_slots=1, eligible=["plain", "lookup"], recycled=True,
+                      lookup_ms=1, position_ms=[], verify_ms=0, restore_ms=0, step_ms=10)
+        hit = dict(common, source="lookup", proposed=1, accepted=1, verified=1, committed=2, next="bonus")
+        decline = dict(common, source="plain", proposed=0, accepted=0, verified=0, committed=1, next="target")
+        trace = dict(steps=[hit, decline], dropped_steps=0, handoffs=0, before_layers=[], prefill_layers=[])
+        runtime = dict(trace=trace, ctx=100, layers=[])
+        totals = dict(proposed=1, accepted=1, emitted=1, verify_ms=0, restore_ms=0)
+        row = dict(runtime=runtime, draft_sources=dict(lookup=totals), output_tokens=4, limit=10)
+        bench.validate_steps(row)
+        self.assertEqual(runtime["recycling"], dict(candidates=2, proposed=1, verified=1, accepted=1))
+        hit["proposed"] = 2
+        with self.assertRaisesRegex(ValueError, "Invalid step"):
+            bench.validate_steps(row)
+
+    def test_efficiency_uses_complete_steps_and_actual_emissions(self):
+        plain = dict(context=50, active_slots=1, source="plain", proposed=0, accepted=0,
+                     verified=0, committed=1, eligible=["plain", "native"], next="target",
+                     lookup_ms=0, position_ms=[], verify_ms=0, restore_ms=0, step_ms=10)
+        bonus = dict(plain, context=51, source="native", proposed=2, accepted=2,
+                     verified=2, committed=3, next="bonus", step_ms=30)
+        # The last draft is an accepted end marker. It produces no token.
+        end = dict(bonus, context=54, proposed=1, accepted=1, verified=1,
+                   committed=0, next=None, step_ms=5)
+        trace = dict(steps=[plain, bonus, end], dropped_steps=0, handoffs=0,
+                     before_layers=[], prefill_layers=[])
+        runtime = dict(trace=trace, ctx=100, layers=[])
+        totals = dict(proposed=3, accepted=3, emitted=2, verify_ms=0, restore_ms=0)
+        row = dict(runtime=runtime, draft_sources=dict(native=totals), output_tokens=5, limit=10)
+        bench.validate_steps(row)
+        stats = runtime["efficiency"]
+        self.assertEqual(stats["native"]["accepted_per_ms"], 3 / 35)
+        self.assertEqual(stats["native"]["committed_per_ms"], 3 / 35)
+        self.assertEqual(stats["native"]["accepted_per_step"], 1.5)
+        self.assertEqual(stats["plain"]["committed_per_ms"], 0.1)
+        self.assertIsNone(stats["plain"]["accepted_per_ms"])
+        for change in (dict(step_ms=0), dict(source="plain"), dict(next="bonus")):
+            trace["steps"][-1] = dict(end, **change)
+            with self.assertRaisesRegex(ValueError, "Invalid step"):
+                bench.validate_steps(row)
+
+    def test_recycle_trial_checks_actual_activity_and_records_success(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as d:
+            history = Path(d) / "ledger.jsonl"
+            out = Path(d) / "comparison.jsonl"
+            argv = ["bench", "--cli", __file__, "--model", __file__, "--gpu", "RTX",
+                    "--workloads", "prose", "--trial", "recycle-miss", "--history", str(history),
+                    "--out", str(out)]
+            allow = True
+            terminal = False
+
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                self.assertEqual(env["RAPTOR_STEP_TRACE"], "1")
+                self.assertEqual(env["RAPTOR_MEASURE"], "1")
+                self.assertIn(env["RAPTOR_RECYCLE_MISS"], ("0", "1"))
+                trial = env.get("RAPTOR_RECYCLE_MISS") == "1"
+                step = dict(context=50, active_slots=1, eligible=["plain", "lookup"],
+                            lookup_ms=0, position_ms=[], verify_ms=0, restore_ms=0, step_ms=10,
+                            recycled=trial and allow, source="lookup", proposed=1, accepted=0,
+                            verified=int(not terminal), committed=int(not terminal),
+                            next=None if terminal else "correction")
+                trace = dict(steps=[step], dropped_steps=0, handoffs=0, before_layers=[], prefill_layers=[])
+                runtime = dict(ctx=100, layers=[], trace=trace, dropped=0)
+                counts = {k: dict(proposed=int(k == "lookup"), accepted=0, emitted=0, verify_ms=0, restore_ms=0)
+                          for k in ("native", "lookup", "drive", "other")}
+                log = (LOG.replace("96 tok", "1 tok" if terminal else "2 tok") + " | drafts: 0/1 (0%)\n[draft-sources] "
+                       + json.dumps(counts) + "\n[runtime-measure] " + json.dumps(runtime))
+                return subprocess.CompletedProcess(cmd, 0, b"same text", log.encode())
+
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake),
+                  patch("sys.stdout"), patch("sys.stderr")):
+                self.assertEqual(bench.main(), 0)
+                argv[-1] = str(Path(d) / "retry.jsonl")
+                with self.assertRaisesRegex(ValueError, "already passed"):
+                    bench.main()
+                argv.extend(["--repeat-reason", "negative control"])
+                allow = False
+                self.assertEqual(bench.main(), 1)
+                # A terminal step can end before a proposed draft is checked.
+                argv[-3] = str(Path(d) / "terminal.jsonl")
+                argv[-1] = "terminal step"
+                allow = terminal = True
+                self.assertEqual(bench.main(), 1)
+            header, *rows = map(json.loads, out.read_text().splitlines())
+            self.assertEqual(header["variant_a"], {"RAPTOR_RECYCLE_MISS": "0"})
+            self.assertEqual(header["variant_b"], {"RAPTOR_RECYCLE_MISS": "1"})
+            self.assertEqual([r["runtime"]["recycling"]["proposed"] for r in rows], [0, 1, 1, 0])
+            self.assertEqual(rows[1]["regime"], "prose")
+            self.assertEqual(rows[1]["overlap"], "fresh")
+            self.assertEqual(rows[1]["prompt_sha256"], hashlib.sha256(bench.prompt("prose").encode()).hexdigest())
+            self.assertEqual(json.loads(history.read_text().splitlines()[-1])["failures"],
+                             ["prose no verified recycling candidates"])
+
     def test_fresh_domain_prompts_are_distinct(self):
-        prompts = [bench.prompt(w) for w in ("audit", "code", "agent", "cli", "website")]
-        self.assertEqual(len(set(prompts)), 5)
-        self.assertEqual(prompts[1:], [bench.prompt(w) for w in ("code", "agent", "cli", "website")])
+        prompts = [bench.prompt(w) for w in bench.WORKLOADS]
+        self.assertEqual(len(set(prompts)), len(bench.WORKLOADS))
+        self.assertEqual(prompts, [bench.prompt(w) for w in bench.WORKLOADS])
+        self.assertEqual(bench.WORKLOADS["prose"], "prose")
+        with self.assertRaises(ValueError):
+            bench.prompt("misspelled")
 
     def test_plain_compares_both_orders_and_rejects_drafts(self):
         with tempfile.TemporaryDirectory() as d:

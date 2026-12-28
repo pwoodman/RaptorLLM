@@ -1,8 +1,34 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { benchmark, filterHistory, mergeHistory, memory, plotIndices, stats } from '../src/telemetry.ts'
+import {
+  benchmark,
+  filterHistory,
+  mergeHistory,
+  memory,
+  pinnedRuns,
+  plotIndices,
+  stats,
+} from '../src/telemetry.ts'
 
 const now = 1_800_000_000_000
+test('pin order survives paging, sorting and journal updates while expired IDs are dropped', () => {
+  const rows = Array.from({ length: 60 }, (_, i) => ({ id: String(i), timestamp: i }))
+  const pins = [rows.slice(50)[3].id, rows[0].id]
+  const expected = [rows[53], rows[0]]
+  assert.deepEqual(pinnedRuns(rows, pins), expected)
+  assert.deepEqual(pinnedRuns([...rows].reverse(), pins), expected)
+  const next = mergeHistory(
+    { session: 's', rows },
+    {
+      session: 's',
+      after: '59',
+      rows: [{ id: '60', timestamp: 60 }],
+      limit: 60,
+    },
+  )
+  assert.deepEqual(pinnedRuns(next.rows, pins), [rows[53]])
+  assert.deepEqual(pinnedRuns([], pins), [])
+})
 test('trace polling appends new turns or replaces an expired cursor', () => {
   const initial = { session: 'first', rows: [{ id: 'a', timestamp: 1 }] }
   const next = { session: 'first', after: 'a', rows: [{ id: 'b', timestamp: 2 }], limit: 2, since: 1 }

@@ -132,6 +132,10 @@ it). Run the GPU tests with `OCAK_NO_FDOT2=1 OCAK_VK_SHARED_MAX=49152` (or `3276
 
 ## Performance work
 
+Check the [decode experiment log](DECODE-EXPERIMENTS.md) before repeating a trial.
+Use the [paired benchmark instructions](DECODE-EXPERIMENTS.md#reproduction-and-duplicate-detection)
+to compare release builds and record completed trials in a shared local history.
+
 [PERFORMANCE.md](PERFORMANCE.md) is the log of every optimization tried, with measurements, and
 describes the tools:
 

@@ -549,6 +549,112 @@
   scroll-padding-top: 44px;
   scrollbar-color: #343d49 transparent;
 }
+.run-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  min-height: 38px;
+  padding: 0 18px;
+  border-top: 1px solid var(--edge);
+  color: #b1becd;
+  font-size: 12px;
+}
+.run-tools button,
+.run-compare .metric-line button {
+  min-height: 36px;
+  color: var(--cyan);
+}
+.trace-table .run-pin {
+  width: 36px;
+  min-height: 36px;
+  border-radius: 6px;
+  font-weight: 650;
+  color: #b1becd;
+}
+.trace-table .run-pin:hover:not(:disabled),
+.trace-table .run-pin[aria-pressed='true'] {
+  background: #183745;
+  color: var(--cyan);
+}
+.run-compare {
+  width: min(710px, 96vw);
+  max-width: 96vw;
+  max-height: 92dvh;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.run-compare section {
+  padding: 0 22px 18px;
+}
+.run-compare .metric-line {
+  position: sticky;
+  top: 0;
+  background: var(--card);
+  padding: 10px 0;
+}
+.run-compare h2 {
+  margin-right: auto;
+}
+.run-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.run-pair > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: #1a2028;
+  border-radius: 7px;
+  padding: 12px;
+  color: #bcc8d4;
+  font-size: 12px;
+}
+.run-pair strong,
+.run-compare thead th:nth-child(2) {
+  color: var(--cyan);
+}
+.run-pair > div + div strong,
+.run-compare thead th:nth-child(3) {
+  color: #ffbd76;
+}
+.run-compare p {
+  color: #b1becd;
+  margin-top: 10px;
+  font-size: 12px;
+}
+.run-compare p.run-warning {
+  color: #ffbd76;
+}
+.run-compare table {
+  table-layout: fixed;
+  border-collapse: collapse;
+  margin-top: 8px;
+  width: 100%;
+  text-align: right;
+}
+.run-compare :is(td, th) {
+  border-bottom: 1px solid var(--edge);
+  padding: 6px 4px;
+}
+.run-compare th {
+  font-weight: 550;
+}
+.run-compare th:first-child {
+  text-align: left;
+  width: 36%;
+}
+.run-compare th[scope='row'] {
+  font-weight: 450;
+  color: #bec9d7;
+}
+.run-compare th[scope='rowgroup'] {
+  padding-top: 16px;
+}
+.run-compare td:last-child {
+  color: #b1becd;
+}
 .trace-cards,
 .trace-sort {
   display: none;
@@ -559,7 +665,7 @@
   }
   .trace-sort {
     display: flex;
-    padding: 0 14px 12px;
+    padding: 4px 14px 12px;
   }
   .trace-sort select {
     flex: 1;
@@ -574,12 +680,18 @@
   .trace-cards {
     display: grid;
   }
-  .trace-cards button {
+  .trace-cards > div {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    padding-left: 8px;
+    border-top: 1px solid var(--edge);
+  }
+  .trace-cards button[aria-haspopup] {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     text-align: left;
     padding: 13px 14px;
-    border-top: 1px solid var(--edge);
     font-size: 12px;
     color: #bec8d4;
     gap: 6px;
@@ -627,11 +739,12 @@
   color: var(--cyan);
   min-height: 36px;
 }
-.trace-table :is(th, td):nth-child(n + 4):nth-child(-n + 8) {
+.trace-table :is(th, td):nth-child(n + 5):nth-child(-n + 9) {
   text-align: right;
 }
 .trace-table :is(td, th):first-child {
-  padding-left: 20px;
+  padding: 2px 0 2px 10px;
+  text-align: center;
 }
 .trace-table :is(td, th):last-child {
   padding-right: 20px;
@@ -641,7 +754,7 @@
   cursor: pointer;
   background: #1a2732;
 }
-.trace-table td:nth-child(3) div {
+.trace-table td:nth-child(4) div {
   max-width: 19vw;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -826,7 +939,7 @@
     font-size: 12px;
     column-gap: 24px;
   }
-  .trace-table td:nth-child(3) div {
+  .trace-table td:nth-child(4) div {
     max-width: 245px;
   }
 }
@@ -962,6 +1075,23 @@
   }
 }
 @media (max-width: 490px) {
+  .run-compare section {
+    padding: 0 9px 12px;
+  }
+  .run-compare :is(td, th) {
+    padding-inline: 1px;
+    font-size: 11px;
+  }
+  .run-compare .metric-line button {
+    flex: none;
+  }
+  .run-pair > div {
+    padding: 8px;
+  }
+  .run-tools {
+    padding: 0 12px;
+    column-gap: 9px;
+  }
   .appbar nav {
     font-size: 13px;
     gap: 6px;

@@ -1,0 +1,142 @@
+# Decode experiment log
+
+Check this log before repeating a trial. For each new result record the date, code or binary identity, control, changed variable, workload, output checks, timing, decision and reason to retry. Keep raw traces local.
+
+## 28 December 2026
+
+The baseline was v1.3.0 (`66b9c7b`). The default now uses the faster prompt search and enables single-token recycling on eligible misses. The target still verifies every proposed token. Native MTP, target expert routing, KV precision and Vulkan dispatch thresholds are unchanged.
+
+The results below cover synthetic fixtures and archived traces. The approved Muse and Qwen files were missing. Fresh model throughput, output agreement and native Qwen MTP still need verification. The evidence does not establish a 2× speedup.
+
+### Prompt lookup
+
+[Prompt lookup](../crates/ocak-engine/src/lookup.rs) searches up to 32,768 tokens in reverse. A single scan checks the shared three-token ending, skipping chunks of 64 without the final token. It preserves the most recent match in the highest available tier (six, four, then three tokens). The [reference tests](../crates/ocak-engine/src/lookup/recency.rs) matched the previous function on 131,068 binary sequence and cap combinations plus chunk, window and overlap boundaries.
+
+The first scalar implementation regressed on edits. The chunk filter fixed that. In a Windows CPU release rerun after other builds finished, five ABBA blocks gave these median times per lookup.
+
+| Synthetic input | Original | Current |
+| --- | ---: | ---: |
+| 16,384-token miss | 33,867.0 ns | 1,675.3 ns |
+| 8,192-token repeated passage | 4,660.7 ns | 713.3 ns |
+| One repeated token | 79.7 ns | 92.1 ns |
+
+Keep the scan. The largest saving was about 32 microseconds per lookup. The repeated-token regression was about 12 ns. Revisit if common-token workloads regress at request scale.
+
+After removing the research code, all 13 lookup checks passed in the CPU release build. A timing rerun during concurrent compilation confirmed the direction on the long miss (45,073.2 → 1,955.0 ns), edit (6,089.3 → 1,154.3 ns) and single repeated token (99.4 → 102.5 ns). Use the quieter run above for absolute timings.
+
+### Single-token recycling
+
+Leave `RAPTOR_RECYCLE_MISS` unset or set it to `1` for the default. Use `0` before startup to disable the fallback. An eligible solo greedy request can propose one token after a lookup miss if the last token has the same successor in three consecutive observations. Only committed history counts. A conflicting transition or table collision resets the count. The 1,024-entry table uses 12 KiB of payload and resets on context shift. Existing matches, dedicated drafters and ranked lookup take precedence. The usual cost gate can decline a proposal.
+
+In a simulated 2,048-token replay, repeated pairs needed 1,110 target calls versus 2,026 without recycling, with 2,180 rows in either case. A copied passage with one edit needed 261 versus 262 calls. Random IDs and cyclic records saw no reduction.
+
+On a Radeon RX 9060 XT (15.92 GiB, driver 32.0.32031.5009, Windows Vulkan), the [synthetic request tests](../crates/ocak-engine/tests/cpu_synth.rs) exercised acceptance, rejection, rollback, corrections and conflicting observations across a page boundary. They compared token IDs, text and termination to plain greedy output. The matrix also covered sampling, log probabilities, short limits and repeated requests against one loaded target.
+
+The uninstrumented comparison uses eight fresh processes in OFF–ON–ON–OFF then ON–OFF–OFF–ON order. Each of the 512 request pairs passed output checks. Each cell below sums the decoder's measured milliseconds on 32 requests per arm. The control has ordinary recency lookup enabled and recycling explicitly disabled. The small synthetic model predicts the next integer. These sums cannot predict Muse throughput.
+
+| Fixture | Off ms | Default ms | Recycled proposals accepted | Interpretation |
+| --- | ---: | ---: | ---: | --- |
+| Consistently correct | 87.101 | 60.460 | 216/216 | Faster in 4/4 adjacent pairs |
+| Consistently wrong | 84.391 | 88.699 | 0/54 | Slower in 4/4 pairs |
+| Alternating right and wrong | 82.758 | 78.340 | 48/99 | Faster in 3/4 pairs |
+| Conflicting evidence | 87.146 | 82.477 | 0/0 | No recycling activity |
+| Copied passage | 29.036 | 26.855 | 0/0 | Ordinary lookup accepted 476 drafts in the default arm |
+| Short output limit | 15.220 | 12.999 | 21/21 | 1–8 output tokens |
+| Log probabilities | 81.877 | 83.712 | 0/0 | Ineligible |
+| Seeded sampling | 81.357 | 82.317 | 0/0 | Ineligible |
+
+The control and default summed to 548.886 and 515.860 ms on this artificial mixture. One of the four adjacent pairs regressed. Even inactive cases vary, so do not treat this as a speed qualification.
+
+Keep recycling enabled with the existing cost gate. An extra rule to stop after the first rejection reduced diagnostic rejections from 19 to 14. A faulty test assumed every copied passage would trigger a draft, invalidating five of eight timing processes. The test now permits the gate to decline an exact match. We discarded the timing block and removed the extra rule. Retry only with a workload that recovers from an early wrong guess.
+
+A follow-up with tracing passed all 192 output comparisons (64 each on default Q4, Q4 with recycling off and Q8). The three runs saw 4, 0 and 116 recycled verifications. Timing was unstable. These counts do not establish a cache effect.
+
+**Separate precision failure** · The existing CPU-versus-Vulkan synthetic suite passed 12 and failed 10 comparisons with default Q4. Turning recycling off reproduced the same ten failures and numerical errors. Q8 passed all 22. The affected cases were Canvas, Gemma 2, Gemma 4 MoE, LFM2 MoE, Mistral 3 and its mask drafting check, MiniCPM5 MoE, Nanbeige, OLMo 2 and Spark. These fixtures directly compare executor results. Keep the default KV precision and existing tolerances unchanged. Investigate the quantization differences separately. A Q8 pass does not clear Q4.
+
+### Changes excluded from the engine
+
+The tests below were exploratory. Their prototypes were removed after measurement. The results describe the research build based on the same baseline.
+
+* **Breadth-first recycling** used 15,169 proposals versus 154 for recency on repeated pairs. A single edit needed 442 simulated target calls versus 262. The replay used seed 42, 2,048 prompt IDs, 2,048 continuation IDs and depth seven. Reconsider only if the design protects long matches and pays for off-path rows.
+* **Tree attention** passed independent ancestor-mask checks at 16 and 32 rows on a Kaggle T4. On the RX 9060 XT, synthetic Q4, Q8 and K8/V4 paths matched 600/600 greedy readouts against serial dense attention. Committing 1, 3 or 6 rows from a 32-row tree and perturbing discarded branches matched clean KV and continuation output bit for bit in 18/18 cases. These were prescribed paths. Integration still needs model-driven branch selection, complete state rollback, scratch measurements and faster full requests with equivalent output.
+* **Dispatch changes** lacked a full-step crossover. One 6,656-square IQ3_XXS projection took 96.4, 104.9, 133.2, 194.1, 184.0 and 198.5 microseconds at 1, 4, 8, 9, 16 and 32 rows. The existing switch to cooperative matrices occurs at nine rows. Revisit with multiple layers and measured end-to-end costs.
+
+### Expert-aware branch pruning
+
+The second Kaggle T4 study finished. Across nine synthetic settings (seed 391, 512 trees per setting, 31 rows, four layers, eight active experts of 128), the change in expected path length ranged from −0.0082 to +0.0014 rows. A local grouped projection with a cap of 20 experts retained 11 rows for either policy. Expert weighting helped Q3_K (245.9 → 216.1 µs), hurt IQ3_S (171.9 → 175.5 µs) and hurt Q4_K (177.5 → 188.2 µs). These measurements exclude selection and transfer costs.
+
+Archived Qwen4 serial routes showed how often a cap could fit across all host-backed layers 25–39. With an anchor plus three rows, a 20-expert cap fit 0/252 audit windows and 5/252 code windows. We then used historical routes to estimate synthetic siblings and evaluated four seeds with 129 overlapping windows per workload per seed. The soft penalty was fitted on a separate agent trace. Each column reports expected path rows excluding the anchor and the count over budget out of 516 scenarios.
+
+| Ranking with historical routes | Audit expected rows / over budget | Code expected rows / over budget |
+| --- | ---: | ---: |
+| Four-row limit | 1.5903 / 0 of 516 | 1.5903 / 0 of 516 |
+| Probability | 1.7807 / 200 | 1.8667 / 226 |
+| Full expert weighting | 1.7734 / 236 | 1.8637 / 247 |
+| Soft weighting | 1.7829 / 207 | 1.8722 / 229 |
+| Protected highest-probability chain | 1.6677 / 191 | 1.7544 / 222 |
+
+Expected rows exclude the anchor. Over budget means at least one of layers 25–39 exceeded the archived 34 or 35 slots. Full weighting lost on path length, added IDs and overshoot on both workloads. Soft weighting increased both ID demand and overshoot. Protecting a chain reduced overshoot at a path-length cost. With exact future routes, soft weighting still violated the existing pre-deduplication reservation on 411/516 and 488/516 scenarios.
+
+**Decision** · Rule out these history-based ranking policies for the present engine. Keep the conservative reservation and every target expert. Reopen only with a cheap predictor of actual sibling routes, a safe reservation and measured wall time per correct committed token. Meeting the reservation alone does not establish a win.
+
+### Saved comparisons and benchmark checks
+
+* [Trace comparison](../frontend/src/TraceLog.tsx) pins two saved run IDs across sorting and paging. It compares prefill, decode, TTFT, cache counts and draft costs and suppresses deltas under mismatched conditions. Missing memory and parity evidence stays unknown. A synthetic 64-row browser fixture passed keyboard selection, swap, Escape, focus restoration and 360-pixel layout checks. The embedded frontend lives at `/`. The separate `/ui` page is unchanged.
+* [Benchmark harness](../scripts/gpu_bench.py) now labels workload regime and overlap and adds prose. Complete solo traces report accepted per step, accepted/ms and committed/ms using summed whole-step time. The initial token belongs to prefill. End markers need not emit a token. A terminal trace with a proposal but no verification originally passed the recycling activity check. The regression test reproduced the false positive. The check now uses verified counts. Compare `--step-trace` diagnostic runs separately from uninstrumented speed gates.
+* [Placement calibration](../scripts/tune_placement.py) now holds the existing cross-worktree reservation and clears inherited `OCAK_*` and `RAPTOR_*` settings before applying trial overrides. The script continues to write a recommendation only.
+
+### Verification after removing the prototypes
+
+The final Windows x64 test build used the locked dependencies and the rebuilt frontend. The CLI and desktop hashes matched the extracted ZIP. In an isolated CPU session the CLI hardware check ran and the desktop returned HTTP 200 for `/health`, `/`, `/ui` and `/v1/ocak/status`. Both pages matched their source assets. The notice generator reported four dependencies without separate license files.
+
+| Local test artifact | SHA-256 |
+| --- | --- |
+| RaptorLLM-Windows-x64.zip | `5b8369f3c7c397415046192dc2eb802f1b1515f5f1c64026634878837455e6ae` |
+| RaptorLLM.exe | `d109a7b2cf13a92bc6b88f1c710e479cc5d8358d319f5903370c98f8e40ff542` |
+| raptor-cli.exe | `714fef3fb89435c716cd9e6b1eef62f099b751db383c9e112407bcefdaf04df9` |
+
+Rust formatting, workspace Clippy and both no-default-feature checks passed. The engine-only check emitted 15 warnings. The CPU engine library reported 111 passed and 25 ignored. CPU synthetic integration reported 21 passed. The default-feature lookup filter passed 12 tests, overlapping the CPU suite. The server telemetry filter passed 4 tests. All 39 frontend and 51 Python tests passed. GPU access was disabled for this final build check. Earlier Vulkan findings remain separate, including the ten Q4 discrepancies. Model-dependent tests that exit early provide no coverage of the missing weights.
+
+## Earlier results worth preserving
+
+| Previous trial | Result and decision | Revisit only when |
+| --- | --- | --- |
+| [Ranked suffix lookup](DRIVE-COST.md), Muse | Exact edit fell from 87.00 to 70.35 tok/s. Fresh audit stayed at 23.70. Keep recency. | A new ranker protects the longest recent chain and wins on separate fresh cases. |
+| [Wide 256-row lookup](DECODE-RX9060XT.md) | Docstring edit gained 2.50× Muse and 3.12× Qwen. Rename gained 1.71× and 1.50×. Leave opt-in for high overlap. | The workload or reservation changes. Score fresh tasks separately. |
+| [Native Qwen depth](DRIVE-COST.md) | Depth three with 24 slots gave 56.95 code tok/s versus 80.40 at 32. Smaller fill counts concealed host bypass. | Compare equal placement and actual union demand. |
+| [Host staging](RDNA4-PLACEMENT.md) | Bypass improved decode 78.1 → 81.8 but prefill fell 1,602.2 → 1,249.1. Keep the staged default. | Matched ABBA measurements improve both phases. |
+| [Dense cooperative matrices](GPU-TESTING.md) | Large batches accelerated prefill. Dense decode stayed near 23 tok/s in the recorded trial. | A small-batch run proves the selected pipeline and time crossover. |
+| [Cache precision](KV-COMPARISON.md) | Q4 reduced packed KV space 44.4% vs Q8 with pooled PPL change +0.28%. The Qwen code slice changed +0.74%. Preserve tested precision. | New quality evidence covers both models and long contexts. |
+| [Fresh paired tuning](INFERENCE-TUNING.md) | Candidate audit/code output was 23.60/23.55 for Muse and 82.25/84.75 for Qwen. Both missed 2×. | An independent change can improve prefill and decode without output drift. |
+| [Strict answer check](DRIVE-COST.md) | Qwen returned the same incorrect single-number answer on control and candidate. Digest agreement alone did not ensure correctness. | Rerun the task with an explicit expected-answer check. |
+
+## Reproduction and duplicate detection
+
+Run the CPU lookup reference and timing tests in a release build. Keep the filter in place to avoid unrelated ignored tests.
+
+```powershell
+cargo test --locked --release -p ocak-engine --lib lookup:: -- --include-ignored --nocapture --test-threads=1
+python -B -m unittest scripts.test_gpu_bench scripts.test_tune_placement scripts.test_runtime scripts.test_drafters scripts.test_drive_training scripts.test_decode_study
+```
+
+On an exclusive Vulkan device with isolated settings and no inherited model or draft overrides, run the two synthetic tests below. Repeat the matrix alone with `RAPTOR_RECYCLE_MISS=0` for the control. Omit step tracing for timing runs of the matrix.
+
+```powershell
+$env:RAPTOR_DRAFT = 'off'
+$env:OCAK_DFLASH = '0'
+$env:RAPTOR_STEP_TRACE = '1'
+cargo test --locked --release -p ocak-engine --test cpu_synth vk_recycling_default_matches_plain_greedy -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked --release -p ocak-engine --test cpu_synth vk_recycling_request_matrix -- --ignored --exact --nocapture --test-threads=1
+```
+
+For real-model checks use the [approved files and release procedure](../AGENTS.md). Set `$baseline` and `$candidate` to the two release CLIs, `$gpu` to the device selector, `$driver` to the driver version and `$model` to the validated GGUF or first shard. Use a new `$output` path per model. Set `$extra = @()` for Muse and `$extra = @('--require-mtp')` for Qwen.
+
+```powershell
+python -B scripts/gpu_bench.py --cli $baseline --candidate-cli $candidate --gpu $gpu --driver $driver --model $model --workloads audit code --ctx 16384 --tokens 96 --measure --idle-timeout 360 --blocks 3 --require-double --history $history --out $output @extra
+```
+
+For a separate Muse diagnostic use the candidate CLI alone with `--trial recycle-miss` and omit `--require-double`. The trial sets recycling to `0` for A and `1` for B, enables step tracing and checks `runtime.recycling`. Zero verified recycled candidates makes the workload inconclusive and fails the check. Use uninstrumented runs for throughput comparisons.
+
+Set `$history` to a dedicated local JSONL file shared across trials. Supply `--history $history` alongside a fresh `--out` report name. The harness logs a start and a final status with per-arm medians, failed checks or an interruption type. A matching completed run stops before generation. Use `--repeat-reason "new cooling configuration"` to record why a repeat is useful. Interrupted runs can be retried with fresh output paths. Without `--history`, existing workflows stay unchanged.
+
+The fingerprint includes executable hashes, device and supplied driver, model and shard names and sizes, trial settings, prompt hashes, sampling options, blocks and context. Identical filenames and sizes cannot prove identical weights. Record the approved revision and actual placement in the study. A passed run satisfies the checks requested for that run only. The 2× claim needs both phases of both workloads for both models in both run orders, with native MTP on Qwen.

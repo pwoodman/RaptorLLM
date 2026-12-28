@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   comparisonRuns,
+  comparisonWarnings,
+  draftEfficiency,
   draftSources,
   stepComparison,
   stepRate,
@@ -33,6 +35,52 @@ const row = {
   duration_ms: 500,
 }
 const status = { gpu_devices: [], active: { backend: 'Vulkan' } }
+
+test('draft efficiency divides accepted drafts by whole steps and elapsed time, including misses', () => {
+  const counters = { steps: 10, accepted: 8, proposed: 20, step_ms: 400, setup_ms: 20, verify_ms: 150 }
+  assert.deepEqual(draftEfficiency(counters), { perStep: 0.8, perMs: 0.02 })
+  assert.deepEqual(draftEfficiency({ ...counters, accepted: 0 }), { perStep: 0, perMs: 0 })
+  assert.deepEqual(draftEfficiency({ ...counters, step_ms: 0 }), { perStep: 0.8, perMs: null })
+  for (const c of [undefined, { ...counters, steps: 0 }, { ...counters, accepted: 21 }])
+    assert.deepEqual(draftEfficiency(c), { perStep: null, perMs: null })
+})
+
+test('saved-run percentage changes need known single-choice generations and matching conditions', () => {
+  const base = {
+    ...row,
+    quant: 'Q4',
+    prompt_tokens: 40,
+    cached_tokens: 0,
+    temperature: 0.5,
+    seed: '34',
+    num_ctx: 16384,
+    max_tokens: 10,
+    top_k: 40,
+    top_p: 0.9,
+  }
+  assert.deepEqual(comparisonWarnings(base, { ...base, gen_speed: 40 }), [])
+  for (const change of [
+    { status: 'error' },
+    { status: 'cancelled' },
+    { choices: 2 },
+    { choices: null },
+    { quant: 'Q8' },
+    { model: 'other' },
+    { cached_tokens: null },
+    { cached_tokens: 1 },
+    { gen_tokens: 15 },
+    { prompt_tokens: 28 },
+    { num_ctx: 4096 },
+    { temperature: 0 },
+    { seed: '35' },
+    { top_k: 50 },
+    { top_p: 1 },
+    { max_tokens: 96 },
+    { reasoning_effort: 'high' },
+  ])
+    assert.ok(comparisonWarnings(base, { ...base, ...change }).length, JSON.stringify(change))
+  assert.ok(comparisonWarnings(row, row).length)
+})
 
 test('native generations are scoped to a single load and ordered by request start', () => {
   const history = {
