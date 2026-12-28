@@ -1,10 +1,11 @@
+> Use the [native Rust desktop guide](docs/DESKTOP.md) for current application builds, packages and checks.
+
 # Contributing
 
 Thanks for helping! Bug reports, benchmark numbers from GPUs we don't have and pull requests are all welcome.
 
-- **Questions and ideas:** [Discussions](https://github.com/Mechres/ocak/discussions). For a larger change, please ask
-  there or in an issue first, so nobody does the same work twice.
-- **Bugs:** [Issues](https://github.com/Mechres/ocak/issues), with your `ocak hw` and `ocak --version` output.
+- Search [RaptorLLM issues](https://github.com/pwoodman/RaptorLLM/issues) before starting a larger change. Check the [feature map](docs/FEATURE-MAP.md) and [experiment log](docs/DECODE-EXPERIMENTS.md) for related work.
+- For bugs, include the output of `raptor-cli hw` and `raptor-cli --version`.
 - **Security problems:** privately, see [SECURITY.md](SECURITY.md).
 
 ## Pull requests
@@ -14,7 +15,7 @@ the crates. Small, single-purpose pull requests are the easiest to review. CI ru
 before pushing:
 
 ```bash
-cargo fmt --all --check
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
@@ -27,7 +28,7 @@ CI has no GPU. For changes to shaders, executors or the KV cache, also run `carg
 model that uses the changed path. Then say in the pull request:
 
 - your GPU, driver and OS, and which model and quantization you ran
-- for speed changes, the numbers before and after (`ocak bench`, GPU otherwise idle)
+- for speed changes, the numbers before and after (`raptor-cli bench`, GPU otherwise idle)
 - what you could not test: that is fine, we can run it on other hardware
 
 Vulkan is the main backend and HIP is experimental: HIP changes should fall back to Vulkan when they cannot run.

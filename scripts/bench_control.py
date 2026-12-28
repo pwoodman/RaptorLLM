@@ -20,6 +20,14 @@ EXPERIMENTS = {
     **{f"fixed-{i}": {"RAPTOR_FIXED_DEPTH": str(i)} for i in (1, 2, 3)},
 }
 
+# Opt-in benchmark comparisons. Never eligible for automatic deployment.
+PERF_TRIALS = {
+    "balance": {"RAPTOR_CACHE_BALANCE": "1"},
+    "fill-overlap": {"OCAK_QWEN4_FILL_OVERLAP": "1"},
+    "pair": {"OCAK_VK_PAIR": "1"},
+    "depth-yield": {"RAPTOR_DEPTH_YIELD": "1"},
+}
+
 # Only these presets are recognized by the runtime tuner.
 TRIALS = {
     "lru": {"OCAK_CACHE_BONUS": "0"},
@@ -31,6 +39,11 @@ TRIALS = {
     "mixed": {"OCAK_KV_QUANT": "k8v4"},
     "host-10g": {"OCAK_QWEN4_GTT_EXPERTS_MB": "10240"},
     "host-12g": {"OCAK_QWEN4_GTT_EXPERTS_MB": "12288"},
+    "vk-verify-q4k": {"OCAK_VK_VERIFY": "q4k"},
+    "vk-verify": {"OCAK_VK_VERIFY": "1"},
+    "vk-dot": {"OCAK_VK_COOP": "0"},
+    "vk-rank": {"OCAK_VK_RANK_CACHE": "1"},
+    "vk-rank-depth-1": {"OCAK_VK_RANK_CACHE": "1", "OCAK_MTP_DRAFTS": "1"},
     "single-off": {"OCAK_VK_SINGLE": "0"},
     "split-8": {"OCAK_QWEN4_PREFILL_SPLIT": "8"},
     **{f"depth-{i}": {"OCAK_MTP_DRAFTS": str(i)} for i in (1, 2, 3)},
@@ -66,8 +79,8 @@ def sample():
         raise RuntimeError("Automatic idle checks require Windows performance counters")
     # Report unknown sensors as null. LibreHardwareMonitor is optional.
     command = r"""
-$other=@(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='python3.exe' OR Name='decode_study.exe' OR Name='drive_train.exe' OR Name='raptor-cli.exe' OR Name='RaptorLLM.exe'" | Where-Object { ($_.Name -notlike 'python*' -and $_.Name -ne 'RaptorLLM.exe') -or
-    ($_.Name -eq 'RaptorLLM.exe' -and $_.CommandLine -match '--backend[=\s]+(?:vk|vulkan)') -or $_.CommandLine -match '(?:^|[/\\\s])decode_study\.py(?:\s|$)' }).Count
+$other=@(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='python3.exe' OR Name='decode_study.exe' OR Name='drive_train.exe' OR Name='raptor-cli.exe' OR Name='RaptorLLM.exe' OR Name='raptor-server.exe'" | Where-Object { $_.Name -notlike 'python*' -or
+    $_.CommandLine -match '(?:^|[/\\\s])decode_study\.py(?:\s|$)' }).Count
 $cpu=(Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime
 $gpu=(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | Measure-Object UtilizationPercentage -Maximum).Maximum
 $mem=(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Measure-Object DedicatedUsage -Sum).Sum

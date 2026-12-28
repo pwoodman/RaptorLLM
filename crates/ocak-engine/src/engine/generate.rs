@@ -857,9 +857,9 @@ impl NativeEngine {
             && block_rows == 0
             && !ranked
             && (self.native_mtp || self.mtp.is_none());
-        let mut native_cost = crate::draft_gate::DepthGate::default();
+        let mut native_cost = crate::draft_gate::DepthGate::configured();
         let mut lookup_cost = crate::draft_gate::DepthGate::default();
-        let mut drive_cost = crate::draft_gate::DepthGate::default();
+        let mut drive_cost = crate::draft_gate::DepthGate::configured();
         let mut previous: Option<(Instant, DraftBreakdown)> = None;
         let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         self.lookup_gate.new_turn();

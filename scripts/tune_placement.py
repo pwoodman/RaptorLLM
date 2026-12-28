@@ -16,7 +16,7 @@ else:
     from gpu_bench import parse_run, prompt, selected_gpu
 
 
-def candidates(row):
+def candidates(row, *, balance=False):
     # The engine has already inspected tensor shapes, KV/scratch and the live heap.
     # Never force a CPU test on a fully resident model or an unknown executor.
     if "host_layers" in row:
@@ -26,6 +26,11 @@ def candidates(row):
             "host_gpu": {"OCAK_EXPERT_CACHE": "0"},
             "cpu_overflow": {"OCAK_QWEN4_GTT_EXPERTS_MB": "0"},
         }
+        # An automatic alternative keeps one additional host layer only
+        # when the planner can gain a whole routing group per cached layer.
+        if (balance and row.get("slots") and row["host_layers"] and row.get("vram_layers", 0)
+                and not row["cpu_layers"]):
+            plans["balance"] = {"RAPTOR_CACHE_BALANCE": "1"}
         # Also probe keeping roughly two more layers in RAM for a larger
         # expert cache, but only within the host budget reported by the loader.
         layers, mib = row["host_layers"], row.get("host_mib", 0)
@@ -60,6 +65,14 @@ def choose(rows, workloads, repeats):
             a, b = samples("auto", work), samples(name, work)
             if not valid(a) or not valid(b) or len({key(r) for r in a + b}) != 1:
                 break
+            # Unsupported devices and fully fitting plans silently retain
+            # the baseline. Never select a no-op based on timing noise.
+            if name == "balance" and not all(
+                x.get("host_layers", 0) > 0 and y.get("host_layers") == x["host_layers"] + 1
+                and y.get("cpu_layers") == 0 and y.get("slots", 0) > x.get("slots", 0)
+                for x, y in zip(a, b)
+            ):
+                break
             for metric in ("prefill", "decode"):
                 ratios.append(statistics.median(r[metric] for r in b) /
                               statistics.median(r[metric] for r in a))
@@ -76,6 +89,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="Local GGUF or first shard")
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--out", type=Path, required=True, help="New JSON report")
+    parser.add_argument("--balance", action="store_true", help="Also probe the experimental Qwen cache balance policy")
     parser.add_argument("--ctx", type=int, default=16384)
     parser.add_argument("--tokens", type=int, default=96)
     parser.add_argument("--workloads", nargs="+", choices=["code", "audit"], default=["code", "audit"])
@@ -118,7 +132,7 @@ def calibrate(args):
 
     workloads = list(dict.fromkeys(args.workloads))
     run("auto", workloads[0])
-    policies.update(candidates(rows[0]))
+    policies.update(candidates(rows[0], balance=args.balance))
     if len(policies) > 1:
         for index, work in enumerate(workloads):
             order = list(policies) + list(reversed(policies))

@@ -171,6 +171,9 @@ def parse_run(log):
     if placement:
         result.update(zip(("vram_layers", "vram_mib", "host_layers", "host_mib",
                            "cached_layers", "slots", "cpu_layers"), map(int, placement.groups())))
+        allocation = re.search(r"qwen4exp layer cache slots: (\[[0-9, ]+\])", log)
+        if allocation:
+            result["layer_slots"] = json.loads(allocation[1])
         budgets = re.search(r"qwen4exp expert budgets: VRAM (\d+) MiB, host-visible (\d+) MiB", log)
         if budgets:
             result["vram_budget_mib"], result["host_budget_mib"] = map(int, budgets.groups())
@@ -343,7 +346,9 @@ def main():
                         help="Upper bound for Qwen cached experts per layer in both arms")
     parser.add_argument("--kernel-profile", action="store_true", help="Save separate Vulkan profiling diagnostics")
     variant = parser.add_mutually_exclusive_group()
-    variant.add_argument("--trial", choices=sorted(control.TRIALS | control.EXPERIMENTS))
+    trials = control.TRIALS | control.EXPERIMENTS | control.PERF_TRIALS
+    variant.add_argument("--trial", choices=sorted(trials))
+    variant.add_argument("--cache-priorities", help="Comma-separated layer scores from expert_profile.py for B")
     variant.add_argument("--drive-pack", type=Path, help="Compare Drive off against a specific .raptor on the same CLI")
     parser.add_argument("--driver", help="GPU driver version for a public pack report")
     variant.add_argument("--gtt", type=int, help="Qwen4 host-visible expert budget in MiB for B")
@@ -364,6 +369,14 @@ def main():
         parser.error("A nonempty --repeat-reason requires --history")
     if args.history and args.history.resolve() == args.out.resolve():
         parser.error("--history and --out must be distinct files")
+    if args.cache_priorities is not None:
+        scores = args.cache_priorities.split(",")
+        if not all(re.fullmatch(r"[0-9]{2,3}", s) and 50 <= int(s) <= 150 for s in scores):
+            parser.error("Invalid cache priorities, expected comma-separated scores in 50..150")
+    if args.trial == "balance" and args.host_mib is not None:
+        parser.error("Explicit host budgets disable automatic placement")
+    if args.trial == "depth-yield" and args.plain:
+        parser.error("Depth selection requires drafting")
     fixed = (args.trial or "").startswith("fixed-")
     if fixed:
         if args.drafts not in (None, 3) or not args.require_mtp:
@@ -392,7 +405,7 @@ def main():
     if args.require_mtp and args.no_mtp:
         parser.error("--require-mtp conflicts with --no-mtp")
     if gain is not None and not (args.candidate_cli or args.drive_pack or args.gtt is not None
-                                 or args.trial or args.no_mtp or args.no_row_tiles or args.no_coop or args.lookup_block):
+                                 or args.trial or args.cache_priorities or args.no_mtp or args.no_row_tiles or args.no_coop or args.lookup_block):
         parser.error("--min-decode-gain needs a candidate binary or B settings")
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
@@ -435,7 +448,7 @@ def main():
     overrides = {}
     metadata = {}
     if args.trial:
-        overrides.update((control.TRIALS | control.EXPERIMENTS)[args.trial])
+        overrides.update(trials[args.trial])
         metadata["trial"] = args.trial
         if lookup_trial:
             # Freeze the original recency-only control even on default-on builds.
@@ -452,6 +465,8 @@ def main():
                          driver=args.driver, variant_a={"RAPTOR_DRAFT": "off"})
         env.update(RAPTOR_DRAFT="off", OCAK_MTP_PROFILE="1")
         overrides["RAPTOR_DRAFT"] = "on"
+    if args.cache_priorities:
+        overrides["RAPTOR_CACHE_PRIORITIES"] = args.cache_priorities
     if args.gtt is not None:
         overrides["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.gtt)
     if args.no_mtp:
@@ -507,6 +522,10 @@ def main():
                 try:
                     proc.check_returncode()
                     row = parse_run(log)
+                    if variant == "B" and args.cache_priorities:
+                        sizes = row.get("layer_slots", [])
+                        if len(sizes) != len(scores) or len(set(sizes) - {0}) < 2:
+                            raise ValueError("No unequal layer allocation observed on the candidate")
                 except (ValueError, subprocess.CalledProcessError):
                     print(log[-2500:], file=sys.stderr)
                     raise

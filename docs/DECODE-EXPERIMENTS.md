@@ -81,11 +81,11 @@ Expected rows exclude the anchor. Over budget means at least one of layers 25–
 
 ### Saved comparisons and benchmark checks
 
-* [Trace comparison](../frontend/src/TraceLog.tsx) pins two saved run IDs across sorting and paging. It compares prefill, decode, TTFT, cache counts and draft costs and suppresses deltas under mismatched conditions. Missing memory and parity evidence stays unknown. A synthetic 64-row browser fixture passed keyboard selection, swap, Escape, focus restoration and 360-pixel layout checks. The embedded frontend lives at `/`. The separate `/ui` page is unchanged.
+* [Trace comparison](../crates/ocak-cli/src/desktop/runs.rs) pins two saved run IDs across sorting and paging. It compares prefill, decode, TTFT, cache counts and draft costs and suppresses deltas under mismatched conditions. The original 64-row browser fixture tested the v1.3.0 browser implementation. The native desktop now provides this comparison under **Performance**.
 * [Benchmark harness](../scripts/gpu_bench.py) now labels workload regime and overlap and adds prose. Complete solo traces report accepted per step, accepted/ms and committed/ms using summed whole-step time. The initial token belongs to prefill. End markers need not emit a token. A terminal trace with a proposal but no verification originally passed the recycling activity check. The regression test reproduced the false positive. The check now uses verified counts. Compare `--step-trace` diagnostic runs separately from uninstrumented speed gates.
 * [Placement calibration](../scripts/tune_placement.py) now holds the existing cross-worktree reservation and clears inherited `OCAK_*` and `RAPTOR_*` settings before applying trial overrides. The script continues to write a recommendation only.
 
-### Verification after removing the prototypes
+### Historical verification of the v1.3.0 browser build after removing the prototypes
 
 The final Windows x64 test build used the locked dependencies and the rebuilt frontend. The CLI and desktop hashes matched the extracted ZIP. In an isolated CPU session the CLI hardware check ran and the desktop returned HTTP 200 for `/health`, `/`, `/ui` and `/v1/ocak/status`. Both pages matched their source assets. The notice generator reported four dependencies without separate license files.
 

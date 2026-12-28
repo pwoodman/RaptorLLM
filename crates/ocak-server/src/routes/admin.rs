@@ -1,9 +1,9 @@
-//! Web UI, health, status / events, model load / sleep, metrics and model list.
+//! Health, status / events, model load / sleep, metrics and model list.
 use crate::*;
 use axum::extract::{Path as AxPath, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -11,14 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-
-pub(crate) async fn raptor_page() -> Html<&'static str> {
-    Html(include_str!("../../../../frontend/dist/index.html"))
-}
-
-pub(crate) async fn ui_page() -> Html<&'static str> {
-    Html(include_str!("../ui.html"))
-}
 
 pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     let snap = st.status_snapshot().await;

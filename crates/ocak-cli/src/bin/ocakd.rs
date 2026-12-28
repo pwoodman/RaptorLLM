@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "RaptorLLM", version = ocak_engine::release_version(), about = "RaptorLLM local model server")]
+#[command(name = "raptor-server", version = ocak_engine::release_version(), about = "RaptorLLM local model server")]
+#[command(long_version = concat!(env!("RAPTOR_BUILD"), " server"))]
 struct Args {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -37,7 +38,7 @@ struct Args {
     /// Full-access server key. Repeat for multiple keys. Keep these private.
     #[arg(long, env = "OCAK_API_KEY", hide_env_values = true)]
     api_key: Vec<String>,
-    /// Start guest chat and inference on a separate loopback port for an HTTPS tunnel or proxy
+    /// Start guest inference on a separate loopback port for an HTTPS tunnel or proxy
     #[arg(long)]
     share_port: Option<u16>,
     /// Listen on all IPv4 interfaces on the sharing port (plain HTTP)
@@ -160,14 +161,7 @@ async fn async_main(args: Args) -> anyhow::Result<()> {
     if ocak_engine::raptor::available() && backend == BackendKind::Vulkan {
         tracing::info!("Raptor Drive v{}", ocak_engine::release_version());
     }
-    tracing::info!(%addr, ui = %format!("http://{addr}/"), "RaptorLLM listening");
-    // Double-clicking the packaged executable opens the app. Scripted launches stay headless.
-    #[cfg(windows)]
-    if std::env::args_os().len() == 1 && addr.ip().is_loopback() {
-        if let Err(e) = std::process::Command::new("explorer.exe").arg(format!("http://{addr}/")).spawn() {
-            tracing::warn!(%e, "Open the local URL in a browser");
-        }
-    }
+    tracing::info!(%addr, "RaptorLLM API listening");
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let mut server = tokio::spawn(
         axum::serve(listener, build_router(state.clone()))

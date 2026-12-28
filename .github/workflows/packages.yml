@@ -1,0 +1,76 @@
+name: Native desktop packages
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, platform: x64 }
+          - { os: windows-11-arm, platform: arm64 }
+          - { os: ubuntu-22.04, platform: linux }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - if: runner.os == 'Windows'
+        run: ./ci/setup_glslang.ps1
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc libvulkan-dev libgl1-mesa-dri libegl1 libxkbcommon0 xvfb xauth desktop-file-utils
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.97.0
+      - run: cargo test --locked -p ocak-cli --bin RaptorLLM
+      - run: cargo test --locked -p raptor-package --bin raptor-package
+      - run: "cargo test --locked -p ocak-engine --lib raptor::"
+      - run: "cargo test --locked -p ocak-server --lib drive::"
+      - run: cargo test --locked -p ocak-server --test model_folders --test sharing -- --test-threads=1
+      - run: cargo build --locked --release -p ocak-cli -p raptor-package
+      - name: Package and verify Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          # Hosted Windows sessions can lack a hardware OpenGL context.
+          RAPTOR_SKIP_WINDOW: "1"
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:TAG = $env:GITHUB_REF_NAME }
+          ./target/release/raptor-notices.exe target/THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/release/raptor-package.exe ${{ matrix.platform }} target/release target/THIRD-PARTY-LICENSES.txt target/windows-release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python ci/smoke_windows.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item -LiteralPath target/windows-release -Destination target/packages
+      - name: Verify Ubuntu and Arch packages and open a native window
+        if: runner.os == 'Linux'
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then export TAG="$GITHUB_REF_NAME"; fi
+          target/release/raptor-notices target/THIRD-PARTY-LICENSES.txt
+          target/release/raptor-package linux target/release target/THIRD-PARTY-LICENSES.txt target/packages
+          dpkg-deb --info target/packages/*.deb
+          dpkg-deb -x target/packages/*.deb target/ubuntu
+          mkdir target/arch target/empty
+          tar -xzf target/packages/*.pkg.tar.gz -C target/arch
+          grep -Fx 'pkgname = raptorllm' target/arch/.PKGINFO
+          for folder in target/ubuntu target/arch; do
+            desktop-file-validate "$folder/usr/share/applications/raptorllm.desktop"
+            for program in RaptorLLM raptor-cli raptor-server; do
+              cmp target/release/"$program" "$folder/usr/bin/$program"
+              test -x "$folder/usr/bin/$program"
+            done
+            "$folder/usr/bin/raptor-cli" hw
+            RAPTORLLM_STATE_DIR="$PWD/target/empty" timeout 60 xvfb-run -a "$folder/usr/bin/RaptorLLM" --models-dir "$PWD/target/empty" --smoke-report "$folder/report.json"
+            grep -F '"error":""' "$folder/report.json"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: target/packages/*
+          if-no-files-found: error

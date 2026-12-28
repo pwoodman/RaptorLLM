@@ -12,11 +12,7 @@ RX 7600 XT 16 GB, RX 9060 XT 16 GB), Intel Iris Xe (Linux / Mesa ANV), and NVIDI
 RTX 5060) on Linux and Windows 11. It runs models from 1.7B to 95B parameters, including
 Mixture-of-Experts models larger than the card's VRAM.
 
-## Demo
-
-*`Qwen4-35B-A3B` (`UD-IQ4_XS`, 29.8 GiB) running live in Ocak's built-in Web UI on a 12 GB RX 6700 XT (~71 tok/s with lossless native MTP, Markdown tables, offline MathML LaTeX, and live GPU telemetry):*
-
-https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
+See the [native Rust desktop guide](docs/DESKTOP.md) for platform support and installation.
 
 ## Highlights
 
@@ -39,9 +35,8 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
   531k tokens (Q8 KV) on 12 GB with raw indexer keys in GTT.
 - **API server.** OpenAI chat / completions / embeddings / audio, Anthropic Messages (with prompt-cache usage reporting: `cache_read_input_tokens` / `cache_creation_input_tokens` and OpenAI `prompt_tokens_details.cached_tokens`), streaming, document attachments
   (PDF, Office, OpenDocument, EPUB, RTF, HTML, text), tool calling (incl. forced `tool_choice`), JSON mode, reasoning budgets, continuous batching of
-  up to 8 requests, Prometheus metrics, a web dashboard and a terminal monitor.
-- **Web UI.** Chat with streaming, image / audio / document attachments and a microphone, a model menu, per-model
-  sampling settings, a live GPU dashboard, and a Download page for GGUF models from Hugging Face.
+  up to 8 requests, Prometheus metrics, a native desktop and a terminal monitor.
+- **Desktop.** Native Rust chat, local history, model discovery, downloads, settings and activity.
 - **Power aware.** Unloads idle models and releases the GPU (RX 6700 XT back to ~29 W idle),
   reloading in a few hundred milliseconds on the next request.
 
@@ -106,94 +101,54 @@ Smaller Qwen4 quantizations are faster on a 12 GB card (Unsloth's UD-IQ4_XS deco
 
 ## Quickstart
 
-### Prebuilt binaries
-
-One-line install of the latest release (checks `SHA256SUMS.txt`; set `OCAK_VERSION=v0.16.0` to
-pin a version or `OCAK_INSTALL_DIR` to choose the folder):
-
-```bash
-# Linux x86_64: installs ocak and ocakd into ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/Mechres/ocak/master/install.sh | sh
-```
-
-```powershell
-# Windows x86_64: installs into %LOCALAPPDATA%\Programs\Ocak and adds it to your PATH
-irm https://raw.githubusercontent.com/Mechres/ocak/master/install.ps1 | iex
-```
-
-Or download the `x86_64` archive for Linux (`.tar.gz`) or Windows (`.zip`) yourself from
-[GitHub Releases](https://github.com/Mechres/ocak/releases) (`SHA256SUMS.txt` is attached to each
-release). Running the prebuilt binaries only requires a Vulkan 1.3 driver (or `--backend cpu`); no
-Rust toolchain or shader compiler is needed.
-
-```bash
-tar -xzf ocak-*-x86_64-linux.tar.gz
-./ocak hw
-```
-
-### Build from source
-
-Requirements: Rust (stable), a Vulkan 1.3 driver, and `glslc` or `glslangValidator` (see
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for details and the optional HIP backend).
-
-```bash
-git clone https://github.com/Mechres/ocak.git
-cd ocak
-cargo build --release
-```
-
-The binaries are written to `./target/release/ocak` and `./target/release/ocakd`.
+Use the [native desktop guide](docs/DESKTOP.md) to install or build RaptorLLM. The desktop, CLI and API server ship together. Open Model Hub from the application to select weights.
 
 ### First steps
 
 The examples call `ocak` from your PATH, as the installers set it up; run `ocak` from an
 extracted archive or `./target/release/ocak` after building.
 
-Without a model yet, run `ocak chat`, or start `ocakd` and open <http://127.0.0.1:8090>: both offer two or three
-tested models that suit your graphics card, RAM and free disk space, and download the one you pick.
-
 ```bash
 # Get a model from Hugging Face into ~/models (owner/repo[:QUANT], default Q4_K_M;
 # a split GGUF, -00001-of-0000N, comes with all its parts)
-ocak pull unsloth/Qwen3-4B-GGUF
+raptor-cli pull unsloth/Qwen3-4B-GGUF
 
-# Chat in the terminal (starts a private ocakd if none is running;
+# Chat in the terminal (starts a private raptor-server if none is running;
 # /help lists commands, Ctrl+C stops a reply, a line ending in \ continues)
-ocak chat Qwen3-4B
+raptor-cli chat Qwen3-4B
 
 # What does Ocak see?
-ocak hw
-ocak inspect --models-dir ~/models
+raptor-cli hw
+raptor-cli inspect --models-dir ~/models
 
 # Will it fit? VRAM/RAM split, KV cache and the context a load gets, without loading it
 # (--ctx N, --backend vk|hip|cpu, --vram GiB to plan for another card, --json)
-ocak assess Qwen3-30B-A3B --ctx 32768
+raptor-cli assess Qwen3-30B-A3B --ctx 32768
 # Before downloading: reads only the header from Hugging Face
-ocak assess unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
+raptor-cli assess unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
 
 # A dense model a little too large for the GPU: make a 3-bit copy next to it. Faster once it fits, for some loss of
 # quality (Muse Glimmer 30B on 12 GB: 6.8 -> 27.6 tok/s, about 7 % higher perplexity than its Q4)
-ocak shrink Muse-Glimmer-1.5-30B-INT4-Q4_K
+raptor-cli shrink Muse-Glimmer-1.5-30B-INT4-Q4_K
 
 # One question, no server: the answer goes to stdout, thinking and speeds to stderr
-ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt "Explain entropy in two sentences."
+raptor-cli run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt "Explain entropy in two sentences."
 # About a file, or piped text; --no-think answers directly, --raw sends the text without the chat format
-ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file notes.txt --prompt "Summarize this."
-git log -5 | ocak run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file - --prompt "What changed?" --no-think
+raptor-cli run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file notes.txt --prompt "Summarize this."
+git log -5 | raptor-cli run --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --prompt-file - --prompt "What changed?" --no-think
 
 # Start the server
-ocakd --models-dir ~/models --port 8090
+raptor-server --models-dir ~/models --port 8090
 ```
 
-Then point any OpenAI-compatible client at `http://127.0.0.1:8090/v1` or open the dashboard at
-`http://127.0.0.1:8090/ui`. `ocak connect` (v0.15.0 and newer) writes the
+Launch `RaptorLLM` for the [native desktop](docs/DESKTOP.md). Point API clients at `http://127.0.0.1:8090/v1`. `raptor-cli connect` writes the
 settings for coding agents:
 
 ```bash
-ocak connect claude --model Qwen3.5-4B   # Claude Code, in ./.claude/settings.local.json (--global: ~/.claude)
-ocak connect opencode                    # OpenCode: adds an "ocak" provider with your models
-ocak connect pi                          # Pi: same, in ~/.pi/agent/models.json
-ocak connect claude --remove             # undo
+raptor-cli connect claude --model Qwen3.5-4B   # Claude Code, in ./.claude/settings.local.json (--global: ~/.claude)
+raptor-cli connect opencode                    # OpenCode: adds an "ocak" provider with your models
+raptor-cli connect pi                          # Pi: same, in ~/.pi/agent/models.json
+raptor-cli connect claude --remove             # undo
 ```
 
 It reads the models and context size from the running server (or your models folder), keeps
@@ -203,7 +158,7 @@ everything else in the file, and saves a `.ocak-backup` copy before the first ch
 ### Windows
 
 Windows builds target the **Vulkan** and **CPU** backends. Verified on Windows 11 (Vulkan 1.3)
-with **NVIDIA GeForce RTX 3080 Ti** (Qwen3-4B Q4_K_M decodes at 160 tok/s; server, web UI,
+with **NVIDIA GeForce RTX 3080 Ti** (Qwen3-4B Q4_K_M decodes at 160 tok/s; legacy server,
 chat and streaming work), **AMD Radeon RX 7600 XT 16 GB** (RDNA3, including Qwen4-35B-A3B MoE
 with dynamic VRAM budgeting), and community-tested **AMD Radeon RX 6900 XT 16 GB** (RDNA2,
 Qwen4-35B-A3B at 1.4K tok/s prefill and 96–119 tok/s decode at 32K–60K context). Prebuilt `.zip` files are attached to GitHub Releases; to build
@@ -211,8 +166,8 @@ from source install the [Vulkan SDK](https://vulkan.lunarg.com/) (for `glslangVa
 run `cargo build --release`.
 
 ```powershell
-.\ocak.exe hw
-.\ocakd.exe --models-dir C:\models --port 8090
+.\raptor-cli.exe hw
+.\raptor-server.exe --models-dir C:\models --port 8090
 ```
 
 - The Vulkan backend needs a Vulkan 1.3 GPU with `shaderFloat16`, `shaderInt8` and 8-bit storage
@@ -230,7 +185,7 @@ run `cargo build --release`.
 | Document | Contents |
 | :--- | :--- |
 | [docs/SERVER.md](docs/SERVER.md) | API endpoints, client compatibility, tool calling, JSON mode, security, monitoring, running as a service |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | `ocakd` / `ocak` options, model presets, environment variables |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | `raptor-server` / `ocak` options, model presets, environment variables |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Crates, backends, KV cache, speculative decoding, batching, power management |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Full Vulkan and HIP numbers, how to measure |
 | [docs/COMPARISON.md](docs/COMPARISON.md) | End-to-end comparison with llama.cpp (both commit ids, method, results) |

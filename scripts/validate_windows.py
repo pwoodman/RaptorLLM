@@ -472,7 +472,7 @@ def switch_test(a):
         env["XDG_CACHE_HOME"] = str(a.out.resolve() / "switch-pipelines")
         with (
             desktop(
-                a.folder / "RaptorLLM.exe",
+                a.folder / "raptor-server.exe",
                 muse,
                 env,
                 a.gpu,
@@ -619,7 +619,7 @@ def main():
                             )
                         )
                         with desktop(
-                            a.folder / "RaptorLLM.exe",
+                            a.folder / "raptor-server.exe",
                             model,
                             env,
                             a.gpu,

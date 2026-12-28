@@ -1,6 +1,7 @@
 """Offline coverage for timing gates and calibration. No model access."""
 
 import copy
+import json
 import os
 import tempfile
 import unittest
@@ -34,6 +35,82 @@ def comparison():
 
 
 class Calibration(unittest.TestCase):
+    def test_calibration_skips_experimental_kernels_unless_requested(self):
+        for mode in ([], ["--require-mtp"]):
+            with tempfile.TemporaryDirectory() as tmp:
+                args = [
+                    "tune_runtime.py", "--cli", "cli", "--model", "model",
+                    "--gpu", "gpu", "--driver", "driver", "--directory", str(Path(tmp) / "trial"),
+                    *mode,
+                ]
+                with (
+                    patch.object(t.sys, "argv", args),
+                    patch.object(t, "identity", return_value={"gpu": "gpu"}),
+                    patch.object(t.subprocess, "run", return_value=t.subprocess.CompletedProcess([], 1)) as run,
+                    patch("sys.stdout"),
+                ):
+                    self.assertEqual(t.main(), 2)
+                trials = [cmd[cmd.index("--trial") + 1] for (cmd,), _ in run.call_args_list]
+                self.assertTrue(trials)
+                self.assertFalse(any(name.startswith("vk-") or name == "single-off" for name in trials))
+                self.assertTrue(set(trials).isdisjoint(c.PERF_TRIALS))
+
+    def test_kernel_profiles_are_opt_in_and_device_bound(self):
+        key = {"gpu": "gpu-a", "driver": "one"}
+        for name in ("vk-dot", "vk-verify", "vk-verify-q4k", "vk-rank", "vk-rank-depth-1"):
+            profile = dict(identity=key, winner=name, scores={name: 0.05})
+            self.assertEqual(t.options(profile, key), c.TRIALS[name])
+            with self.assertRaises(ValueError):
+                t.options(profile, dict(key, driver="two"))
+            self.assertFalse(any("KV_QUANT" in k for k in c.TRIALS[name]))
+        self.assertEqual(t.options(dict(identity=key, winner=None), key), {})
+
+    def test_screen_only_rejects_and_never_promotes(self):
+        rows = comparison()
+        self.assertTrue(t.improved_in_both_orders(rows[:4], "decode"))
+        self.assertIsNone(t.qualify(rows[:4], ["code"], True))
+        rows[2]["decode"] = 100
+        self.assertFalse(t.improved_in_both_orders(rows[:4], "decode"))
+        self.assertIsNone(t.qualify(rows, ["code"], True))
+        rows = comparison()
+        rows[-1]["runtime"]["token_sha256"] = "changed"
+        self.assertIsNone(t.qualify(rows, ["code"], True))
+
+    def test_kernel_calibration_runs_confirmation_only_after_wins(self):
+        for wins in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "trial"
+                args = [
+                    "tune_runtime.py", "--cli", "cli", "--model", "model",
+                    "--gpu", "gpu", "--driver", "driver", "--directory", str(out),
+                    "--trials", "vk-verify-q4k",
+                ]
+                blocks = []
+
+                def measure(cmd, **kwargs):
+                    count = int(cmd[cmd.index("--blocks") + 1])
+                    blocks.append(count)
+                    rows = comparison()[:4 * count]
+                    if not wins:
+                        rows[2]["decode"] = 99
+                    path = Path(cmd[cmd.index("--out") + 1])
+                    with path.open("x", encoding="utf8") as f:
+                        print("{}", file=f)
+                        for task in ("audit", "code"):
+                            for row in rows:
+                                print(json.dumps(row | {"workload": task}), file=f)
+                    return t.subprocess.CompletedProcess(cmd, 0)
+
+                with (
+                    patch.object(t.sys, "argv", args),
+                    patch.object(t, "identity", return_value={"gpu": "gpu"}),
+                    patch.object(t.subprocess, "run", side_effect=measure),
+                ):
+                    self.assertEqual(t.main(), 0 if wins else 2)
+                self.assertEqual(blocks, [1, 2] if wins else [1])
+                profile = json.loads((out / "profile.json").read_text())
+                self.assertEqual(profile["winner"], "vk-verify-q4k" if wins else None)
+
     def test_blocks(self):
         rows = comparison()
         self.assertIsNone(c.paired(rows[:4], "decode")["interval95"])

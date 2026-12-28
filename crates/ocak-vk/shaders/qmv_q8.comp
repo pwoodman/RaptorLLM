@@ -87,9 +87,16 @@ shared uint smask[SMASK_N];
 #endif
 #include "dequant_i8.glsl"
 
-#if defined(SINGLE) && (defined(IQ3_S) || defined(Q4_K))
+#if (defined(SINGLE) || defined(PAIR) || defined(VERIFY)) && (defined(IQ3_S) || defined(Q4_K))
 // Keep the original lane -> block mapping, 16-value partial sums and reduction
-// order. A normal decode needs just one accumulator and no batch loop.
+// order. Verification of two to four tokens can share weight and grid reads.
+#ifdef VERIFY
+#define DECODE_SUM vec4
+#elif defined(PAIR)
+#define DECODE_SUM vec2
+#else
+#define DECODE_SUM float
+#endif
 #ifdef Q4_K
 layout(set = 0, binding = 0) readonly buffer W128 { uvec4 w128[]; };
 #else
@@ -108,12 +115,21 @@ int dot16(uvec4 q, uvec4 x) {
          + dotPacked4x8EXT(int(q.z), int(x.z)) + dotPacked4x8EXT(int(q.w), int(x.w));
 }
 
-float decodeRow(uint rb, uint tid) {
+DECODE_SUM decodeRow(uint rb, uint tid) {
+#ifdef VERIFY
+    precise vec4 sum = vec4(0.0);
+#else
     precise float sum = 0.0;
+#endif
+#ifdef PAIR
+    precise float second = 0.0;
+#endif
     uint j = tid & 7u;
     for (uint blk = tid; blk < (pc.k >> 5); blk += 32u) {
+#ifndef VERIFY
         uint x = pc.q_off2 / 2u + blk * 2u;
         vec4 xs = xsc[pc.s_off + blk];
+#endif
 #ifdef Q4_K
         // Nine aligned vectors per superblock, including the scale header.
         uint base = (rb >> 4) + (blk >> 3) * 9u;
@@ -143,13 +159,37 @@ float decodeRow(uint rb, uint tid) {
         uvec4 lo = grid4(first, high, signs);
         uvec4 hi = grid4(last, high >> 4, signs >> 16);
 #endif
+#ifdef VERIFY
+        for (uint t = 0u; t < pc.batch; ++t) {
+            uint xb = blk + t * (pc.k >> 5);
+            uint x = pc.q_off2 / 2u + xb * 2u;
+            vec4 xs = xsc[pc.s_off + xb];
+#endif
         float partial = xs.x * (d * float(dot16(lo, xq4[x])) + d * float(dot16(hi, xq4[x+1u])));
 #ifdef Q4_K
         partial -= dm.y * xs.y + dm.y * xs.z;
 #endif
+#ifdef VERIFY
+            sum[t] += partial;
+        }
+#else
         sum += partial;
+#ifdef PAIR
+        uint x1 = x + (pc.k >> 4);
+        vec4 xs1 = xsc[pc.s_off + (pc.k >> 5) + blk];
+        float partial1 = xs1.x * (d * float(dot16(lo, xq4[x1])) + d * float(dot16(hi, xq4[x1+1u])));
+#ifdef Q4_K
+        partial1 -= dm.y * xs1.y + dm.y * xs1.z;
+#endif
+        second += partial1;
+#endif
+#endif
     }
+#ifdef PAIR
+    return vec2(sum, second);
+#else
     return sum;
+#endif
 }
 #endif
 
@@ -163,10 +203,24 @@ void main() {
 #endif
     barrier();
 #endif
-#if defined(SINGLE) && (defined(IQ3_S) || defined(Q4_K))
-    float sum = row < pc.m ? decodeRow(pc.w_off + row * pc.row_bytes, tid) : 0.0;
+#ifdef DECODE_SUM
+    DECODE_SUM sum = row < pc.m ? decodeRow(pc.w_off + row * pc.row_bytes, tid) : DECODE_SUM(0.0);
+#ifdef VERIFY
+    for (uint t = 0u; t < pc.batch; ++t) {
+        float result = subgroupClusteredAdd(sum[t], 32u);
+        if (tid == 0u && row < pc.m) y[pc.y_off + t * pc.m + row] = result;
+    }
+#elif defined(PAIR)
+    float first = subgroupClusteredAdd(sum.x, 32u);
+    float second = subgroupClusteredAdd(sum.y, 32u);
+    if (tid == 0u && row < pc.m) {
+        y[pc.y_off + row] = first;
+        y[pc.y_off + pc.m + row] = second;
+    }
+#else
     float result = subgroupClusteredAdd(sum, 32u);
     if (tid == 0u && row < pc.m) y[pc.y_off + row] = result;
+#endif
 #else
     // Match qmv_q8r even when the driver would contract just one variant into FMAs.
     precise float acc[MAXB];

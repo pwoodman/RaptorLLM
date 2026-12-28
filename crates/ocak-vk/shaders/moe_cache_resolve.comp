@@ -26,6 +26,10 @@ shared uint req_ids[128];
 shared uint touched[128];
 shared uint has_miss;
 shared uint has_dup;
+#ifdef RANK_CACHE
+shared uint age[128];
+shared uint victim[128];
+#endif
 
 const uint LRFU_MAX_BONUS = 16u;
 void main() {
@@ -81,6 +85,38 @@ void main() {
             }
         }
         barrier();
+#ifdef RANK_CACHE
+        // Rank untouched slots once in parallel, replacing one workgroup
+        // reduction and barrier per distinct miss. Preserve the LRU tie break.
+        age[tid] = my_stp;
+        barrier();
+        if (tid < pc.n_slots && touched[tid] == 0u) {
+            uint rank = 0u;
+            for (uint s = 0u; s < pc.n_slots; ++s) {
+                if (touched[s] == 0u && (age[s] < my_stp || (age[s] == my_stp && s < tid))) rank++;
+            }
+            victim[rank] = tid;
+        }
+        barrier();
+        // A unique missing expert cannot own any victim. Writes to the
+        // forward and reverse tables are therefore disjoint across lanes.
+        if (pending[tid] == 1u) {
+            uint rank = 0u;
+            for (uint i = 0u; i < tid; ++i) if (pending[i] == 1u) rank++;
+            uint v = victim[rank];
+            uint old = state[own + v];
+            if (old != 0u) state[tbl + old - 1u] = 0u;
+            state[tbl + my_e] = v + 1u;
+            state[own + v] = my_e + 1u;
+            state[stp + v] = clk;
+            slot_ids[pc.id_off + tid] = v;
+            misses[1u + 2u * rank] = my_e;
+            misses[2u + 2u * rank] = v;
+        }
+        if (tid == 0u) {
+            for (uint i = 0u; i < pc.n_used; ++i) if (pending[i] == 1u) nm++;
+        }
+#else
         for (uint i = 0u; i < pc.n_used; i++) {
             if (pending[i] != 1u) continue;
             // Least recently used slot not touched by this call (lowest index on ties).
@@ -116,6 +152,7 @@ void main() {
             }
             nm++;
         }
+#endif
         if (has_dup != 0u) {
             memoryBarrierBuffer();
             barrier();

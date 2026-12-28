@@ -43,8 +43,22 @@ class PlacementTest(unittest.TestCase):
         self.assertIn("cpu_overflow", candidates({"host_layers": 10, "cpu_layers": 0}))
         partial = dict(host_layers=15, cpu_layers=0, host_mib=6240, vram_layers=25, slots=31)
         self.assertNotIn("more_cache", candidates(dict(partial, host_budget_mib=6500)))
-        plans = candidates(dict(partial, host_budget_mib=14500))
+        self.assertNotIn("balance", candidates(partial))
+        plans = candidates(dict(partial, host_budget_mib=14500), balance=True)
+        self.assertEqual(plans["balance"], {"RAPTOR_CACHE_BALANCE": "1"})
+        self.assertNotIn("balance", candidates(dict(partial, cpu_layers=2), balance=True))
         self.assertEqual(plans["more_cache"], {"OCAK_QWEN4_GTT_EXPERTS_MB": "7072"})
+
+    def test_balance_needs_an_observed_placement_change(self):
+        rows = [dict(work="code", policy=policy, cached=0, sha256="ok", input_tokens=10,
+                     output_tokens=96, prefill=rate, decode=rate, host_layers=15, slots=34, cpu_layers=0)
+                for policy, rate in [("auto", 10), ("balance", 12)] for _ in range(2)]
+        self.assertEqual(choose(rows, ["code"], 2)[0], "auto")
+        for entry in rows[2:]:
+            entry.update(host_layers=16, slots=46)
+        self.assertEqual(choose(rows, ["code"], 2)[0], "balance")
+        rows[-1]["slots"] = 34
+        self.assertEqual(choose(rows, ["code"], 2)[0], "auto")
 
     def test_recommendation_needs_all_samples_and_identical_text(self):
         workloads = ["code", "audit"]

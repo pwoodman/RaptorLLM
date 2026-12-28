@@ -49,6 +49,19 @@ def identity(cli, model, gpu, driver, ctx):
     )
 
 
+def improved_in_both_orders(group, objective):
+    """Any losing pair disqualifies the trial, even after more observations."""
+    if not group or len(group) % 4:
+        return False
+    if "".join(r["variant"] for r in group) != "ABBA" * (len(group) // 4):
+        return False
+    for i in range(0, len(group), 2):
+        a, b = sorted(group[i : i + 2], key=lambda r: r["variant"])
+        if not (0 < a[objective] < b[objective] and math.isfinite(b[objective])):
+            return False
+    return True
+
+
 def qualify(rows, workloads, mtp, ctx=16384, objective="decode"):
     """Require matching outputs, both orders, no material losses and repeated gains."""
     if not workloads or objective not in ("prefill", "decode"):
@@ -58,11 +71,14 @@ def qualify(rows, workloads, mtp, ctx=16384, objective="decode"):
         group = [r for r in rows if r["workload"] == task]
         if (
             len(group) < 12
-            or len(group) % 4
-            or "".join(r["variant"] for r in group) != "ABBA" * (len(group) // 4)
+            or not improved_in_both_orders(group, objective)
             or len(
                 {
-                    (r["stdout_sha256"], r["input_tokens"], r["output_tokens"])
+                    (
+                        r["stdout_sha256"], r["input_tokens"], r["output_tokens"],
+                        (r.get("runtime") or {}).get("token_sha256"),
+                        (r.get("runtime") or {}).get("text_sha256"),
+                    )
                     for r in group
                 }
             )
@@ -99,10 +115,6 @@ def qualify(rows, workloads, mtp, ctx=16384, objective="decode"):
             if key == objective:
                 if info["interval95"][0] <= 0:
                     return None
-                for i in range(0, len(group), 2):
-                    a, b = sorted(group[i : i + 2], key=lambda r: r["variant"])
-                    if b[key] <= a[key]:
-                        return None
                 scores.append(info["mean_fraction"])
     gain = statistics.mean(scores)
     return gain if gain >= 0.03 else None
@@ -203,6 +215,9 @@ def main():
         else ["small-batch", "large-batch", "unfused"]
     )
     if args.trials:
+        # Keep experimental kernels out of the default calibration sweep.
+        trials += ["vk-verify-q4k", "vk-verify", "vk-dot"]
+        trials += ["vk-rank", "vk-rank-depth-1"] if args.require_mtp else ["single-off"]
         if any(t not in trials for t in args.trials) or len(set(args.trials)) != len(
             args.trials
         ):
@@ -212,7 +227,6 @@ def main():
     scores = {}
     workloads = ["audit", "code"]
     for trial in trials:
-        path = args.directory / (trial + ".jsonl")
         cmd = [
             sys.executable,
             Path(__file__).with_name("gpu_bench.py"),
@@ -226,8 +240,6 @@ def main():
             args.driver,
             "--ctx",
             str(args.ctx),
-            "--blocks",
-            "3",
             "--measure",
             "--idle-timeout",
             "120",
@@ -235,16 +247,30 @@ def main():
             *workloads,
             "--trial",
             trial,
-            "--out",
-            path,
         ]
         if args.require_mtp:
             cmd.append("--require-mtp")
-        result = subprocess.run(cmd, env=env, check=False)
-        if result.returncode:
-            scores[trial] = None
-            continue
-        _, *rows = map(json.loads, path.read_text(encoding="utf8").splitlines())
+        # A lost pair cannot recover under qualify(). Screen new Vulkan
+        # kernels before spending two more blocks loading the model.
+        rows = []
+        passes = [(1, ".screen"), (2, "")] if trial.startswith("vk-") else [(3, "")]
+        for blocks, suffix in passes:
+            path = args.directory / (trial + suffix + ".jsonl")
+            result = subprocess.run(
+                cmd + ["--blocks", str(blocks), "--out", path], env=env, check=False
+            )
+            if result.returncode:
+                rows = []
+                break
+            _, *samples = map(json.loads, path.read_text(encoding="utf8").splitlines())
+            rows.extend(samples)
+            if any(
+                not improved_in_both_orders(
+                    [r for r in samples if r["workload"] == task], args.objective
+                )
+                for task in workloads
+            ):
+                break
         scores[trial] = qualify(
             rows, workloads, args.require_mtp, args.ctx, args.objective
         )

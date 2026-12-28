@@ -63,7 +63,8 @@ pub(crate) fn slot_mtp_enabled() -> bool {
 }
 
 pub(super) fn slot_gate() -> Option<Box<crate::draft_gate::DepthGate>> {
-    (crate::draft_gate::automatic() && crate::draft_gate::fixed_depth().is_none()).then(Box::default)
+    (crate::draft_gate::automatic() && crate::draft_gate::fixed_depth().is_none())
+        .then(|| Box::new(crate::draft_gate::DepthGate::configured()))
 }
 
 pub struct ActiveSlot {
@@ -130,7 +131,7 @@ impl ActiveSlot {
     fn pause_drafter(&mut self) {
         if self.mtp_ok {
             if let Some(gate) = &mut self.mtp_gate {
-                **gate = Default::default();
+                gate.reset();
             }
         }
         self.mtp_paused |= self.mtp_ok;
@@ -143,6 +144,16 @@ impl ActiveSlot {
         self.mtp_ok = false;
         self.mtp_h = Vec::new();
         self.mtp_pos = 0;
+    }
+
+    /// A stop or cancellation can set done before rollback and the slot swap
+    /// finish. Failed state has no reusable prefix, even if the last sampled
+    /// token and its predecessor both match the next request.
+    pub(super) fn finish_mtp_step(&mut self, outcome: Result<(), EngineError>, saved: Result<(), EngineError>) -> Result<(), EngineError> {
+        outcome.and(saved).inspect_err(|_| {
+            self.eval_len = 0;
+            self.park_snap = None;
+        })
     }
 
     pub(super) fn finish_eog(&mut self, i: usize, emit: &mut impl FnMut(usize, u32, &str) -> bool) {
@@ -809,7 +820,7 @@ impl NativeEngine {
             } else {
                 self.slot_parking_enabled()
             };
-            if slot.pager_epoch == self.pager_epoch && slot.done && park {
+            if slot.pager_epoch == self.pager_epoch && slot.eval_len > 0 && slot.done && park {
                 if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len, solo) {
                     eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
                 }
@@ -817,7 +828,7 @@ impl NativeEngine {
             self.release_rec_slot(id);
         }
         // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
-        let keep = (slot.cache_keys.is_empty() && slot.pager_epoch == self.pager_epoch)
+        let keep = (slot.eval_len > 0 && slot.cache_keys.is_empty() && slot.pager_epoch == self.pager_epoch)
             .then(|| slot.tokens[..slot.eval_len.min(slot.tokens.len())].to_vec());
         match (slot.swa_lease.take(), keep, &mut self.swa) {
             (Some(l), Some(t), Some((_, leases))) => leases.retain_written(l, t, slot.swa_written),
@@ -1112,7 +1123,7 @@ impl NativeEngine {
             Ok(())
         })();
         let save = self.exec.slot_state_save(id);
-        outcome.and(save)
+        s.finish_mtp_step(outcome, save)
     }
 
     /// One decode step for a single slot through the working state (hybrid: slot state in/out).

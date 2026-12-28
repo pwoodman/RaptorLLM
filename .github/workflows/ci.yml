@@ -32,18 +32,8 @@ jobs:
           toolchain: 1.97.0
           components: clippy, rustfmt
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Check RaptorLLM frontend
-        working-directory: frontend
-        run: |
-          npm ci
-          npm run build
-          npm test
-          git diff --exit-code -- dist/index.html
       - name: Offline performance and publication tests
-        run: python3 -m unittest scripts.test_gpu_bench scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study
+        run: python3 -m unittest scripts.test_gpu_bench scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study scripts.test_expert_replay
       - name: Formatting
         run: cargo fmt --all -- --check
 
@@ -61,7 +51,7 @@ jobs:
         run: cargo test --locked -p ocak-engine --no-default-features --test cpu_synth -- --test-threads=1
 
       - name: Third-party licence list (release packages)
-        run: python3 ci/third_party_licenses.py "$RUNNER_TEMP/licenses.txt"
+        run: cargo run --locked -p raptor-package --bin raptor-notices -- "$RUNNER_TEMP/licenses.txt"
 
       - name: Shader limits (shared memory and workgroup size, no GPU needed)
         run: cargo test -p ocak-vk --lib -- shader_limits
@@ -76,32 +66,5 @@ jobs:
       - name: Server integration tests
         run: cargo test --locked -p ocak-server --test model_folders --test sharing -- --test-threads=1
 
-  windows-build:
-    # Vulkan + CPU only: the HIP backend dlopens Linux ROCm libraries and falls back to Vulkan here.
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - name: Install pinned shader compiler
-        run: ./ci/setup_glslang.ps1
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
-        with:
-          toolchain: 1.97.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - run: npm --prefix frontend ci
-      - run: npm --prefix frontend run build
-      - name: Build
-        run: cargo build --locked --release -p ocak-cli
-      - name: Third-party licence list (release packages)
-        run: python ci/third_party_licenses.py target/THIRD-PARTY-LICENSES.txt
-      - name: Check Windows packaging
-        run: python ci/package_windows.py --release-dir target/windows-release
-      - name: Test ZIP, installer and rollback
-        run: python ci/smoke_windows.py
-      - name: Windows server integration tests
-        run: cargo test --locked -p ocak-server --test model_folders --test sharing -- --test-threads=1
-      - name: Unit tests (non-GPU crates)
-        run: |
-          cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine
-          cargo test -p ocak-server --lib -- folders:: loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with duplicate_catalog_entries routes::chats:: strict_context_preserves context_settings_are_exact drive:: telemetry::
+  native-packages:
+    uses: ./.github/workflows/packages.yml

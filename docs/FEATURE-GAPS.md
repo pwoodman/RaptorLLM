@@ -1,3 +1,5 @@
+> Historical browser-interface notes. Use the [native Rust desktop guide](DESKTOP.md) for current application builds, packages and checks.
+
 # RaptorLLM feature gap register
 
 Reviewed 26 December 2026 against public product documentation and the RaptorLLM server, native generation paths, Model Hub, main Chat and Studio. The comparison covers local GGUF discovery, loading, inference and everyday chat. It measures feature coverage. It does not benchmark competitor performance.

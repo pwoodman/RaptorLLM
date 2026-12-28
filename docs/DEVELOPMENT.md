@@ -1,3 +1,5 @@
+> Use the [native Rust desktop guide](DESKTOP.md) for current application builds, packages and checks.
+
 # Development
 
 ## Requirements
@@ -15,7 +17,7 @@
   `ocak parity-test` reports the oracle as unavailable and nothing else changes.
 
 ```bash
-cargo build --release            # ocak and ocakd in target/release
+cargo build --locked --release -p ocak-cli -p raptor-package
 ```
 
 ## Where things are in `ocak-engine`
@@ -128,7 +130,7 @@ than 32 KB without being listed as having a smaller build (AMD allows 64 KB, NVI
 it). Run the GPU tests with `OCAK_NO_FDOT2=1 OCAK_VK_SHARED_MAX=49152` (or `32768`) to use the builds other GPUs get.
 
 `.github/workflows/audit.yml` runs `cargo audit` when the dependencies change and every Monday. Release packages include
-`THIRD-PARTY-LICENSES.txt`, written by `ci/third_party_licenses.py`.
+`THIRD-PARTY-LICENSES.txt`, written by `raptor-notices`.
 
 ## Performance work
 

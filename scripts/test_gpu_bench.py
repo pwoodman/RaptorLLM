@@ -282,8 +282,26 @@ class BenchTest(unittest.TestCase):
                         self.assertEqual(bench.main(), expected)
                         self.assertEqual(speeds, [])
 
+    def test_cache_priorities_only_apply_to_candidate(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "slots.jsonl"
+            argv = ["bench", "--model", __file__, "--cli", __file__, "--gpu", "RTX", "--out", str(out),
+                    "--cache-priorities", "50,150"]
+            def simulate(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                log = LOG
+                if env.get("RAPTOR_CACHE_PRIORITIES") == "50,150":
+                    log += "\nocak: qwen4exp layer cache slots: [40, 56]"
+                return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", simulate), patch("sys.stdout")):
+                self.assertEqual(bench.main(), 0)
+            runs = [json.loads(line) for line in out.read_text().splitlines()]
+            self.assertEqual([row.get("layer_slots") for row in runs if "variant" in row],
+                             [None, [40, 56], [40, 56], None])
+
     def test_plain_rejects_incompatible_options(self):
-        for option in (["--require-mtp"], ["--no-mtp"], ["--drive-pack", __file__], ["--drafts", "1"],
+        for option in (["--trial", "depth-yield"], ["--cache-priorities", "49,150"], ["--require-mtp"], ["--no-mtp"], ["--drive-pack", __file__], ["--drafts", "1"],
                        ["--lookup-block", "64"], ["--min-decode-gain", "nan"], ["--min-decode-gain", "20"]):
             argv = ["bench", "--model", __file__, "--cli", __file__, "--gpu", "RTX", "--out", "unused",
                     "--plain", *option]

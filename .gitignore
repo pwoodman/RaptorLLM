@@ -3,4 +3,3 @@ target/
 .cargo-home/
 
 __pycache__/
-/frontend/node_modules/

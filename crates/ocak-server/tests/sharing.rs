@@ -73,7 +73,8 @@ async fn guest_access_is_separate_revocable_and_explicit() {
     let models = "/v1/models";
     let bearer = "Authorization: Bearer test-secret";
     let header = "x-api-key: test-secret-2";
-    assert!(guest(port, "/", "", 200).await.contains("<html data-guest"));
+    guest(port, "/", "", 401).await;
+    guest(port, "/", bearer, 404).await;
     guest(port, models, "", 401).await;
     guest(port, models, "x-api-key: admin", 401).await;
     guest(port, "/v1/chat/completions", "", 401).await;

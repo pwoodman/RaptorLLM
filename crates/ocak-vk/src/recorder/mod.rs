@@ -26,6 +26,9 @@ pub struct Recorder<'a> {
     pub(crate) coop: bool,
     /// Matvecs for several tokens with 4 rows per subgroup (see `VkContext::row_tiles`).
     pub(crate) row_tiles: bool,
+    /// Reuse each decoded weight block across a pair of activation rows.
+    pub(crate) pair: bool,
+    pub(crate) verify: bool,
     pub(crate) flash_attn: bool,
     /// Gemma 2 attention-logit soft-cap (`cap * tanh(score / cap)`); 0 disables it. Pushed to the plain and split
     /// attention shaders; the flash-style prefill kernel does not implement it, so prefill falls back to the plain one.

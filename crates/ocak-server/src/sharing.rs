@@ -1,11 +1,10 @@
 //! A separate, opt-in inference listener. Only the local admin router can change it.
-use crate::{authorized, inference_routes, oai_error, raptor_page, AppState, MAX_BODY_BYTES};
+use crate::{authorized, inference_routes, oai_error, AppState, MAX_BODY_BYTES};
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::StatusCode,
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
-    routing::get,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -56,10 +55,6 @@ fn add_key(keys: &mut Vec<Key>, input: NewKey) -> Result<(), String> {
     Ok(())
 }
 
-async fn guest_page() -> Html<String> {
-    Html(raptor_page().await.0.replacen("<html ", "<html data-guest ", 1))
-}
-
 async fn guest_auth(State((st, id)): State<(Arc<AppState>, Uuid)>, req: Request, next: Next) -> Response {
     if let Some(origin) = req.headers().get("origin") {
         let authority = origin
@@ -78,7 +73,7 @@ async fn guest_auth(State((st, id)): State<(Arc<AppState>, Uuid)>, req: Request,
         let Some(session) = guard.as_ref().filter(|s| s.id == id) else {
             return oai_error(StatusCode::FORBIDDEN, "sharing stopped");
         };
-        if req.uri().path() != "/" && !authorized(&req, session.keys.iter().map(|k| k.secret.as_str())) {
+        if !authorized(&req, session.keys.iter().map(|k| k.secret.as_str())) {
             return oai_error(StatusCode::UNAUTHORIZED, "invalid or missing API key");
         }
     }
@@ -124,7 +119,6 @@ impl AppState {
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let id = Uuid::new_v4();
         let router = inference_routes(self)
-            .route("/", get(guest_page))
             .layer(middleware::from_fn_with_state((self.clone(), id), guest_auth))
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
@@ -134,7 +128,7 @@ impl AppState {
                 "Anyone who can reach the sharing port can use your models. We strongly recommend an API key when sharing online."
             );
         }
-        tracing::info!(%addr, key_count = keys.len(), "RaptorLLM guest chat and API listening");
+        tracing::info!(%addr, key_count = keys.len(), "RaptorLLM guest API listening");
         let server = tokio::spawn(async move {
             if let Err(e) = axum::serve(listener, router).await {
                 tracing::error!(%e, "Guest listener failed");
