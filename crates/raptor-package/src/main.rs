@@ -136,7 +136,7 @@ fn linux(build: &Path, licenses: &Path, version: &str) -> Result<Vec<(String, Ve
     ));
     files.push(("usr/share/licenses/raptorllm/LICENSE".into(), fs::read("LICENSE")?, 0o644));
     let size: usize = files.iter().map(|(_, b, _)| b.len()).sum();
-    let control=format!("Package: raptorllm\nVersion: {version}-1\nArchitecture: amd64\nMaintainer: RaptorLLM contributors <noreply@github.com>\nSection: utils\nPriority: optional\nInstalled-Size: {}\nDepends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libxkbcommon0, libx11-6, libwayland-client0, libvulkan1, xdg-desktop-portal\nDescription: Native desktop, CLI and inference API for local GGUF models\n",size.div_ceil(1024));
+    let control=format!("Package: raptorllm\nVersion: {version}-1\nArchitecture: amd64\nMaintainer: RaptorLLM contributors <noreply@github.com>\nSection: utils\nPriority: optional\nInstalled-Size: {}\nDepends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libwayland-client0, libvulkan1, xdg-desktop-portal\nDescription: Native desktop, CLI and inference API for local GGUF models\n",size.div_ceil(1024));
     let mut deb = ar::Builder::new(Vec::new());
     for (name, body) in [
         ("debian-binary", b"2.0\n".to_vec()),
@@ -147,7 +147,7 @@ fn linux(build: &Path, licenses: &Path, version: &str) -> Result<Vec<(String, Ve
         header.set_mode(0o100644);
         deb.append(&header, body.as_slice())?;
     }
-    let info=format!("pkgname = raptorllm\npkgbase = raptorllm\npkgver = {version}-1\npkgdesc = Native desktop, CLI and inference API for GGUF models\nurl = https://github.com/pwoodman/RaptorLLM\nsize = {size}\narch = x86_64\nlicense = MIT\ndepend = glibc\ndepend = gcc-libs\ndepend = libglvnd\ndepend = libxkbcommon\ndepend = libx11\ndepend = wayland\ndepend = vulkan-icd-loader\ndepend = xdg-desktop-portal\n");
+    let info=format!("pkgname = raptorllm\npkgbase = raptorllm\npkgver = {version}-1\npkgdesc = Native desktop, CLI and inference API for GGUF models\nurl = https://github.com/pwoodman/RaptorLLM\nsize = {size}\narch = x86_64\nlicense = MIT\ndepend = glibc\ndepend = gcc-libs\ndepend = libglvnd\ndepend = libxkbcommon\ndepend = libxkbcommon-x11\ndepend = libx11\ndepend = libxcursor\ndepend = libxi\ndepend = wayland\ndepend = vulkan-icd-loader\ndepend = xdg-desktop-portal\n");
     files.insert(0, (".PKGINFO".into(), info.into_bytes(), 0o644));
     Ok(vec![
         (format!("raptorllm_{version}-1_amd64.deb"), deb.into_inner()?),

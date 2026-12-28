@@ -23,7 +23,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libvulkan-dev libgl1-mesa-dri libegl1 libxkbcommon0 xvfb xauth desktop-file-utils unzip
+          sudo apt-get install -y libvulkan-dev libgl1-mesa-dri libegl1 libxkbcommon0 \
+            libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 xvfb xauth desktop-file-utils unzip
           # Jammy lacks a glslc package. Use the same glslang release as Windows.
           cd "$RUNNER_TEMP"
           curl --fail --location --retry 3 -o glslang.zip https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-linux-x86_64-release.zip
@@ -64,10 +65,12 @@ jobs:
           target/release/raptor-notices target/THIRD-PARTY-LICENSES.txt
           target/release/raptor-package linux target/release target/THIRD-PARTY-LICENSES.txt target/packages
           dpkg-deb --info target/packages/*.deb
+          dpkg-deb --field target/packages/*.deb Depends | grep -Fw 'libxkbcommon-x11-0'
           dpkg-deb -x target/packages/*.deb target/ubuntu
           mkdir target/arch target/empty
           tar -xzf target/packages/*.pkg.tar.gz -C target/arch
           grep -Fx 'pkgname = raptorllm' target/arch/.PKGINFO
+          grep -Fx 'depend = libxkbcommon-x11' target/arch/.PKGINFO
           for folder in target/ubuntu target/arch; do
             desktop-file-validate "$folder/usr/share/applications/raptorllm.desktop"
             for program in RaptorLLM raptor-cli raptor-server; do
