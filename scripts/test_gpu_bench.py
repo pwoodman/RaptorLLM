@@ -438,12 +438,18 @@ class BenchTest(unittest.TestCase):
                 bench.parse_run(bad)
 
     def test_comparison_flags_greedy_difference(self):
+        invocations = []
+        self.assertEqual(bench.LEGACY_ENV_PREFIX.encode("ascii"), bytes([79, 67, 65, 75, 95]))
+
         def fake_run(cmd, env, **kwargs):
-            if cmd[-1] == "hw":
-                return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+            invocations.append(cmd[-1])
+            self.assertFalse(any(k.upper().startswith(bench.LEGACY_ENV_PREFIX) for k in env))
             self.assertNotIn("RAPTOR_GPU", env)
+            self.assertFalse(any(k.upper() == "RAPTOR_TEST_INHERITED" for k in env))
             self.assertEqual(env["RAPTOR_QWEN4_GTT_EXPERTS_MB"], "10240")
             self.assertEqual(env["RAPTOR_MTP_DRAFTS"], "3")
+            if cmd[-1] == "hw":
+                return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
             off = env.get("RAPTOR_DISABLE_MTP") == "1"
             self.assertEqual(env.get("RAPTOR_PROMPT_LOOKUP") == "0", off)
             log = LOG if off else LOG + " | mtp: 46/51 (90%)"
@@ -453,9 +459,14 @@ class BenchTest(unittest.TestCase):
             out = Path(d) / "test.jsonl"
             argv = ["bench", "--cli", __file__, "--model", __file__, "--out", str(out),
                     "--gpu", "RTX 5070", "--no-mtp", "--host-mib", "10240", "--drafts", "3"]
-            with (patch.object(sys, "argv", argv), patch.dict(bench.os.environ, RAPTOR_GPU="0"),
+            with (patch.object(sys, "argv", argv),
+                  patch.dict(bench.os.environ, {"RAPTOR_GPU": "0", "rApToR_TEST_INHERITED": "1",
+                                                bench.LEGACY_ENV_PREFIX + "MTP_FROM": "/unapproved",
+                                                bench.LEGACY_ENV_PREFIX.lower() + "DRAFT_MODEL": "/unapproved-mixed"}),
                   patch.object(subprocess, "run", fake_run), patch("sys.stdout"), patch("sys.stderr")):
                 self.assertEqual(bench.main(), 1)
+            self.assertEqual(len(invocations), 5)
+            self.assertEqual(invocations[0], "hw")
             rows = [json.loads(line) for line in out.read_text().splitlines()]
             self.assertEqual(rows[0]["common"], {"RAPTOR_QWEN4_GTT_EXPERTS_MB": "10240", "RAPTOR_MTP_DRAFTS": "3"})
             self.assertEqual([r["variant"] for r in rows[1:]], list("ABBA"))

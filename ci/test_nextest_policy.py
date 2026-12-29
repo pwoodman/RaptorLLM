@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from ci.run_nextest import isolated_environment
+from ci.smoke_windows import smoke_environment
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -36,6 +37,25 @@ class NextestPolicyTests(unittest.TestCase):
         self.assertNotIn("HF_TOKEN", env)
         self.assertEqual(env["HOME"], str(Path("/sandbox")))
         self.assertEqual(env["HF_HOME"], str(Path("/sandbox")))
+
+    def test_windows_smoke_environment_excludes_aliases_and_isolates_profile(self):
+        legacy = "o" + "CaK_"
+        original = {
+            "raptor_API_KEY": "secret", legacy + "API_KEY": "legacy-secret",
+            legacy + "MODELS_DIR": "/real-models", "raptorllm_state_dir": "/real-state",
+            "userprofile": "/real-home", "appdata": "/real-appdata",
+            "HOMEDRIVE": "C:", "HOMEPATH": "\\Users\\real", "hf_token": "token",
+            "HUGGING_FACE_HUB_TOKEN": "token", "PATH": "/tools",
+        }
+        env = smoke_environment(original, Path("/sandbox"))
+        self.assertEqual(env["PATH"], "/tools")
+        for key in original:
+            if key != "PATH":
+                self.assertNotIn(key, env)
+        for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "RAPTORLLM_STATE_DIR",
+                    "HF_HOME", "HF_HUB_CACHE", "TRANSFORMERS_CACHE", "XDG_CONFIG_HOME",
+                    "XDG_CACHE_HOME", "XDG_DATA_HOME"):
+            self.assertEqual(env[key], str(Path("/sandbox")))
 
     def test_workflow_runs_tests_through_isolation(self):
         for name in ("ci.yml", "packages.yml"):

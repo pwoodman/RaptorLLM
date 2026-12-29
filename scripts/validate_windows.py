@@ -16,9 +16,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 if __package__:
-    from . import bench_control
+    from . import bench_control, gpu_bench
 else:
     import bench_control
+    import gpu_bench
 
 MODELS = {
     "Muse": (
@@ -53,7 +54,7 @@ def library(name):
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))
+            if not k.upper().startswith(("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX))
         }
         env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, RAPTOR_HISTORY_DIR=tmp)
         yield models / files[0][0], env

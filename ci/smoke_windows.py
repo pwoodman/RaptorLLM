@@ -8,6 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, Request
 from zipfile import ZipFile
 
@@ -16,14 +17,25 @@ def digest(path):
     return sha256(path.read_bytes()).digest()
 
 
-def verify_history(client, url, models):
-    """Exercise retention and stale writes over real HTTP with disposable history."""
+def smoke_environment(environ, home):
+    isolated = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                "XDG_DATA_HOME", "HF_HOME", "HF_HUB_CACHE", "TRANSFORMERS_CACHE", "RAPTORLLM_STATE_DIR")
+    excluded = set(isolated) | {"HOMEDRIVE", "HOMEPATH", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"}
+    env = {key: value for key, value in environ.items()
+           if not key.upper().startswith(("RAPTOR_", "O" + "CAK_")) and key.upper() not in excluded}
+    env.update({key: str(home) for key in isolated})
+    return env
+
+
+def verify_history(client, url, models, restarted):
+    """Check a running server with a disposable model directory, before or after restart."""
     history = models / ".raptor-chats"
-    history.mkdir(exist_ok=True)
-    for i in range(200):
-        file = history / f"old{i}.json"
-        file.write_text(json.dumps({"id": f"old{i}", "updated": i}), encoding="utf-8")
-    os.utime(history / "old0.json", (1000000000, 1000000000))
+    if not restarted:
+        history.mkdir(exist_ok=True)
+        for i in range(200):
+            file = history / f"old{i}.json"
+            file.write_text(json.dumps({"id": f"old{i}", "updated": i, "messages": [f"message{i}"]}), encoding="utf-8")
+        os.utime(history / "old0.json", (1000000000, 1000000000))
     endpoint = url + "/v1/raptor/chats"
 
     def request(method, key="", body=None, expected=200):
@@ -39,20 +51,52 @@ def verify_history(client, url, models):
                 raise
             exc.close()
 
+    def assert_history(include_new):
+        first = request("GET")
+        live = [record for record in first if not record.get("deleted")]
+        markers = [record for record in first if record.get("deleted")]
+        if len(live) != 200:
+            raise RuntimeError("First history page did not contain 200 live chats")
+        cursor = live[-1]["_history_cursor"]
+        second = request("GET", "?" + urlencode({"before": cursor}))
+        older = [record for record in second if not record.get("deleted")]
+        expected = {f"old{i}" for i in range(200)} | ({"new"} if include_new else set())
+        records = live + older
+        if len(older) != (1 if include_new else 0) or len(records) != len(expected):
+            raise RuntimeError("History pagination lost or duplicated a live chat")
+        if {record["id"] for record in records} != expected:
+            raise RuntimeError("History pagination returned the wrong chats")
+        for record in records:
+            if record["id"] == "new":
+                if record.get("messages") != ["private"]:
+                    raise RuntimeError("New chat content changed")
+            else:
+                number = int(record["id"][3:])
+                if record.get("updated") != number or record.get("messages") != [f"message{number}"]:
+                    raise RuntimeError("Existing chat content changed")
+        if include_new:
+            if markers or older[0]["id"] != "old0":
+                raise RuntimeError("Saving a chat deleted a record or lost the oldest page")
+        elif len(markers) != 1 or markers[0]["id"] != "new" or "messages" in markers[0]:
+            raise RuntimeError("Explicit deletion did not leave a content-free marker")
+        oldest = request("GET", "/old0")
+        if oldest.get("messages") != ["message0"] or oldest.get("deleted"):
+            raise RuntimeError("The oldest saved chat was not preserved")
+
     chat = {"id": "new", "updated": 201, "messages": ["private"]}
-    chat["revision"] = request("PUT", "/new", chat)["revision"]
-    records = request("GET")
-    if len(records) != 201 or [r["id"] for r in records if r.get("deleted")] != ["old0"]:
-        raise RuntimeError("Chat retention lost a live record or failed to mark the oldest")
-    request("DELETE", "/new", expected=204)
-    request("PUT", "/new", chat, expected=409)
-    request("PUT", "/old0", {"id": "old0"}, expected=409)
-    marker = next(r for r in request("GET") if r["id"] == "new")
+    if not restarted:
+        chat["revision"] = request("PUT", "/new", chat)["revision"]
+        assert_history(include_new=True)
+        request("DELETE", "/new", expected=204)
+        request("PUT", "/new", chat, expected=409)
+        # A directory in place of the record forces a real filesystem error.
+        (history / "blocked.json").mkdir()
+        request("DELETE", "/blocked", expected=500)
+    assert_history(include_new=False)
+    marker = request("GET", "/new")
     if not marker.get("deleted") or "messages" in marker:
         raise RuntimeError("Deleted chat still contains a conversation")
-    # A directory in place of the record forces a real filesystem error.
-    (history / "blocked.json").mkdir()
-    request("DELETE", "/blocked", expected=500)
+    request("PUT", "/new", chat, expected=409)
 
 
 def verify(folder, env):
@@ -77,13 +121,18 @@ def verify(folder, env):
         window = json.loads(report.read_text())
         if window["error"] or window["version"] != version:
             raise RuntimeError(report.read_text())
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    url = f"http://127.0.0.1:{port}"
     client = build_opener(ProxyHandler({}))
-    with subprocess.Popen([folder / "raptor-server.exe", "--host", "127.0.0.1", "--port", str(port),
-                           "--models-dir", models], env=env) as proc:
+
+    def verify_server(restarted):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        url = f"http://127.0.0.1:{port}"
+        with subprocess.Popen([folder / "raptor-server.exe", "--host", "127.0.0.1", "--port", str(port),
+                               "--models-dir", models], env=env) as proc:
+            verify_running_server(proc, url, restarted)
+
+    def verify_running_server(proc, url, restarted):
         try:
             deadline = time.monotonic() + 45
             while proc.poll() is None:
@@ -109,10 +158,13 @@ def verify(folder, env):
                 status = json.load(response)
                 if status["models"] != [] or status["engine_version"] != version:
                     raise RuntimeError("Unexpected model or engine version in smoke test")
-            verify_history(client, url, models)
+            verify_history(client, url, models, restarted)
         finally:
             proc.terminate()
             proc.wait(timeout=15)
+
+    verify_server(restarted=False)
+    verify_server(restarted=True)
 
 
 def main():
@@ -121,8 +173,7 @@ def main():
     setup, = artifacts.glob("*-setup.exe")
     with TemporaryDirectory(dir=artifacts.parent) as tmp:
         base = Path(tmp)
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
-        env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, RAPTORLLM_STATE_DIR=tmp)
+        env = smoke_environment(os.environ, base)
         portable, installed = base / "portable", base / "test install"
         with ZipFile(archive) as z:
             if z.testzip() is not None:

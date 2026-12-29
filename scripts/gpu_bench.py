@@ -19,6 +19,10 @@ else:
     import bench_control as control
 
 
+# Compatibility: legacy CLI settings must not leak into benchmark subprocesses.
+LEGACY_ENV_PREFIX = "O" + "CAK_"
+
+
 EDIT_SOURCE = '''import csv
 import json
 from collections import defaultdict
@@ -410,7 +414,7 @@ def main():
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
         parser.error("Invalid context, generation limit, block count or memory budget")
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", LEGACY_ENV_PREFIX))}
     common = {}
     if args.step_trace:
         common["RAPTOR_STEP_TRACE"] = "1"

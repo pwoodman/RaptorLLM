@@ -19,8 +19,8 @@ else:
     import gpu_bench
 
 
-def identity(cli, model, gpu, driver, ctx):
-    hw = subprocess.check_output([cli, "--gpu", gpu, "hw"], timeout=45).decode(
+def identity(cli, model, gpu, driver, ctx, env):
+    hw = subprocess.check_output([cli, "--gpu", gpu, "hw"], timeout=45, env=env).decode(
         errors="replace"
     )
     device = gpu_bench.selected_gpu(hw)
@@ -169,9 +169,9 @@ def main():
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))
+        if not k.upper().startswith(("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX))
     }
-    key = identity(args.cli, args.model, args.gpu, args.driver, args.ctx)
+    key = identity(args.cli, args.model, args.gpu, args.driver, args.ctx, env)
     filename = args.directory / "profile.json"
     if args.run_prompt is not None:
         profile = json.loads(filename.read_text(encoding="utf8"))
@@ -274,7 +274,7 @@ def main():
         scores[trial] = qualify(
             rows, workloads, args.require_mtp, args.ctx, args.objective
         )
-    if identity(args.cli, args.model, args.gpu, args.driver, args.ctx) != key:
+    if identity(args.cli, args.model, args.gpu, args.driver, args.ctx, env) != key:
         raise RuntimeError("Inputs changed during tuning")
     good = {k: v for k, v in scores.items() if v is not None}
     profile = dict(

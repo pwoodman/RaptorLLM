@@ -13,9 +13,11 @@ import unicodedata
 if __package__:
     from .drive_curriculum import curriculum, evaluation
     from .bench_control import reservation
+    from .gpu_bench import LEGACY_ENV_PREFIX
 else:
     from drive_curriculum import curriculum, evaluation
     from bench_control import reservation
+    from gpu_bench import LEGACY_ENV_PREFIX
 
 DOMAINS = ("code", "agent", "cli", "website")
 PARTS = ("train", "dev", "test")
@@ -313,7 +315,7 @@ def main():
         result = args.out / f"model-{number}"
         home = args.out / f"home-{number}"
         home.mkdir()
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", LEGACY_ENV_PREFIX))}
         env.update(RAPTOR_DFLASH="0", RAPTOR_LIVE_STATS="0", HOME=str(home.resolve()),
                    LOCALAPPDATA=str(home.resolve()), USERPROFILE=str(home.resolve()))
         if args.gpu:

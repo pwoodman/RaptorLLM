@@ -19,6 +19,21 @@ fn output(program: &str, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8(result.stdout)?)
 }
+
+fn add_font_notices(name: &str, version: &str, dir: &Path, owners: &mut BTreeMap<String, BTreeSet<String>>) -> Result<()> {
+    if name != "epaint_default_fonts" {
+        return Ok(());
+    }
+    ensure!(version == "0.32.3", "Unreviewed epaint_default_fonts version {version}");
+    for filename in ["OFL.txt", "UFL.txt", "Hack-Regular.txt", "emoji-icon-font-mit-license.txt"] {
+        let path = dir.join("fonts").join(filename);
+        let body = fs::read_to_string(&path).with_context(|| format!("Required font notice unavailable: {}", path.display()))?;
+        ensure!(!body.trim().is_empty(), "Required font notice is empty: {}", path.display());
+        owners.entry(body).or_default().insert(format!("{name} {version} ({filename})"));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let dest = args.next().context("Usage: raptor-notices OUTPUT [TARGET_TRIPLE]")?;
@@ -115,6 +130,7 @@ fn main() -> Result<()> {
             let body = String::from_utf8_lossy(&fs::read(file)?).replace("\r\n", "\n").trim().to_owned();
             owners.entry(body).or_default().insert(label.clone());
         }
+        add_font_notices(name, version, dir, &mut owners)?;
     }
     if !missing.is_empty() {
         writeln!(
@@ -139,4 +155,45 @@ fn main() -> Result<()> {
         missing.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_notices_preserve_text_and_deduplicate_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let fonts = dir.path().join("fonts");
+        fs::create_dir(&fonts).unwrap();
+        for (name, text) in [
+            ("OFL.txt", "same notice\r\n"),
+            ("UFL.txt", "ubuntu notice\n"),
+            ("Hack-Regular.txt", "same notice\r\n"),
+            ("emoji-icon-font-mit-license.txt", "emoji notice\n"),
+        ] {
+            fs::write(fonts.join(name), text).unwrap();
+        }
+        let mut owners = BTreeMap::new();
+        add_font_notices("epaint_default_fonts", "0.32.3", dir.path(), &mut owners).unwrap();
+        assert_eq!(owners.len(), 3);
+        assert_eq!(owners["same notice\r\n"].len(), 2);
+        assert!(owners.contains_key("ubuntu notice\n"));
+        assert!(owners.contains_key("emoji notice\n"));
+    }
+
+    #[test]
+    fn font_notices_fail_on_missing_empty_or_unreviewed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fonts = dir.path().join("fonts");
+        fs::create_dir(&fonts).unwrap();
+        let mut owners = BTreeMap::new();
+        let error = add_font_notices("epaint_default_fonts", "0.32.3", dir.path(), &mut owners).unwrap_err();
+        assert!(error.to_string().contains("OFL.txt"));
+        fs::write(fonts.join("OFL.txt"), "").unwrap();
+        let error = add_font_notices("epaint_default_fonts", "0.32.3", dir.path(), &mut owners).unwrap_err();
+        assert!(error.to_string().contains("empty"));
+        assert!(add_font_notices("epaint_default_fonts", "0.32.4", dir.path(), &mut owners).is_err());
+        assert!(add_font_notices("other", "0.32.3", dir.path(), &mut owners).is_ok());
+    }
 }
