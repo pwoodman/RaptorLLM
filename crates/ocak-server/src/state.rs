@@ -16,6 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+mod admission;
+pub use admission::{LoadChoice, LoadConflict};
+
 pub(crate) struct ActiveNative {
     pub(crate) id: String,
     pub(crate) engine: NativeEngine,
@@ -106,6 +109,7 @@ pub struct AppState {
     // (including errors) without making status readers wait for the engine.
     model_progress: std::sync::Mutex<std::sync::Weak<ProgressHandle>>,
     pub(crate) native: Mutex<Option<ActiveNative>>,
+    parked: std::sync::Mutex<HashMap<String, ActiveNative>>,
     pub(crate) asr: Mutex<Option<(String, ocak_engine::audio::asr::AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
     pub(crate) vision: Mutex<Option<(String, Arc<ocak_engine::vision::VisionEncoder>)>>,
@@ -581,6 +585,7 @@ impl AppState {
             load_lock: Mutex::new(()),
             model_progress: Default::default(),
             native: Mutex::new(None),
+            parked: Default::default(),
             asr: Mutex::new(None),
             vision: Mutex::new(None),
             audio: Mutex::new(None),
@@ -710,25 +715,25 @@ impl AppState {
         let mut unloaded = false;
         {
             let mut nat = self.native.lock().await;
-            if nat.as_ref().map(|a| a.id.as_str()) == Some(id) {
-                // Persisting the prefix cache (GPU reads, compression, disk) and tearing the device
-                // down take seconds: do it on a blocking thread so the async runtime keeps serving
-                // other requests. The lock stays held so no model loads while this one is still
-                // releasing VRAM.
-                if let Some(mut a) = nat.take() {
-                    let progress = progress.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        progress.lock().unwrap().stage = Some("clearing_cache");
-                        a.engine.clear_kv(); // persists the compressed prefix cache when configured
-                        progress.lock().unwrap().stage = Some("releasing_memory");
-                        drop(a); // Drop VkExec -> vkDestroyDevice -> releases RX 6700 XT clocks
-                    })
-                    .await;
-                    unloaded = true;
-                }
+            let retiring = if nat.as_ref().is_some_and(|a| a.id == id) {
                 *self.active_meta.write().unwrap() = None;
+                *self.active_revision.write().unwrap() = Default::default();
                 self.active_max_ctx.store(0, Ordering::Relaxed);
                 *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                nat.take()
+            } else {
+                self.parked.lock().unwrap().remove(id)
+            };
+            if let Some(mut a) = retiring {
+                let progress = progress.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    progress.lock().unwrap().stage = Some("clearing_cache");
+                    a.engine.clear_kv();
+                    progress.lock().unwrap().stage = Some("releasing_memory");
+                    drop(a);
+                })
+                .await;
+                unloaded = true;
             }
         }
         {
@@ -795,6 +800,10 @@ impl AppState {
             }
         }
         let _load_guard = self.load_lock.lock().await;
+        self.ensure_asr_locked(entry, mmproj).await
+    }
+
+    async fn ensure_asr_locked(&self, entry: &CatalogEntry, mmproj: Option<&std::path::Path>) -> Result<(), String> {
         {
             let asr = self.asr.lock().await;
             if asr.as_ref().map(|(aid, _)| aid.as_str()) == Some(entry.id.as_str()) {
@@ -957,79 +966,10 @@ impl AppState {
         }
         // Serialize model loads so two cold requests never double-load and OOM VRAM
         let _load_guard = self.load_lock.lock().await;
-        if !self.current_entry(entry) {
-            return Err("Model changed while waiting for a load".into());
-        }
-        let cached = self.active_meta.read().unwrap().clone();
-        if let Some((id, fam, multi, _)) = cached {
-            if id == entry.id && self.active_revision.read().unwrap().0 == entry.revision {
-                self.governor.lock().await.touch(&entry.id, Instant::now());
-                return Ok((fam, multi));
-            }
-        }
-        {
-            let nat = self.native.lock().await;
-            if let Some(a) = nat.as_ref() {
-                if a.id == entry.id && a.engine.model_revision() == entry.revision {
-                    let (fam, jinja) = resolve_for(&a.engine.tokenizer);
-                    let multi = a.engine.supports_multi_slot();
-                    let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
-                    let tool_dialect = crate::tools::ToolDialect::from_template(a.engine.tokenizer.chat_template());
-                    self.templates.write().unwrap().insert(
-                        entry.id.clone(),
-                        ModelTemplate {
-                            jinja,
-                            opens_think: opens,
-                            tool_dialect,
-                            max_ctx: a.engine.max_ctx(),
-                        },
-                    );
-                    self.active_max_ctx.store(a.engine.max_ctx() as u64, Ordering::Relaxed);
-                    *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
-                    self.governor.lock().await.touch(&entry.id, Instant::now());
-                    return Ok((fam, multi));
-                }
-            }
-        }
-        let draft = resolve_draft_choice(
-            self.presets.get(&entry.id, "draft-model"),
-            self.presets.get(&entry.id, "draft-tokens"),
-            entry,
-            &self.catalog(),
-            &self.model_dirs(),
-        );
-        // A draft model takes VRAM of its own: count it when planning evictions.
-        let draft_bytes = match &draft {
-            ocak_engine::DraftChoice::Model { path, .. } => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-            _ => 0,
-        };
-        let est = entry.size_bytes + draft_bytes + 512 * 1024 * 1024;
-        let evict = {
-            let mut g = self.governor.lock().await;
-            self.refresh_uma_budget(&mut g);
-            match g.plan(est) {
-                Admission::Fits => Vec::new(),
-                Admission::EvictFirst(v) => v,
-                Admission::TooLarge => Vec::new(), // allow GTT spillover on Vulkan
-            }
-        };
-        for old in evict {
-            self.sleep_model_locked(&old).await;
-        }
-        // Release the previous native model through the sleep path so its governor charge is cleared
-        // and its prefix cache persisted, even when the plan said the new model fits alongside it.
-        let old_id = self.native.lock().await.as_ref().map(|a| a.id.clone());
-        if let Some(old) = old_id {
-            self.sleep_model_locked(&old).await;
-        }
-        *self.active_meta.write().unwrap() = None;
-        let progress = self.begin_progress(&entry.id, "loading");
-        self.governor
-            .lock()
-            .await
-            .set_state(&entry.id, est, ModelResidencyState::Loading, Instant::now());
+        self.ensure_native_locked(entry, false).await
+    }
 
-        let path = entry.path.clone();
+    fn engine_options(&self, entry: &CatalogEntry) -> EngineOptions {
         // Room for two full-length contexts on discrete/large-RAM hosts (prefix cache + concurrent slots).
         // On <= 16 GiB APUs, default to one full context (+ 16 pages) to avoid reserving ~1.4-2.6 GiB
         // of unified RAM upfront for a second unused context.
@@ -1043,11 +983,82 @@ impl AppState {
             (max_ctx / 16 * 2).max(1024)
         };
         let kv_pages = self.cfg.kv_pages.unwrap_or(default_kv_pages);
-        let opts = EngineOptions {
+        EngineOptions {
             backend: self.cfg.backend,
             max_ctx,
             kv_pages,
+        }
+    }
+
+    fn draft_choice(&self, entry: &CatalogEntry) -> ocak_engine::DraftChoice {
+        resolve_draft_choice(
+            self.presets.get(&entry.id, "draft-model"),
+            self.presets.get(&entry.id, "draft-tokens"),
+            entry,
+            &self.catalog(),
+            &self.model_dirs(),
+        )
+    }
+
+    async fn ensure_native_locked(&self, entry: &CatalogEntry, together: bool) -> Result<(ocak_tok::TemplateFamily, bool), String> {
+        if !self.current_entry(entry) {
+            return Err("Model changed while waiting for a load".into());
+        }
+        let cached = self.active_meta.read().unwrap().clone();
+        if let Some((id, fam, multi, _)) = cached {
+            if id == entry.id && self.active_revision.read().unwrap().0 == entry.revision {
+                self.governor.lock().await.touch(&entry.id, Instant::now());
+                return Ok((fam, multi));
+            }
+        }
+        let parked = self.parked.lock().unwrap().remove(&entry.id);
+        if let Some(other) = parked {
+            if other.engine.model_revision() == entry.revision {
+                return Ok(self.activate(entry, other.engine).await);
+            }
+            self.governor
+                .lock()
+                .await
+                .set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+        }
+        let draft = self.draft_choice(entry);
+        // A draft model takes VRAM of its own: count it when planning evictions.
+        let draft_bytes = match &draft {
+            ocak_engine::DraftChoice::Model { path, .. } => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            _ => 0,
         };
+        let est = entry.size_bytes + draft_bytes + 512 * 1024 * 1024;
+        if !together {
+            let evict = {
+                let mut g = self.governor.lock().await;
+                self.refresh_uma_budget(&mut g);
+                match g.plan(est) {
+                    Admission::Fits => Vec::new(),
+                    Admission::EvictFirst(v) => v,
+                    Admission::TooLarge => g
+                        .snapshot()
+                        .into_iter()
+                        .filter(|m| m.state == ModelResidencyState::CoResident)
+                        .map(|m| m.id)
+                        .collect(),
+                }
+            };
+            for old in evict {
+                self.sleep_model_locked(&old).await;
+            }
+            let old_id = self.native.lock().await.as_ref().map(|a| a.id.clone());
+            if let Some(old) = old_id {
+                self.sleep_model_locked(&old).await;
+            }
+        }
+        let progress = self.begin_progress(&entry.id, "loading");
+        self.governor
+            .lock()
+            .await
+            .set_state(&entry.id, est, ModelResidencyState::Loading, Instant::now());
+
+        let path = entry.path.clone();
+        let opts = self.engine_options(entry);
         let reporter = progress.clone();
         let drive_base = self.cfg.models_dirs.first().cloned();
         let drive_id = entry.id.clone();
@@ -1088,6 +1099,19 @@ impl AppState {
                 return Err(e);
             }
         };
+        Ok(self.activate(entry, eng).await)
+    }
+
+    async fn activate(&self, entry: &CatalogEntry, eng: NativeEngine) -> (ocak_tok::TemplateFamily, bool) {
+        let mut native = self.native.lock().await;
+        self.batcher.cancel_idle_timer();
+        let mut governor = self.governor.lock().await;
+        if let Some(previous) = native.take() {
+            // The batcher owns one execution slot. Keep the entire other engine
+            // (including its KV cache) alive without restarting its idle timer.
+            governor.park(&previous.id);
+            self.parked.lock().unwrap().insert(previous.id.clone(), previous);
+        }
         let vram = eng.estimated_vram_bytes();
         let (fam, jinja) = resolve_for(&eng.tokenizer);
         let opens = ocak_tok::template::opens_think_on_request(eng.tokenizer.chat_template());
@@ -1105,21 +1129,13 @@ impl AppState {
         self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
         *self.active_revision.write().unwrap() = (entry.revision.clone(), Arc::downgrade(&eng.tokenizer));
         self.cache_engine_status(&entry.id, &eng);
-        {
-            let mut native = self.native.lock().await;
-            // A reload of the same model must not inherit the previous engine's idle deadline.
-            self.batcher.cancel_idle_timer();
-            *native = Some(ActiveNative {
-                id: entry.id.clone(),
-                engine: eng,
-            });
-        }
+        *native = Some(ActiveNative {
+            id: entry.id.clone(),
+            engine: eng,
+        });
         *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
-        self.governor
-            .lock()
-            .await
-            .set_state(&entry.id, vram, ModelResidencyState::ActiveGpu, Instant::now());
-        Ok((fam, multi))
+        governor.set_state(&entry.id, vram, ModelResidencyState::ActiveGpu, Instant::now());
+        (fam, multi)
     }
 
     pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
@@ -1131,6 +1147,10 @@ impl AppState {
             }
         }
         let _load_guard = self.load_lock.lock().await;
+        self.ensure_bridge_locked(entry).await
+    }
+
+    async fn ensure_bridge_locked(&self, entry: &CatalogEntry) -> Result<String, String> {
         {
             let br = self.bridges.lock().await;
             if let Some(h) = br.get(&entry.id) {
@@ -1172,6 +1192,35 @@ impl AppState {
         Ok(addr)
     }
 
+    pub(crate) fn companions<'a>(&self, model: &CatalogEntry, catalog: &'a [CatalogEntry]) -> Vec<&'a CatalogEntry> {
+        if model.is_mmproj || model.is_speech() {
+            return Vec::new();
+        }
+        let projector = self.vision_mmproj(model);
+        let stem = model.path.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let mtp = format!("mtp-{}.gguf", stem);
+        catalog
+            .iter()
+            .filter(|file| {
+                if !file.is_mmproj {
+                    return false;
+                }
+                if projector.as_ref() == Some(&file.path) {
+                    return true;
+                }
+                if file.path.parent() != model.path.parent() {
+                    return false;
+                }
+                let name = file.path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+                if file.arch == "dflash" {
+                    return model.embedding_length.zip(file.embedding_length).is_none_or(|(a, b)| a == b)
+                        && ocak_engine::dflash::drafter_fits(&name, &stem);
+                }
+                name == mtp
+            })
+            .collect()
+    }
+
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let models: Vec<ModelStatus> = {
             let catalog = self.catalog();
@@ -1197,6 +1246,8 @@ impl AppState {
                     engine: kind.into(),
                     residency: g.state_of(&e.id),
                     is_mmproj: e.is_mmproj,
+                    embedded_mtp: e.embedded_mtp,
+                    companions: self.companions(e, &catalog).into_iter().map(|file| file.id.clone()).collect(),
                     modalities,
                 })
                 .collect()
@@ -1291,6 +1342,8 @@ pub struct ModelStatus {
     pub engine: String,
     pub residency: ModelResidencyState,
     pub is_mmproj: bool,
+    pub embedded_mtp: bool,
+    pub companions: Vec<String>,
     /// Inputs a chat model accepts (`text`, `image`, `audio`); empty for projector files.
     pub modalities: Vec<&'static str>,
 }
@@ -1430,8 +1483,7 @@ impl AppState {
         }
         let _load_guard = self.load_lock.lock().await;
         let mut unloaded = false;
-        let active_id = self.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
-        if let Some(id) = active_id {
+        for id in self.residents().await {
             self.sleep_model_locked(&id).await;
             unloaded = true;
         }

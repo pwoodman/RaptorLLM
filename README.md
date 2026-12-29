@@ -34,7 +34,9 @@ The [feature map](docs/FEATURE-MAP.md) connects common tasks with their implemen
 
 The desktop, `raptor-cli` and `raptor-server` ship together. Run `raptor-cli hw` to inspect hardware, or `raptor-cli run --model PATH --prompt "Hello"` for standalone generation. Terminal chat can start a private server.
 
-For an inference client sharing the desktop model, open **Settings → Inference API**, enter a guest key and start the listener. For a separate headless process, run `raptor-server --host 127.0.0.1 --port 8090` and use the [API](docs/SERVER.md) at `http://127.0.0.1:8090/v1`. A separate process has its own model residency. The API serves no HTML pages. Keep administration on loopback. Network sharing uses plain HTTP unless you provide a TLS proxy.
+To share the desktop model, open **Settings → Inference API**. Choose **This PC**, **Local network** (plain HTTP), or **Public HTTPS** (free temporary localhost.run tunnel). Start sharing and copy the base URL and a key into your API client. A unique default key is generated for you. [Create and revoke individual user keys](docs/DESKTOP.md#share-the-inference-api) before sharing with others. The tunnel provider can see requests and credentials.
+
+For a separate headless process, run `raptor-server --host 127.0.0.1 --port 8090` and use the [API](docs/SERVER.md) at `http://127.0.0.1:8090/v1`. A separate process has its own model residency. The API serves no HTML pages. Keep administration on loopback.
 
 ## Reduce KV cache memory on Vulkan
 

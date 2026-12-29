@@ -175,10 +175,30 @@ impl Desktop {
     fn settings(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.heading("Runtime");
-            ui.label("Unload an idle model after this many seconds. Set 0 to keep it loaded.");
+            ui.strong("Auto-unload idle models");
+            ui.weak("Each model has its own timer. It starts after the last reply finishes.");
             if let Some(idle) = self.idle.as_mut() {
-                ui.add(egui::DragValue::new(idle).range(0..=86400).suffix(" s"));
+                ui.horizontal_wrapped(|ui| {
+                    for (label, seconds) in [
+                        ("Never", 0),
+                        ("5 min", 300),
+                        ("15 min (default)", 900),
+                        ("30 min", 1800),
+                        ("1 hour", 3600),
+                    ] {
+                        ui.selectable_value(idle, seconds, label);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Custom");
+                    let mut minutes = *idle / 60;
+                    let mut seconds = *idle % 60;
+                    ui.add(egui::DragValue::new(&mut minutes).range(0..=1440).suffix(" min"));
+                    ui.add(egui::DragValue::new(&mut seconds).range(0..=59).suffix(" s"));
+                    *idle = (minutes * 60 + seconds).min(86400);
+                });
             }
+            ui.add_space(8.);
             ui.label("GPU for the next load");
             ui.selectable_value(&mut self.gpu, "auto".into(), "Automatic");
             for gpu in list(&self.status["gpu_devices"]) {
@@ -196,41 +216,7 @@ impl Desktop {
                 self.post(Job::Update, "settings", body);
             }
         });
-        card(ui, |ui| {
-            ui.heading("Inference API");
-            if self.share["running"] == true {
-                ui.label(format!(
-                    "Listening on {} port {}",
-                    if self.share["lan"] == true {
-                        "all IPv4 interfaces"
-                    } else {
-                        "loopback"
-                    },
-                    self.share["port"]
-                ));
-                if ui.button("Stop sharing").clicked() {
-                    self.post(Job::Share, "sharing", json!({"action":"stop"}));
-                }
-            } else {
-                ui.label("The desktop uses the local engine directly. Start a separate, key-protected API for other clients.");
-                ui.horizontal(|ui| {
-                    ui.label("Port");
-                    ui.add(egui::DragValue::new(&mut self.port).range(1..=65535));
-                });
-                ui.checkbox(&mut self.lan, "Allow network connections over plain HTTP");
-                if self.lan {
-                    ui.colored_label(
-                        Color32::YELLOW,
-                        "Traffic and API keys are visible on the network. Use a trusted network only.",
-                    );
-                }
-                ui.add(egui::TextEdit::singleline(&mut self.key).password(true).hint_text("Guest API key"));
-                if ui.add_enabled(!self.key.is_empty(), egui::Button::new("Start API")).clicked() {
-                    self.post(Job::Share,"sharing",json!({"action":"start","port":self.port,"lan":self.lan,"open":false,"keys":[{"label":"Desktop","secret":self.key}]}));
-                    self.key.clear();
-                }
-            }
-        });
+        card(ui, |ui| self.sharing.show(ui, &self.state));
     }
     fn activity(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -383,7 +369,12 @@ impl eframe::App for Desktop {
                         NAV.iter().find(|(p, _)| *p == self.page).unwrap().1
                     };
                     let active = &self.status["active"];
-                    let reserve = if active.is_null() { 44. } else { 230. };
+                    let loaded: Vec<_> = list(&self.status["models"])
+                        .iter()
+                        .filter(|m| loaded(m))
+                        .map(|m| txt(&m["id"]))
+                        .collect();
+                    let reserve = if loaded.is_empty() { 44. } else { 230. };
                     ui.allocate_ui(vec2(ui.available_width() - reserve, 32.), |ui| {
                         ui.add(egui::Label::new(RichText::new(title).strong().size(21.)).truncate())
                             .on_hover_text(title);
@@ -391,11 +382,17 @@ impl eframe::App for Desktop {
                     if self.jobs.iter().any(|(j, _)| !matches!(j, Job::Queue | Job::Status | Job::Chat)) {
                         ui.spinner();
                     }
-                    if !active.is_null() {
-                        let name = format!("{}  ·  {}", txt(&active["backend"]), txt(&active["id"]));
+                    if !loaded.is_empty() {
+                        let name = if loaded.len() > 1 {
+                            format!("{} models loaded", loaded.len())
+                        } else if active.is_null() {
+                            format!("Loaded  ·  {}", loaded[0])
+                        } else {
+                            format!("{}  ·  {}", txt(&active["backend"]), txt(&active["id"]))
+                        };
                         if ui
                             .add(egui::Button::new(RichText::new(&name).color(MINT)).truncate())
-                            .on_hover_text(format!("Manage loaded model · {name}"))
+                            .on_hover_text(format!("Manage loaded models\n{}", loaded.join("\n")))
                             .clicked()
                         {
                             self.page = Page::Library;
@@ -419,12 +416,12 @@ impl eframe::App for Desktop {
                 } else {
                     let ready = ![
                         Job::Chat,
+                        Job::Prepare,
                         Job::Save,
                         Job::Drive,
                         Job::DriveCheck,
                         Job::Search,
                         Job::Update,
-                        Job::Share,
                     ]
                     .into_iter()
                     .any(|j| self.busy(j));
@@ -440,6 +437,7 @@ impl eframe::App for Desktop {
                     });
                 }
             });
+        self.switch_dialog(ctx);
         self.smoke();
     }
 }

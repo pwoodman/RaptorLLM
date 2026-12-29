@@ -166,7 +166,7 @@ pub(crate) async fn manage(State(st): State<Arc<AppState>>, Json(req): Json<Requ
         if let Err(e) = persist(&path, action, &prepared.data) {
             return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-        unloaded = st.active_meta.read().unwrap().as_ref().is_some_and(|m| m.0 == entry.id);
+        unloaded = st.resident(&entry.id).await;
         if unloaded {
             st.sleep_model_locked(&entry.id).await;
         }

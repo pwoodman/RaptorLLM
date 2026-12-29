@@ -14,6 +14,8 @@ pub struct CatalogEntry {
     pub quant_summary: String,
     pub n_layers: u64,
     pub n_ctx_train: u64,
+    pub embedding_length: Option<u64>,
+    pub embedded_mtp: bool,
     pub sha256: Option<String>,
     /// A companion file, not a model to load or chat with: a vision / audio projector (`mmproj-*`, arch `clip`), a
     /// DFlash drafter (arch `dflash`) or a speculative-decoding head (`mtp-*.gguf`), both loaded next to their model. Only files whose name starts with `mtp-`
@@ -69,7 +71,8 @@ pub fn model_id(path: &Path) -> Option<String> {
 fn try_describe(path: &Path) -> Result<CatalogEntry, String> {
     let id = model_id(path).ok_or("Missing file name")?;
     let g = GgufFile::open(path).map_err(|e| e.to_string())?;
-    let is_mmproj = id.starts_with("mmproj") || id.starts_with("mtp-") || matches!(g.architecture(), Some("clip" | "dflash"));
+    let lower = id.to_ascii_lowercase();
+    let is_mmproj = lower.starts_with("mmproj") || lower.starts_with("mtp-") || matches!(g.architecture(), Some("clip" | "dflash"));
     Ok(CatalogEntry {
         id,
         revision: crate::digest::model_revision(path).map_err(|e| e.to_string())?,
@@ -79,6 +82,10 @@ fn try_describe(path: &Path) -> Result<CatalogEntry, String> {
         quant_summary: quant_summary(&g),
         n_layers: g.arch_u64("block_count").unwrap_or(0),
         n_ctx_train: g.arch_u64("context_length").unwrap_or(0),
+        embedding_length: g.arch_u64("embedding_length"),
+        embedded_mtp: !is_mmproj
+            && g.arch_u64("nextn_predict_layers").is_some_and(|n| n > 0)
+            && g.tensors.iter().any(|t| t.name.ends_with(".nextn.eh_proj.weight")),
         sha256: cached_sha256(path),
         is_mmproj,
     })

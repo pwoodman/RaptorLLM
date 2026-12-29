@@ -11,6 +11,7 @@ pub struct Library {
     category: usize,
     repo: String,
     file_pick: Option<String>,
+    components: HashMap<String, bool>,
     confirmation: String,
     drive_change: Option<DriveChange>,
     drive_pack: String,
@@ -162,9 +163,9 @@ impl Desktop {
                 self.page = Page::Hub;
             }
         }
-        for m in models {
+        for m in models.iter().filter(|m| m["is_mmproj"] != true) {
             let id = txt(&m["id"]);
-            let active = self.status["active"]["id"] == id;
+            let active = loaded(m);
             let text = m["is_mmproj"] != true && list(&m["modalities"]).iter().any(|v| v == "text");
             let native_text = text && m["engine"] == "native-vulkan";
             ui.push_id(id, |ui| {
@@ -172,7 +173,7 @@ impl Desktop {
                     ui.label(RichText::new(id).size(17.).strong());
                     ui.horizontal_wrapped(|ui| {
                         let state = match txt(&m["residency"]) {
-                            "active_gpu" => "Loaded",
+                            "active_gpu" | "co_resident" => "Loaded",
                             "warm_sleep" => "Unloaded",
                             "cold_catalog" => "On disk",
                             other => other,
@@ -188,59 +189,58 @@ impl Desktop {
                         ui.add(egui::Label::new(RichText::new(format!("Quantization: {quant}")).small().color(MUTED)).truncate())
                             .on_hover_text(quant);
                     }
+                    let draft = &self.status["active"]["draft_memory"];
+                    let mtp = self.status["active"]["id"] == id && draft["mtp_loaded"] == true;
+                    let dflash = self.status["active"]["id"] == id && draft["dflash_device_bytes"].is_number();
+                    let companions = list(&m["companions"]);
+                    if !companions.is_empty() || m["embedded_mtp"] == true || mtp || dflash {
+                        ui.add_space(3.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong("Components");
+                            if m["embedded_mtp"] == true {
+                                ui.colored_label(LILAC, "MTP · built in");
+                            }
+                            if mtp {
+                                ui.colored_label(MINT, "MTP loaded");
+                            }
+                            if dflash {
+                                ui.colored_label(MINT, "DFlash loaded");
+                            }
+                        });
+                        for file in models.iter().filter(|f| companions.contains(&f["id"])) {
+                            self.component(ui, file);
+                        }
+                        ui.add_space(3.);
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        if !m["is_mmproj"].as_bool().unwrap_or(false) {
-                            if text && ui.add(super::ui::primary("Chat with this model")).clicked() {
-                                self.chat.estimate = Value::Null;
-                                self.selected = id.to_owned();
-                                self.page = Page::Chat;
+                        if text && ui.add(super::ui::primary("Chat with this model")).clicked() {
+                            self.choose_model(id.to_owned(), Intent::Select);
+                        }
+                        if ui.button(if active { "Unload" } else { "Load" }).clicked() {
+                            if active {
+                                self.post(Job::Update, &format!("models/{}/sleep", escape(id)), json!({}));
+                            } else {
+                                self.choose_model(id.to_owned(), Intent::Load);
                             }
-                            let op = if active { "sleep" } else { "load" };
-                            if ui
-                                .add_enabled(!self.busy(Job::Update), egui::Button::new(if active { "Unload" } else { "Load" }))
-                                .clicked()
-                            {
-                                self.post(Job::Update, &format!("models/{}/{op}", escape(id)), json!({}));
-                            }
-                            if native_text && self.status["drive_available"] == true {
-                                let open = self.library.drive["model"] == id;
-                                if ui.button(if open { "Hide Raptor Drive" } else { "Raptor Drive" }).clicked() {
-                                    self.library.drive = Value::Null;
-                                    self.library.drive_change = None;
-                                    self.library.drive_pack.clear();
-                                    self.library.examples.clear();
-                                    if !open {
-                                        self.post(Job::Drive, "drive", json!({"model":id,"action":"inspect"}));
-                                    }
+                        }
+                        if native_text && self.status["drive_available"] == true {
+                            let open = self.library.drive["model"] == id;
+                            if ui.button(if open { "Hide Raptor Drive" } else { "Raptor Drive" }).clicked() {
+                                self.library.drive = Value::Null;
+                                self.library.drive_change = None;
+                                self.library.drive_pack.clear();
+                                self.library.examples.clear();
+                                if !open {
+                                    self.post(Job::Drive, "drive", json!({"model":id,"action":"inspect"}));
                                 }
                             }
                         }
-                        if ui.button("Delete…").clicked() {
-                            self.library.confirmation = format!("delete-{id}-{}", m["revision"]);
-                        }
+                        self.delete_button(ui, m);
                     });
-                    if self.library.confirmation == format!("delete-{id}-{}", m["revision"]) {
-                        ui.colored_label(
-                            Color32::LIGHT_RED,
-                            format!("Permanently delete all {} part(s) of {}?", m["parts"], txt(&m["path"])),
-                        );
-                        if ui.button("Delete files permanently").clicked() {
-                            self.request(
-                                Job::Update,
-                                "DELETE",
-                                format!("ocak/models/{}", escape(id)),
-                                Value::Null,
-                                Some(txt(&m["revision"]).into()),
-                            );
-                            self.library.confirmation.clear();
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.library.confirmation.clear();
-                        }
-                    }
+                    self.confirm_delete(ui, m);
                     if native_text {
                         ui.collapsing(format!("Context window · {} tokens", m["requested_context"]), |ui| {
-                            self.context_settings(ui, &m)
+                            self.context_settings(ui, m)
                         });
                     }
                     if self.library.drive["model"] == id {
@@ -248,6 +248,69 @@ impl Desktop {
                     }
                 })
             });
+        }
+        let unmatched: Vec<_> = models
+            .iter()
+            .filter(|file| file["is_mmproj"] == true && !models.iter().any(|m| list(&m["companions"]).contains(&file["id"])))
+            .collect();
+        if !unmatched.is_empty() {
+            ui.collapsing(format!("Unmatched components ({})", unmatched.len()), |ui| {
+                ui.weak("These files cannot chat on their own. Place each beside its matching model and rescan.");
+                for file in unmatched {
+                    self.component(ui, file);
+                }
+            });
+        }
+    }
+
+    fn component(&mut self, ui: &mut Ui, file: &Value) {
+        let id = txt(&file["id"]);
+        let kind = if file["arch"] == "dflash" {
+            "DFlash"
+        } else if id.to_ascii_lowercase().starts_with("mtp-") {
+            "MTP"
+        } else {
+            "Projector"
+        };
+        ui.indent(id, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(LILAC, kind);
+                ui.weak(size(&file["size_bytes"]));
+                ui.label(id)
+                    .on_hover_text(format!("{}\n{}", txt(&file["path"]), txt(&file["quant"])));
+                self.delete_button(ui, file);
+            });
+            self.confirm_delete(ui, file);
+        });
+    }
+
+    fn delete_button(&mut self, ui: &mut Ui, m: &Value) {
+        let id = txt(&m["id"]);
+        if ui.small_button("Delete…").clicked() {
+            self.library.confirmation = format!("delete-{id}-{}", m["revision"]);
+        }
+    }
+
+    fn confirm_delete(&mut self, ui: &mut Ui, m: &Value) {
+        let id = txt(&m["id"]);
+        if self.library.confirmation == format!("delete-{id}-{}", m["revision"]) {
+            ui.colored_label(
+                Color32::LIGHT_RED,
+                format!("Permanently delete all {} part(s) of {}?", m["parts"], txt(&m["path"])),
+            );
+            if ui.button("Delete files permanently").clicked() {
+                self.request(
+                    Job::Update,
+                    "DELETE",
+                    format!("ocak/models/{}", escape(id)),
+                    Value::Null,
+                    Some(txt(&m["revision"]).into()),
+                );
+                self.library.confirmation.clear();
+            }
+            if ui.button("Cancel").clicked() {
+                self.library.confirmation.clear();
+            }
         }
     }
     pub(super) fn context_settings(&mut self, ui: &mut Ui, model: &Value) {
@@ -289,14 +352,14 @@ impl Desktop {
             }
             ui.weak(format!("Maximum: {max} tokens"));
         });
-        if active && value != saved {
+        if loaded(model) && value != saved {
             ui.weak("Changing the effective context unloads this model.");
         }
     }
 
     fn drive(&mut self, ui: &mut Ui, id: &str) {
         let d = self.library.drive.clone();
-        let active = self.status["active"]["id"] == id;
+        let active = list(&self.status["models"]).iter().any(|m| m["id"] == id && loaded(m));
         let source = txt(&d["source"]);
         let mode = match source {
             "automatic" => "Automatic",
@@ -410,6 +473,7 @@ impl Desktop {
         self.library.repo = id.to_owned();
         self.library.files = Value::Null;
         self.library.file_pick = None;
+        self.library.components.clear();
         self.get(Job::Files, &format!("hf/files?repo={}", escape(id)));
     }
     pub fn refresh_reviewed_files(&mut self) {
@@ -562,55 +626,80 @@ impl Desktop {
             return;
         }
         ui.add_space(8.);
-        ui.heading("Choose a file");
-        ui.weak("Split models include every shard. A matching projector can be downloaded for image input.");
+        ui.heading("Choose a model");
+        ui.weak("Split models include every shard. Select optional components below to download them together.");
         let pending = self.busy(Job::Enqueue) || self.busy(Job::Destination);
         let mut selection = self.library.file_pick.clone();
-        let in_queue = |path: &str| {
-            list(&self.queue["downloads"]).iter().any(|job| {
-                job["repo"] == self.library.repo
-                    && job["models_dir"] == self.queue["models_dir"]
-                    && matches!(txt(&job["state"]), "running" | "queued" | "verifying")
-                    && list(&job["files"]).iter().any(|part| part["path"] == path)
-            })
+        let unavailable = |file: &Value| {
+            file["downloaded"] == true
+                || list(&self.queue["downloads"]).iter().any(|job| {
+                    job["repo"] == self.library.repo
+                        && job["models_dir"] == self.queue["models_dir"]
+                        && matches!(txt(&job["state"]), "running" | "queued" | "verifying")
+                        && list(&job["files"]).iter().any(|part| part["path"] == file["path"])
+                })
         };
-        for file in files {
-            let Some(path) = file["path"].as_str() else { continue };
-            let state = if file["downloaded"] == true {
-                " · On disk"
-            } else if in_queue(path) {
-                " · In queue"
-            } else {
-                ""
-            };
-            let selectable = !pending && state.is_empty();
-            let selected = selection.as_deref() == Some(path) && (selectable || pending);
-            let label = format!("{}   ·   {}{state}", txt(&file["name"]), size(&file["size"]));
-            if ui.add_enabled(selectable, egui::Button::selectable(selected, label)).clicked() {
-                selection = Some(path.to_owned());
+        for components in [false, true] {
+            if components && files.iter().any(|f| f["kind"] != "model" && f["path"].is_string()) {
+                ui.add_space(8.);
+                ui.strong("Optional components");
+                ui.weak("Choose files made for your model. Compatibility is checked when it loads.");
+            }
+            for file in files.iter().filter(|f| (f["kind"] != "model") == components) {
+                let Some(path) = file["path"].as_str() else { continue };
+                let blocked = unavailable(file);
+                let state = if file["downloaded"] == true {
+                    " · On disk"
+                } else if blocked {
+                    " · In queue"
+                } else {
+                    ""
+                };
+                let label = format!("{}   ·   {}{state}", txt(&file["name"]), size(&file["size"]));
+                if components {
+                    let kind = match txt(&file["kind"]) {
+                        "mtp" => "MTP",
+                        "dflash" => "DFlash",
+                        _ => "Projector",
+                    };
+                    let checked = self.library.components.entry(path.to_owned()).or_default();
+                    ui.add_enabled(!pending && !blocked, egui::Checkbox::new(checked, format!("{kind}   ·   {label}")));
+                } else {
+                    let selected = selection.as_deref() == Some(path);
+                    if ui
+                        .add_enabled(!pending && !blocked, egui::Button::selectable(selected, label))
+                        .clicked()
+                    {
+                        selection = (!selected).then(|| path.to_owned());
+                    }
+                }
             }
         }
-        ui.add_space(8.);
-        if let Some(file) = selection.as_ref().and_then(|path| files.iter().find(|f| f["path"] == *path)) {
-            let path = txt(&file["path"]);
+        let selected: Vec<_> = files
+            .iter()
+            .filter(|file| {
+                file["path"].as_str().is_some_and(|path| {
+                    !unavailable(file) && (selection.as_deref() == Some(path) || self.library.components.get(path) == Some(&true))
+                })
+            })
+            .collect();
+        let total: u64 = selected.iter().filter_map(|file| file["size"].as_u64()).sum();
+        let paths: Vec<_> = selected.iter().map(|file| txt(&file["path"])).collect();
+        if !paths.is_empty() {
+            ui.add_space(8.);
             let label = if pending {
                 "Preparing download…".to_owned()
-            } else if file["kind"] == "mmproj" {
-                format!("Download projector · {}", size(&file["size"]))
             } else {
-                format!("Download model · {}", size(&file["size"]))
+                format!("Download selected · {}", size(&json!(total)))
             };
             if ui
-                .add_enabled(
-                    !pending && file["downloaded"] != true && !in_queue(path) && self.queue["models_dir"].is_string(),
-                    super::ui::primary(label),
-                )
+                .add_enabled(!pending && self.queue["models_dir"].is_string(), super::ui::primary(label))
                 .clicked()
             {
                 self.post(
                     Job::Enqueue,
                     "hf/download",
-                    json!({"repo":self.library.repo,"files":[path],"expected_dir":self.queue["models_dir"]}),
+                    json!({"repo":self.library.repo,"files":paths,"expected_dir":self.queue["models_dir"]}),
                 );
             }
         }
@@ -683,8 +772,7 @@ impl Desktop {
                             format!("Chat with {id}")
                         };
                         if ui.add(super::ui::primary(label)).clicked() {
-                            self.selected.clone_from(id);
-                            self.page = Page::Chat;
+                            self.choose_model(id.clone(), Intent::Select);
                         }
                     }
                 }

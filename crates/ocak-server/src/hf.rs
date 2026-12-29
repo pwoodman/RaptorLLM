@@ -176,7 +176,10 @@ fn dest_name(repo: &str, path: &str) -> String {
         use sha2::{Digest, Sha256};
         if safe_file_name(&name) {
             let key = format!("{:x}", Sha256::digest(dir.as_bytes()));
-            let (prefix, rest) = name.strip_prefix("mmproj-").map_or(("", name.as_str()), |s| ("mmproj-", s));
+            let (prefix, rest) = ["mmproj-", "mtp-", "dflash-"]
+                .into_iter()
+                .find_map(|p| name.strip_prefix(p).map(|rest| (p, rest)))
+                .unwrap_or(("", name.as_str()));
             return format!("{prefix}{}-{rest}", &key[..12]);
         }
     }
@@ -238,6 +241,8 @@ pub(crate) fn files(st: &AppState, repo: &str) -> Result<Value, String> {
         let lower = name.to_lowercase();
         let kind = if lower.starts_with("mmproj") {
             "mmproj"
+        } else if lower.starts_with("mtp-") {
+            "mtp"
         } else if lower.contains("dflash") {
             "dflash"
         } else {
@@ -1128,6 +1133,10 @@ mod tests {
             "mmproj-gemma-3-4b-it-F16.gguf"
         );
         assert_ne!(dest_name("o/r", "Q4/test.gguf"), dest_name("o/r", "Q8/test.gguf"));
+        for prefix in ["mtp-", "dflash-"] {
+            let head = dest_name("o/r", &format!("Q4/{prefix}test.gguf"));
+            assert_eq!(head, format!("{prefix}{}", dest_name("o/r", "Q4/test.gguf")));
+        }
         assert_eq!(split_part(&dest_name("o/r", "Q4/test-00001-of-00002.gguf")), Some((1, 2)));
         assert_eq!(dest_name("x/Foo-GGUF", "mmproj-Foo-f16.gguf"), "mmproj-Foo-f16.gguf");
         assert_eq!(enc("a b/ç"), "a%20b%2F%C3%A7");

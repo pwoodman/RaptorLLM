@@ -306,7 +306,7 @@ pub(crate) async fn estimate_chat(State(st): State<Arc<AppState>>, Json(req): Js
     {
         return oai_error(StatusCode::BAD_REQUEST, "Estimates require native text chat without tools");
     }
-    let loaded = st.active_meta.read().unwrap().as_ref().is_some_and(|a| a.0 == entry.id);
+    let loaded = st.resident(&entry.id).await;
     let context = if loaded {
         st.max_ctx_of(&entry.id)
     } else {

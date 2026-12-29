@@ -303,6 +303,33 @@ fn moe_layers(g: &GgufFile, arch: &str) -> usize {
         .count()
 }
 
+/// Full weights and the actual server KV page budget, without assuming a smaller
+/// context or moving any layers to host memory to make a second model fit.
+pub fn resident_bytes(g: &GgufFile, options: crate::EngineOptions) -> Option<u64> {
+    let cfg = ModelConfig::from_gguf(g).ok()?;
+    let backend = effective_backend(g, &cfg, options.backend, false);
+    if backend != BackendKind::Vulkan || std::env::var_os("OCAK_KV_GTT").is_some() {
+        return None;
+    }
+    let plan = plan_memory(g, &cfg, backend, options.max_ctx, options.kv_pages, None, false).ok()?;
+    if plan.page_bytes == 0 || plan.n_cpu_moe != 0 {
+        return None;
+    }
+    g.file_len().checked_add(plan.kv_bytes)?.checked_add(plan.fixed_kv_bytes)
+}
+
+/// Unlike the normal load path, simultaneous residency must not rely on a
+/// total-memory fallback when the driver cannot report its live budget.
+#[cfg(feature = "vulkan")]
+pub fn live_vram() -> Option<(u64, u64)> {
+    let devices = ocak_vk::VkContext::list_devices().ok()?;
+    let gpu = devices.get(ocak_vk::VkContext::selected_device_index(&devices).ok()?)?;
+    if !gpu.discrete {
+        return None;
+    }
+    Some((gpu.vram_bytes, gpu.vram_free?))
+}
+
 /// Fit of `g` on `backend` with a `req_ctx`-token context and `free` memory.
 pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem) -> Result<FitReport, EngineError> {
     let cfg = ModelConfig::from_gguf(g)?;
