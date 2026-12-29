@@ -1854,7 +1854,9 @@ mod gpu_selection_tests {
 
     #[test]
     fn empty_inventory_rejects_only_explicit_vulkan_selection() {
-        let no_hip = |_| -> Result<(), String> { panic!("unexpected HIP validation") };
+        fn no_hip(_: Option<&str>) -> Result<(), String> {
+            panic!("unexpected HIP validation")
+        }
         assert!(validate_gpu_selector(&[], Some("0"), BackendKind::Vulkan, no_hip).is_err());
         assert!(validate_gpu_selector(&[], None, BackendKind::Vulkan, no_hip).is_ok());
         assert!(validate_gpu_selector(&[], Some("0"), BackendKind::CpuAvx2, no_hip).is_ok());
@@ -1926,7 +1928,7 @@ mod gpu_selection_tests {
             let unchanged = state
                 .set_gpu_with_validator(previous.clone(), |_| panic!("same selection must not be validated"))
                 .await;
-            assert_eq!(unchanged.unwrap(), false);
+            assert!(!unchanged.unwrap());
         }
     }
 
