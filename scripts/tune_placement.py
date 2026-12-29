@@ -23,8 +23,8 @@ def candidates(row, *, balance=False):
         if row["host_layers"] == 0 and row["cpu_layers"] == 0:
             return {}
         plans = {
-            "host_gpu": {"OCAK_EXPERT_CACHE": "0"},
-            "cpu_overflow": {"OCAK_QWEN4_GTT_EXPERTS_MB": "0"},
+            "host_gpu": {"RAPTOR_EXPERT_CACHE": "0"},
+            "cpu_overflow": {"RAPTOR_QWEN4_GTT_EXPERTS_MB": "0"},
         }
         # An automatic alternative keeps one additional host layer only
         # when the planner can gain a whole routing group per cached layer.
@@ -37,10 +37,10 @@ def candidates(row, *, balance=False):
         if layers and mib and row.get("slots") and row.get("vram_layers", 0) > 2:
             budget = mib + (2 * mib + layers - 1) // layers
             if budget <= row.get("host_budget_mib", 0):
-                plans["more_cache"] = {"OCAK_QWEN4_GTT_EXPERTS_MB": str(budget)}
+                plans["more_cache"] = {"RAPTOR_QWEN4_GTT_EXPERTS_MB": str(budget)}
         return plans
     if row.get("dense_spill"):
-        return {"host_gpu": {"OCAK_CPU_FFN": "0"}, "split_ffn": {"OCAK_CPU_FFN": "1"}}
+        return {"host_gpu": {"RAPTOR_CPU_FFN": "0"}, "split_ffn": {"RAPTOR_CPU_FFN": "1"}}
     return {}
 
 
@@ -103,7 +103,7 @@ def main():
 def calibrate(args):
     model = args.model.resolve(strict=True)
     cli = [str(args.cli.resolve(strict=True)), "--gpu", args.gpu]
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OCAK_", "RAPTOR_"))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
     hw = subprocess.run(cli + ["hw"], capture_output=True, env=env, check=True, timeout=60)
     gpu = selected_gpu(hw.stdout.decode(errors="replace"))
     rows, policies = [], {"auto": {}}

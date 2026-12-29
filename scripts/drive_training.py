@@ -313,11 +313,11 @@ def main():
         result = args.out / f"model-{number}"
         home = args.out / f"home-{number}"
         home.mkdir()
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "OCAK_"))}
-        env.update(OCAK_DFLASH="0", OCAK_LIVE_STATS="0", HOME=str(home.resolve()),
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
+        env.update(RAPTOR_DFLASH="0", RAPTOR_LIVE_STATS="0", HOME=str(home.resolve()),
                    LOCALAPPDATA=str(home.resolve()), USERPROFILE=str(home.resolve()))
         if args.gpu:
-            env["OCAK_GPU"] = args.gpu
+            env["RAPTOR_GPU"] = args.gpu
         if not model.is_file():
             print("Skipping missing model", model.name)
             ok = False

@@ -6,7 +6,7 @@ Keep the current dynamic cache. Test a larger cache per host-backed layer with n
 
 ## Live counters
 
-The existing local CLI reported 25 resident and 15 host-backed layers. Setting `OCAK_QWEN4_GTT_EXPERTS_MB=6656` for the child process put 24 layers in VRAM and 16 in host memory. All expert computation stayed on the GPU. The new placement adds 416 MiB of host weights and another potential prefill staging copy. Expert payload includes resident and cached weights only. Each host layer has 256 experts totalling 416 MiB. Compute the payload as resident MiB plus host layers times slots times 1.625 MiB.
+The existing local CLI reported 25 resident and 15 host-backed layers. Setting `RAPTOR_QWEN4_GTT_EXPERTS_MB=6656` for the child process put 24 layers in VRAM and 16 in host memory. All expert computation stayed on the GPU. The new placement adds 416 MiB of host weights and another potential prefill staging copy. Expert payload includes resident and cached weights only. Each host layer has 256 experts totalling 416 MiB. Compute the payload as resident MiB plus host layers times slots times 1.625 MiB.
 
 | Request | Resident / host | Slots per host layer | Expert payload MiB | GPU misses through step 224 | Replayed misses over 255 steps |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -28,7 +28,7 @@ Separate default-placement repeats produced the same CLI stdout SHA-256 as the 1
 
 ## Reserving slots within the original cache
 
-Rank experts by frequency on the independent agent prompt, breaking ties by lower ID. Charge every pinned expert once even if unused. Simulate the remaining slots with the [Vulkan resolver](../crates/ocak-vk/shaders/moe_cache_resolve.comp) using bonus 4 and cap 16. Start each evaluation with empty dynamic slots. Count loads across the 15 host layers over all 255 steps.
+Rank experts by frequency on the independent agent prompt, breaking ties by lower ID. Charge every pinned expert once even if unused. Simulate the remaining slots with the [Vulkan resolver](../crates/raptor-vk/shaders/moe_cache_resolve.comp) using bonus 4 and cap 16. Start each evaluation with empty dynamic slots. Count loads across the 15 host layers over all 255 steps.
 
 | Fixed slots per layer | Audit loads | Code loads |
 | ---: | ---: | ---: |
@@ -44,7 +44,7 @@ Even excluding initial loads, eight pins increased misses to 10996 and 9010. Thi
 ## Reproduction and limits
 
 - Local release CLI 0.19.0, SHA-256 `1dd04b462ee24af364294dba396731dbea895b40b7fa53125360a2c89c18f33c`. Windows, RX 9060 XT 15.92 GiB, driver 32.0.32031.5009. Qwen4 UD-Q3_K_XL revision `3260a77d6f04ad2a5b227b1915b6a1d148140fad` with both approved shard sizes checked. No external checkpoint.
-- Use the cross-worktree reservation and plain environment from [gpu_bench.py](../scripts/gpu_bench.py) at `66b9c7b`. Run one fresh Vulkan process per prompt from its `prompt()` function using agent, audit and code. Set `OCAK_QWEN4_TRACE` to a fresh file per process and `OCAK_QWEN4_PROF=1`. Use no thinking, greedy sampling, seed 42, context 16384 and 256 output tokens. The three prompt lengths were 76, 1937 and 47 with zero prompt hits and zero drafts. Repeat audit and code with the 6656 MiB override. Clear the trace and profiling flags before timing.
+- Use the cross-worktree reservation and plain environment from [gpu_bench.py](../scripts/gpu_bench.py) at `66b9c7b`. Run one fresh Vulkan process per prompt from its `prompt()` function using agent, audit and code. Set `RAPTOR_QWEN4_TRACE` to a fresh file per process and `RAPTOR_QWEN4_PROF=1`. Use no thinking, greedy sampling, seed 42, context 16384 and 256 output tokens. The three prompt lengths were 76, 1937 and 47 with zero prompt hits and zero drafts. Repeat audit and code with the 6656 MiB override. Clear the trace and profiling flags before timing.
 - The [offline tool](../scripts/expert_replay.py) accepts single-row traces of 40 layers by default. It cannot infer skipped batched steps or model identity. Use independently captured, complete traces from the same weights. Supply only cached layers. The default includes every layer for hypothetical comparisons. Trace files are local diagnostics and excluded from Git.
 
 ```powershell
@@ -68,8 +68,8 @@ The following controls are opt-in. They leave quantization, the selected experts
 | --- | --- | --- |
 | `--trial balance` | `RAPTOR_CACHE_BALANCE=1` | On the automatic discrete RDNA 4 Qwen4 path, give back one promoted layer when this buys at least one additional routing group per cached layer in the initial plan. Manual budgets take precedence. Live verifier allocations can still reduce the final cache. |
 | `--cache-priorities $scores` | `RAPTOR_CACHE_PRIORITIES` | Redistribute spare slots across host layers with equal expert byte cost. Preserve total slots per group, the per-layer ceiling and at least 32 slots where available. Pass one integer from 50 to 150 per layer. Invalid profiles fall back to equal allocation. |
-| `--trial fill-overlap` | `OCAK_QWEN4_FILL_OVERLAP=1` | With deferred barriers and complete short cache lookups, schedule the shared down projection alongside the gate and up transfers and defer its sigmoid. |
-| `--trial pair` | `OCAK_VK_PAIR=1` | Use a two-row weight decoder for dense IQ3_S and aligned Q4_K matvecs on discrete RX 90 devices with accelerated integer dot products. It requires a two-row batch, so a plain generation workload may never exercise it. |
+| `--trial fill-overlap` | `RAPTOR_QWEN4_FILL_OVERLAP=1` | With deferred barriers and complete short cache lookups, schedule the shared down projection alongside the gate and up transfers and defer its sigmoid. |
+| `--trial pair` | `RAPTOR_VK_PAIR=1` | Use a two-row weight decoder for dense IQ3_S and aligned Q4_K matvecs on discrete RX 90 devices with accelerated integer dot products. It requires a two-row batch, so a plain generation workload may never exercise it. |
 | `--trial depth-yield` | `RAPTOR_DEPTH_YIELD=1` | Compare measured extra tokens and elapsed step time separately at each verification depth. Automatic native drafting probes plain decode too. Fixed depth still takes precedence. |
 
 Use the [paired runner](../scripts/gpu_bench.py) with separate output paths and one option at a time. Check that the intended path ran using placement logs or a separate kernel profile. Run the paired tests with the approved weights on an idle compatible device before adopting a new default. Use the code below with a separate calibration trace from the same model and an observed slot count. The weighted comparison fails if B never produces a nonuniform allocation.

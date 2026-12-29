@@ -39,7 +39,7 @@ actually used. `--max-ctx` becomes a limit, not an allocation.
 
 Two properties make growth cheap here:
 
-1. **Commands are re-recorded on every step** (`record 1.4 ms` in `OCAK_QWEN4_PROF`), and every kernel already takes
+1. **Commands are re-recorded on every step** (`record 1.4 ms` in `RAPTOR_QWEN4_PROF`), and every kernel already takes
    `(kvb, kv_off, pt)` as arguments (`rec.kv_write(.., kvb, *kv_off, &b.pt, ..)`). Changing a layer's buffer or capacity
    between steps needs no pipeline or descriptor rebuild.
 2. **Expert placement is already a pure function of the VRAM budget.** `host_set` (which layers live in host memory)
@@ -94,13 +94,13 @@ Steps, in order:
 - At load, for `qwen4exp` on Vulkan, stop clamping `max_ctx` by "KV for the whole context plus a cache" (the stage that
   printed `does not fit in free VRAM; using 336384`). Clamp instead by what fits with the minimum configuration: dense
   weights, scratch, the KV for the context, and zero expert cache / zero resident layers. That is the true upper bound.
-- `/v1/ocak/status` and `/v1/models` report both `max_ctx` (limit) and the current capacity.
+- `/v1/raptor/status` and `/v1/models` report both `max_ctx` (limit) and the current capacity.
 - The pager's `n_pages` stays bookkeeping, as today for this architecture.
 
 ### 5. Shrinking
 
 Not in the first cut. After a long request, capacity stays until the model unloads (the existing idle sleep already
-releases the whole GPU after 15 minutes by default). A shrink-on-idle (`OCAK_KV_SHRINK`) could re-plan back to the 16k tier when the
+releases the whole GPU after 15 minutes by default). A shrink-on-idle (`RAPTOR_KV_SHRINK`) could re-plan back to the 16k tier when the
 conversation cache is empty; it needs the same code run in reverse plus promotion of caches.
 
 ## Order of work
@@ -124,7 +124,7 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
   Per-layer buffers keep each allocation small, which helps; a failed grow must leave the old buffers valid.
 - **Sparse buffers as an alternative.** Vulkan sparse residency would let a layer reserve the full virtual range and bind
   memory as positions are reached, with no copying and no tiers. RADV supports sparse buffers, but it is a different
-  and riskier code path through `ocak-vk`; not chosen for the first version.
+  and riskier code path through `raptor-vk`; not chosen for the first version.
 - **Prefill batches.** `PB = 1024` and `idx_score` scale with the capacity; confirm no kernel assumes
   `stride == max_ctx / kpool + 8` beyond what is recorded.
 - **HIP.** `qwen4exp` has no HIP executor; nothing here applies to it.
@@ -132,8 +132,8 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
 ## As built
 
 - **Capacity.** `Qwen4VkExec::cap` is the allocated token capacity; `max_ctx` stays the limit. The first capacity is
-  `min(max_ctx, 16384)` (`OCAK_QWEN4_CAP0` overrides it; tests use 256 to cross tiers in a short run). Tiers double
-  (`ensure_cap`), clamped to `max_ctx`. `OCAK_QWEN4_GROW=0` allocates `max_ctx` up front as before; APUs do too (VRAM
+  `min(max_ctx, 16384)` (`RAPTOR_QWEN4_CAP0` overrides it; tests use 256 to cross tiers in a short run). Tiers double
+  (`ensure_cap`), clamped to `max_ctx`. `RAPTOR_QWEN4_GROW=0` allocates `max_ctx` up front as before; APUs do too (VRAM
   and GTT are one pool there).
 - **Entry points.** `ensure_cap(pos0 + len + 8)` runs at the top of `run_inputs`, `mtp_draft_step` and `mtp_warm_rows`;
   there is no request-start reservation (a 200k prefill crosses 16k -> 32k -> 64k -> 128k -> 256k, each copy a few ms
@@ -160,8 +160,8 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
   per chunk) and, when nothing cached is reused (`cache_n == 0`), shrinks back to the smallest tier that fits: the KV and
   indexer buffers are recreated (contents are dead), and the expert placement is set to exactly what a fresh load at that
   capacity would choose (layers are promoted again; the budget is also capped by the VRAM free right now, in case another
-  program took some). `OCAK_QWEN4_SHRINK=0` keeps the capacity after a long request.
-- **Status.** `/v1/ocak/status` active engine has `kv_capacity` next to `max_ctx`.
+  program took some). `RAPTOR_QWEN4_SHRINK=0` keeps the capacity after a long request.
+- **Status.** `/v1/raptor/status` active engine has `kv_capacity` next to `max_ctx`.
 - **Measured** (12 GB RX 6700 XT, `--max-ctx 336384`, server, MTP on): short chat 68-79 tok/s; 36.6k-token needle found
   (grew 16k -> 64k in 82 ms); the next short chats ran at 68-79 tok/s again after shrinking back (44 ms).
   At `--max-ctx 336384` a 114k-token needle was found (prefill 655 tok/s; growth 16k -> 131k took 6.8 s because 17 layers'
@@ -173,7 +173,7 @@ conversation cache is empty; it needs the same code run in reverse plus promotio
   scaling with `self.cap`, growing via `ensure_mtp_cap` only if a single reply generates past 4k tokens. Frees +310 MiB
   VRAM at 131k (+5 cache slots/layer on UD-IQ4_XS) and +810 MiB at 336k with byte-identical output.
 - **Unpooled raw indexer keys in GTT (Dec 2026):** `ix.raw` (5.12 KB/token, written once per token and pooled every 16
-  tokens, never read by `idx_score` or attention) lives in host-visible GTT by default (`OCAK_QWEN4_RAW_GTT=0` restores
+  tokens, never read by `idx_score` or attention) lives in host-visible GTT by default (`RAPTOR_QWEN4_RAW_GTT=0` restores
   VRAM). Frees +639 MiB VRAM at 131k (+1 full resident expert layer and 42 -> 48 cache slots/layer on UD-IQ4_XS, decode
   67.6 -> 69.7 tok/s) and raises the 12 GB RX 6700 XT Q8-KV max context from `336,384` to `531,200` tokens (+58%) with
   byte-identical FP32 output.

@@ -410,27 +410,27 @@ def main():
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
         parser.error("Invalid context, generation limit, block count or memory budget")
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OCAK_", "RAPTOR_"))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
     common = {}
     if args.step_trace:
         common["RAPTOR_STEP_TRACE"] = "1"
     if args.cache_ceiling:
         common["RAPTOR_CACHE_CEILING"] = str(args.cache_ceiling)
     if args.plain:
-        common.update(OCAK_DISABLE_MTP="1", OCAK_PROMPT_LOOKUP="0", RAPTOR_DRAFT="off",
-                      OCAK_SELF_DRAFT="0", OCAK_ZAYA_DRAFT="0", OCAK_DFLASH="0")
+        common.update(RAPTOR_DISABLE_MTP="1", RAPTOR_PROMPT_LOOKUP="0", RAPTOR_DRAFT="off",
+                      RAPTOR_SELF_DRAFT="0", RAPTOR_ZAYA_DRAFT="0", RAPTOR_DFLASH="0")
     if args.q8_kv:
-        common["OCAK_KV_QUANT"] = "q8"
+        common["RAPTOR_KV_QUANT"] = "q8"
     if args.host_mib is not None:
-        common["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.host_mib)
+        common["RAPTOR_QWEN4_GTT_EXPERTS_MB"] = str(args.host_mib)
     if args.drafts is not None:
-        common["OCAK_MTP_DRAFTS"] = str(args.drafts)
+        common["RAPTOR_MTP_DRAFTS"] = str(args.drafts)
     if args.require_mtp:
-        env["OCAK_MTP_PROFILE"] = "1"
+        env["RAPTOR_MTP_PROFILE"] = "1"
     if args.measure:
         env["RAPTOR_MEASURE"] = "1"
     if args.kernel_profile:
-        env["OCAK_GPU_PROFILE"] = "1"
+        env["RAPTOR_GPU_PROFILE"] = "1"
     env.update(common)
     cli = [str(args.cli.resolve(strict=True)), "--gpu", args.gpu]
     hardware = subprocess.run(cli + ["hw"], capture_output=True, env=env, check=True, timeout=60)
@@ -463,22 +463,22 @@ def main():
         candidate_hash = digest
         metadata = dict(pack_sha256=hashlib.sha256(args.drive_pack.read_bytes()).hexdigest(),
                          driver=args.driver, variant_a={"RAPTOR_DRAFT": "off"})
-        env.update(RAPTOR_DRAFT="off", OCAK_MTP_PROFILE="1")
+        env.update(RAPTOR_DRAFT="off", RAPTOR_MTP_PROFILE="1")
         overrides["RAPTOR_DRAFT"] = "on"
     if args.cache_priorities:
         overrides["RAPTOR_CACHE_PRIORITIES"] = args.cache_priorities
     if args.gtt is not None:
-        overrides["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.gtt)
+        overrides["RAPTOR_QWEN4_GTT_EXPERTS_MB"] = str(args.gtt)
     if args.no_mtp:
-        overrides["OCAK_DISABLE_MTP"] = "1"
-        overrides["OCAK_PROMPT_LOOKUP"] = "0"
+        overrides["RAPTOR_DISABLE_MTP"] = "1"
+        overrides["RAPTOR_PROMPT_LOOKUP"] = "0"
     if args.no_row_tiles:
-        overrides["OCAK_QMV_ROWS"] = "0"
+        overrides["RAPTOR_QMV_ROWS"] = "0"
     if args.no_coop:
-        overrides["OCAK_VK_COOP"] = "0"
+        overrides["RAPTOR_VK_COOP"] = "0"
     if args.lookup_block:
-        overrides["OCAK_LOOKUP_BLOCK"] = str(args.lookup_block)
-        env["OCAK_MTP_PROFILE"] = "1"
+        overrides["RAPTOR_LOOKUP_BLOCK"] = str(args.lookup_block)
+        env["RAPTOR_MTP_PROFILE"] = "1"
     model = args.model.resolve(strict=True)
     paired = bool(args.candidate_cli or overrides)
     if args.plain:
@@ -566,11 +566,11 @@ def main():
                             if max(depths, default=0) != int(args.trial[-1]):
                                 raise ValueError("Requested fixed depth not observed")
                 if args.kernel_profile:
-                    if "ocak GPU profile (dispatches serialized)" not in log:
+                    if "raptor GPU profile (dispatches serialized)" not in log:
                         raise ValueError("No Vulkan timestamp report was returned")
                     # Keep only kernel timings, without model or personal paths.
                     name = f"{args.out.name}.{workload}.{len(rows)}.profile"
-                    args.out.with_name(name).write_text(log[log.index("ocak GPU profile (dispatches serialized)"):], encoding="utf-8")
+                    args.out.with_name(name).write_text(log[log.index("raptor GPU profile (dispatches serialized)"):], encoding="utf-8")
                 if args.drive_pack:
                     counter = re.search(r"\[raptor-drive\] accepted=(\d+)/(\d+)", log)
                     if variant == "B":

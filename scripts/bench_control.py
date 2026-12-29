@@ -23,30 +23,30 @@ EXPERIMENTS = {
 # Opt-in benchmark comparisons. Never eligible for automatic deployment.
 PERF_TRIALS = {
     "balance": {"RAPTOR_CACHE_BALANCE": "1"},
-    "fill-overlap": {"OCAK_QWEN4_FILL_OVERLAP": "1"},
-    "pair": {"OCAK_VK_PAIR": "1"},
+    "fill-overlap": {"RAPTOR_QWEN4_FILL_OVERLAP": "1"},
+    "pair": {"RAPTOR_VK_PAIR": "1"},
     "depth-yield": {"RAPTOR_DEPTH_YIELD": "1"},
 }
 
 # Only these presets are recognized by the runtime tuner.
 TRIALS = {
-    "lru": {"OCAK_CACHE_BONUS": "0"},
-    "frequency": {"OCAK_CACHE_BONUS": "12"},
-    "unfused": {"OCAK_FUSED_RESIDUAL": "0"},
-    "small-batch": {"OCAK_PREFILL_CHUNK": "128"},
-    "large-batch": {"OCAK_PREFILL_CHUNK": "512"},
-    "q8": {"OCAK_KV_QUANT": "q8"},
-    "mixed": {"OCAK_KV_QUANT": "k8v4"},
-    "host-10g": {"OCAK_QWEN4_GTT_EXPERTS_MB": "10240"},
-    "host-12g": {"OCAK_QWEN4_GTT_EXPERTS_MB": "12288"},
-    "vk-verify-q4k": {"OCAK_VK_VERIFY": "q4k"},
-    "vk-verify": {"OCAK_VK_VERIFY": "1"},
-    "vk-dot": {"OCAK_VK_COOP": "0"},
-    "vk-rank": {"OCAK_VK_RANK_CACHE": "1"},
-    "vk-rank-depth-1": {"OCAK_VK_RANK_CACHE": "1", "OCAK_MTP_DRAFTS": "1"},
-    "single-off": {"OCAK_VK_SINGLE": "0"},
-    "split-8": {"OCAK_QWEN4_PREFILL_SPLIT": "8"},
-    **{f"depth-{i}": {"OCAK_MTP_DRAFTS": str(i)} for i in (1, 2, 3)},
+    "lru": {"RAPTOR_CACHE_BONUS": "0"},
+    "frequency": {"RAPTOR_CACHE_BONUS": "12"},
+    "unfused": {"RAPTOR_FUSED_RESIDUAL": "0"},
+    "small-batch": {"RAPTOR_PREFILL_CHUNK": "128"},
+    "large-batch": {"RAPTOR_PREFILL_CHUNK": "512"},
+    "q8": {"RAPTOR_KV_QUANT": "q8"},
+    "mixed": {"RAPTOR_KV_QUANT": "k8v4"},
+    "host-10g": {"RAPTOR_QWEN4_GTT_EXPERTS_MB": "10240"},
+    "host-12g": {"RAPTOR_QWEN4_GTT_EXPERTS_MB": "12288"},
+    "vk-verify-q4k": {"RAPTOR_VK_VERIFY": "q4k"},
+    "vk-verify": {"RAPTOR_VK_VERIFY": "1"},
+    "vk-dot": {"RAPTOR_VK_COOP": "0"},
+    "vk-rank": {"RAPTOR_VK_RANK_CACHE": "1"},
+    "vk-rank-depth-1": {"RAPTOR_VK_RANK_CACHE": "1", "RAPTOR_MTP_DRAFTS": "1"},
+    "single-off": {"RAPTOR_VK_SINGLE": "0"},
+    "split-8": {"RAPTOR_QWEN4_PREFILL_SPLIT": "8"},
+    **{f"depth-{i}": {"RAPTOR_MTP_DRAFTS": str(i)} for i in (1, 2, 3)},
 }
 
 

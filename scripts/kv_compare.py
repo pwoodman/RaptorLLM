@@ -51,9 +51,9 @@ def main():
         path = args.out / f"{layout}.json"
         env = os.environ.copy()
         if layout == "auto":
-            env.pop("OCAK_KV_QUANT", None)
+            env.pop("RAPTOR_KV_QUANT", None)
         else:
-            env["OCAK_KV_QUANT"] = layout
+            env["RAPTOR_KV_QUANT"] = layout
         subprocess.run([args.cli.resolve(), "depth-probe", "--backend", "vk", "--model", args.model,
                         "--prompt-file", args.prompt_file, "--steps", str(args.steps),
                         "--depths", args.depths, "--out", path],

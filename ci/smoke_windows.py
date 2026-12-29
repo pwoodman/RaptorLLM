@@ -18,13 +18,13 @@ def digest(path):
 
 def verify_history(client, url, models):
     """Exercise retention and stale writes over real HTTP with disposable history."""
-    history = models / ".ocak-chats"
+    history = models / ".raptor-chats"
     history.mkdir(exist_ok=True)
     for i in range(200):
         file = history / f"old{i}.json"
         file.write_text(json.dumps({"id": f"old{i}", "updated": i}), encoding="utf-8")
     os.utime(history / "old0.json", (1000000000, 1000000000))
-    endpoint = url + "/v1/ocak/chats"
+    endpoint = url + "/v1/raptor/chats"
 
     def request(method, key="", body=None, expected=200):
         data = None if body is None else json.dumps(body).encode()
@@ -105,7 +105,7 @@ def verify(folder, env):
                         raise
                 else:
                     raise RuntimeError(f"Unexpected browser page {route}")
-            with client.open(url + "/v1/ocak/status", timeout=20) as response:
+            with client.open(url + "/v1/raptor/status", timeout=20) as response:
                 status = json.load(response)
                 if status["models"] != [] or status["engine_version"] != version:
                     raise RuntimeError("Unexpected model or engine version in smoke test")
@@ -121,7 +121,7 @@ def main():
     setup, = artifacts.glob("*-setup.exe")
     with TemporaryDirectory(dir=artifacts.parent) as tmp:
         base = Path(tmp)
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OCAK_", "RAPTOR_"))}
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
         env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, RAPTORLLM_STATE_DIR=tmp)
         portable, installed = base / "portable", base / "test install"
         with ZipFile(archive) as z:

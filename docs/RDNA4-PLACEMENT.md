@@ -13,7 +13,7 @@
 
 Rates are median tokens per second over two measurements per build in A–B–B–A order. A is the release executable saved before this round. B is the rebuilt CLI with the new shader and automatic placement. All 16 runs used one request per process, temperature zero, thinking off, seed 42, 96 generated tokens, zero prompt-cache hits and identical generated text within each comparison. Qwen used its own native prediction head in all eight runs. Loading time is excluded. These are small samples and some CPU builds ran during this investigation. The comparison is specific to these workloads. A speedup in either phase alone cannot pass the check.
 
-The [raw results and executable hashes](RDNA4-PLACEMENT-20261226.csv) include the paired runs first, followed by exploratory runs. Model codes are `m` for Muse and `q` for Qwen. Option names in exploratory rows omit their `OCAK_` prefix. The intermediate CLI tested CPU-side recycling. The current source in this workspace excludes that experiment. Earlier high-overlap [file editing results](DECODE-RX9060XT.md) are separate from fresh generation.
+The [raw results and executable hashes](RDNA4-PLACEMENT-20261226.csv) include the paired runs first, followed by exploratory runs. Model codes are `m` for Muse and `q` for Qwen. Option names in exploratory rows omit their `RAPTOR_` prefix. The intermediate CLI tested CPU-side recycling. The current source in this workspace excludes that experiment. Earlier high-overlap [file editing results](DECODE-RX9060XT.md) are separate from fresh generation.
 
 These are single-request measurements on one Windows RX 9060 XT (16 GB) and a Ryzen 7 3800X with 64 GiB of RAM. An RX 9070 or 9070 XT needs its own run. The two GGUFs are Muse-Glimmer-1.5-30B UD-IQ3_XXS and Qwen4-35B-A3B UD-Q3_K_XL (both shards, native prediction head). The model revisions are in [GPU testing](GPU-TESTING.md). Both binaries used the same model files, routing fan-out, cache formats and sampling settings. No draft model or persistent prediction store was added.
 
@@ -21,7 +21,7 @@ These are single-request measurements on one Windows RX 9060 XT (16 GB) and a Ry
 
 - First reserve the model's fixed tensors, scratch space, verification state, context and existing memory margin. The Vulkan dense loader checks the GGUF tensor shapes and supported CPU kernels. A supported dense model that spills can time its own feed-forward weights on the CPU and measure host-to-device copies. It compares the estimated cost of splitting feed-forward neurons between CPU and GPU with the cost of reading host weights, including a synchronization penalty. Muse fit on this machine, so it skipped CPU assistance.
 - In the updated discrete RX 90 / gfx12 Qwen4 path the planner uses each layer's actual combined gate, up and down expert bytes. If all fit, the plan has zero CPU or host expert layers. Otherwise the planner promotes the smaller eligible expert layers to VRAM first. It budgets space for six routing steps on the remaining layers, bounded by the minimum slot count and the existing cap. Six is a tuning heuristic from this sweep. The planner recalculates as the context budget changes. Actual cache allocation remains subject to the live driver budget. A host layer uses GPU computation with RAM backing. A CPU layer executes routed experts on the CPU.
-- Explicit VRAM and host-memory budgets take precedence. Set `OCAK_QWEN4_AUTO_PLACE=0` before loading to compare the previous placement. Set `OCAK_VK_COOP_GROUP=0` to bypass only the grouped cooperative kernel. `OCAK_VK_COOP=0` bypasses all cooperative kernels. A manual budget is unnecessary for the new default. Other architectures keep their existing loaders.
+- Explicit VRAM and host-memory budgets take precedence. Set `RAPTOR_QWEN4_AUTO_PLACE=0` before loading to compare the previous placement. Set `RAPTOR_VK_COOP_GROUP=0` to bypass only the grouped cooperative kernel. `RAPTOR_VK_COOP=0` bypasses all cooperative kernels. A manual budget is unnecessary for the new default. Other architectures keep their existing loaders.
 - SSD storage backs the model files. Adding a per-token SSD read to a path already bottlenecked by device memory or PCIe is unlikely to help. This is an engineering inference. The trials did not change SSD caching or use repeated prompt prefixes.
 - The [earlier KV study](KV-COMPARISON.md) is the reason to keep the compact Q4 KV setting on the generic Vulkan path. Its packed K/V pair uses 40 bytes per 32 elements. The Qwen4 custom executor manages its own attention and recurrent state. An expert cache stores original weight slices and is separate from KV. Prior Q4 tests reported relative perplexity changes of −0.35% to +0.74% across four model and workload pairs against Q8. Those were earlier measurements. This round tested answer identity on two workloads and arithmetic parity on synthetic matrices. It did not repeat the full perplexity study. This change creates no extra persistent cache.
 
@@ -34,7 +34,7 @@ These are single-request measurements on one Windows RX 9060 XT (16 GB) and a Ry
 | Feed-forward width | 19,968 | 512 per routed expert |
 | Active / total routed experts | — | 8 / 256 |
 
-The planner only handles layouts for which the engine has execution code. It cannot swap arbitrary attention, state-space and expert tensors between processors. The registered [Muse architecture](../crates/ocak-engine/src/arch.rs) lacks HIP execution. The [Qwen4 HIP path](../crates/ocak-engine/src/qwen4_hip.rs) requires a context no larger than the indexer's top-k, which is 2,048 here. The comparisons kept a fixed window of 16,384 tokens on Vulkan. The tutorial uses a short input asking about a Rust queue. The audit supplies 100 generated production records.
+The planner only handles layouts for which the engine has execution code. It cannot swap arbitrary attention, state-space and expert tensors between processors. The registered [Muse architecture](../crates/raptor-engine/src/arch.rs) lacks HIP execution. The [Qwen4 HIP path](../crates/raptor-engine/src/qwen4_hip.rs) requires a context no larger than the indexer's top-k, which is 2,048 here. The comparisons kept a fixed window of 16,384 tokens on Vulkan. The tutorial uses a short input asking about a Rust queue. The audit supplies 100 generated production records.
 
 ### What happened to memory on the Qwen audit
 
@@ -47,7 +47,7 @@ The planner only handles layouts for which the engine has execution code. It can
 | Estimated cached expert payload | 7,150 MiB | 731–756 MiB |
 | Estimated resident plus cached payload | 8,242 MiB | 9,883–9,908 MiB |
 
-The expert cache shrank by about 90%. The total GPU payload for experts **increased** by about 1.6 GiB, while the host-backed payload dropped by 7.87 GiB. The [cache allocator](../crates/ocak-engine/src/expert_cache.rs) reserves one original slice per slot. These estimates multiply the reported host MiB by slots / 256 because every host layer had a cache. They exclude metadata, padding, staging, KV, scratch and the separate prediction head. They are not total process memory.
+The expert cache shrank by about 90%. The total GPU payload for experts **increased** by about 1.6 GiB, while the host-backed payload dropped by 7.87 GiB. The [cache allocator](../crates/raptor-engine/src/expert_cache.rs) reserves one original slice per slot. These estimates multiply the reported host MiB by slots / 256 because every host layer had a cache. They exclude metadata, padding, staging, KV, scratch and the separate prediction head. They are not total process memory.
 
 ## Experiments that influenced the design
 
@@ -76,11 +76,11 @@ The tuner skipped CPU testing for Muse after detecting no spill. For Qwen it tes
 | CPU executes overflow | 27 / 0 / 13 | 0 | 129.35 | 46.80 |
 | Larger expert cache | 23 / 17 / 0 | 55 | 214.10 | 82.15 |
 
-The larger cache used `OCAK_QWEN4_GTT_EXPERTS_MB=7072` on this machine. It improved generation by 7.5% over the automatic plan while reducing prompt throughput by 8.5%. The tool kept the automatic plan. The 7,072 MiB setting is specific to this memory budget.
+The larger cache used `RAPTOR_QWEN4_GTT_EXPERTS_MB=7072` on this machine. It improved generation by 7.5% over the automatic plan while reducing prompt throughput by 8.5%. The tool kept the automatic plan. The 7,072 MiB setting is specific to this memory budget.
 
 ### High-overlap edit control
 
-For one extra run per model and build, the request added a specified docstring to an existing Python file. A used the original release defaults. B used the rebuilt defaults plus `OCAK_LOOKUP_BLOCK=256`. Both sides had zero cached prompt tokens and a 640-token limit. The output was the expected complete file in all four runs.
+For one extra run per model and build, the request added a specified docstring to an existing Python file. A used the original release defaults. B used the rebuilt defaults plus `RAPTOR_LOOKUP_BLOCK=256`. Both sides had zero cached prompt tokens and a 640-token limit. The output was the expected complete file in all four runs.
 
 | Model | A input | B input | Input ratio | A output | B output | Output ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

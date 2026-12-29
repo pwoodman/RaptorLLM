@@ -48,7 +48,7 @@ def fibquant():
 
 
 if __name__ == "__main__":
-    root = Path(__file__).resolve().parents[1] / "crates/ocak-vk"
+    root = Path(__file__).resolve().parents[1] / "crates/raptor-vk"
     for name, table in (("FIB", fibquant()), ("TQ4", lloyd_normal())):
         # Comma-separated literals shared by GLSL and Rust via build.rs.
         rows = np.asarray(table, dtype=np.float32).reshape(-1, 8)

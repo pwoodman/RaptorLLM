@@ -53,7 +53,7 @@ def library(name):
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.upper().startswith(("OCAK_", "RAPTOR_"))
+            if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))
         }
         env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, RAPTOR_HISTORY_DIR=tmp)
         yield models / files[0][0], env
@@ -118,7 +118,7 @@ def desktop(app, model, env, gpu, ctx, log, count=1):
                             "Packaged server exited during initialization"
                         )
                     time.sleep(0.2)
-            records = call("/v1/ocak/status")["models"]
+            records = call("/v1/raptor/status")["models"]
             if len(records) != count:
                 raise RuntimeError("Unexpected isolated catalogue")
             yield (
@@ -197,7 +197,7 @@ def sustained_batch(chat, size, tokens):
 
 
 def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_tokens=0):
-    status = "/v1/ocak/status"
+    status = "/v1/raptor/status"
     endpoint = "/v1/chat/completions"
 
     def payload(text, **opts):
@@ -255,7 +255,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
         )
     )
     check("desktop", first, "paris" in first["text"].lower())
-    deep = call("/v1/ocak/deep-dive")
+    deep = call("/v1/raptor/deep-dive")
     record(
         dict(
             task="diagnostics",
@@ -452,7 +452,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
     )
     r = chat("What is 2+2? Respond only with the number.")
     check("after_disconnect", r, cancel and r["text"] == "4")
-    slept = call("/v1/ocak/models/" + mid + "/sleep", {})
+    slept = call("/v1/raptor/models/" + mid + "/sleep", {})
     record(
         dict(
             task="unload",
@@ -504,7 +504,7 @@ def switch_test(a):
                     ),
                 )
                 elapsed = time.monotonic() - started
-                active = call("/v1/ocak/status")["active"]
+                active = call("/v1/raptor/status")["active"]
                 passed = (
                     active["id"] == mid
                     and "vulkan" in active["backend"].lower()
@@ -529,8 +529,8 @@ def switch_test(a):
                 previous = active["load_id"]
                 if not passed:
                     raise RuntimeError(f"Unexpected model or output during {stage}")
-            call("/v1/ocak/models/" + ids[0] + "/sleep", {})
-            if call("/v1/ocak/status").get("active"):
+            call("/v1/raptor/models/" + ids[0] + "/sleep", {})
+            if call("/v1/raptor/status").get("active"):
                 raise RuntimeError("Could not unload after switching")
 
 

@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# End-to-end comparison with llama.cpp on the same GGUF files (see docs/COMPARISON.md).
-#   LLAMA_BENCH=/path/to/llama-bench ci/compare_llamacpp.sh <ocak-model-filter> <gguf-file> [prompt-tokens]
-# Runs llama-bench (3 repetitions, all layers on the GPU) and three `ocak bench` runs with
-# speculative decoding off, so decode speed is comparable. One model per invocation: do not run
-# several GPU jobs at once, and close other GPU users first (the numbers move by up to ~10%).
+# Compare one explicitly supplied approved model against llama-bench.
 set -euo pipefail
-LB=${LLAMA_BENCH:?set LLAMA_BENCH to a llama-bench binary built with Vulkan}
-OC=${OCAK:-${CARGO_TARGET_DIR:-target}/release/ocak}
-DIR=${OCAK_MODELS_DIR:-$HOME/models}
-f=$1; g=$2; p=${3:-512}
-echo "### $f  (prompt $p, decode 128)"
-echo "ocak $(git rev-parse --short HEAD)   llama.cpp $("$LB" --version 2>&1 | grep -m1 -E 'commit' || echo '?')"
-( cd "$DIR" && timeout 300 "$LB" -m "$g" -ngl 99 -p "$p" -n 128 -r 3 2>&1 \
-    | grep -E '^\| .*(pp|tg)[0-9]+' | awk -F'|' '{printf "llama.cpp %s %s\n", $(NF-2), $(NF-1)}' )
+cd "$(dirname "$0")/.."
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "Usage: LLAMA_BENCH=/path/to/llama-bench ci/compare_llamacpp.sh <model> <qwen-shard2|-> [prompt-tokens]" >&2
+  exit 2
+fi
+: "${LLAMA_BENCH:?set LLAMA_BENCH to a llama-bench binary}"
+prompt=${3:-512}
+[[ "$prompt" =~ ^[1-9][0-9]*$ ]] || { echo "prompt-tokens must be positive" >&2; exit 2; }
+scope=(--model "$1")
+if [ "$2" != "-" ]; then scope+=(--shard2 "$2"); fi
+exec python3 -m ci.model_scope "${scope[@]}" -- bash -c '
+set -euo pipefail
+bin="${CARGO_TARGET_DIR:-target}/release/raptor-cli"
+test -x "$bin" || { echo "Missing $bin; build raptor-cli first" >&2; exit 2; }
+echo "### $RAPTOR_APPROVED_ID (prompt $1, decode 128)"
+timeout 300 "$LLAMA_BENCH" -m "$RAPTOR_APPROVED_MODEL" -ngl 99 -p "$1" -n 128 -r 3 2>&1 |
+  grep -E "^\| .*(pp|tg)[0-9]+" | awk -F"|" "{printf \"llama.cpp %s %s\n\", \$(NF-2), \$(NF-1)}"
 for i in 1 2 3; do
-  OCAK_DISABLE_MTP=1 OCAK_PROMPT_LOOKUP=0 timeout 300 "$OC" bench --filter "$f" --prompt-tokens "$p" --decode-tokens 128 2>/dev/null \
-    | grep -iE "^\| $f" | awk -F'|' -v p="$p" '{printf "ocak vk    pp%s %s  tg128 %s\n", p, $6, $7}'
+  RAPTOR_DISABLE_MTP=1 RAPTOR_PROMPT_LOOKUP=0 timeout 300 "$bin" bench --models-dir "$RAPTOR_MODELS_DIR" --filter "$RAPTOR_APPROVED_ID" --prompt-tokens "$1" --decode-tokens 128 |
+    grep -iF "| $RAPTOR_APPROVED_ID" | grep -v "| ERR |"
 done
+' compare "$prompt"

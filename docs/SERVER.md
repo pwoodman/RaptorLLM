@@ -13,39 +13,45 @@ parts as one file. Opening a later part, or a model with a part missing, is refu
 ```
 
 All options and environment variables are listed in [CONFIGURATION.md](CONFIGURATION.md).
+The 2.0 server retains temporary aliases for prior administrative routes,
+environment variables, model-list metadata and the fleet header. Canonical
+settings and headers take precedence when both are supplied. See the
+[naming policy](NAMING.md) and [profile migration](DESKTOP.md#files-and-compatibility).
 
 ## Endpoints
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
-| `GET` | `/v1/models` | Models found in the models directory; `ocak.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `ocak.modalities` lists the inputs it takes (`text`, `image`, `audio`) |
+| `GET` | `/v1/models` | Models found in the models directory; `raptor.max_ctx` is the context the resident model is actually served with (clamped to free VRAM at load), `null` for the others; `raptor.modalities` lists the inputs it takes (`text`, `image`, `audio`) |
 | `POST` | `/v1/chat/completions` | OpenAI chat (streaming, tools, JSON mode, reasoning) |
 | `POST` | `/v1/completions` | OpenAI legacy completions (raw prompt, streaming) |
 | `POST` | `/v1/embeddings` | L2-normalised mean-pooled embeddings |
 | `POST` | `/v1/audio/transcriptions` | Speech to text with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR (multipart `file` or a raw body of up to 64 MB and 2 hours; WAV, MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM). Fields: `model` (`whisper-1` picks an installed Whisper), `language` (two-letter code, Whisper and Cohere Transcribe; detected when missing) and `response_format`: `json`, `text`, `verbose_json`, `srt` or `vtt`. Gemma 4 takes audio in chat messages instead |
 | `POST` | `/v1/messages` | Anthropic Messages API (streaming, tools, thinking) |
 | `POST` | `/v1/messages/count_tokens` | Anthropic token counting |
-| `GET` | `/v1/ocak/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |
-| `GET` | `/v1/ocak/traces` | Latest 25,000 inference records for this OS account across CLI runs, builds and server sessions. Admin port only. Pass `?after=<last-row-id>` for incremental updates. A null `after` means replace the previous snapshot. On append, keep the last `limit` records. The `since` field is zero because records no longer expire by age. |
-| `GET` | `/v1/ocak/deep-dive` | Active native model startup phases, available layer load measurements and expert cache counters. Returns `null` when idle. Admin port only. |
-| `GET` | `/v1/ocak/events` | The same status as a server-sent event stream |
-| `POST` | `/v1/ocak/models/{id}/load` | Load a model now |
-| `POST` | `/v1/ocak/models/{id}/sleep` | Unload a model and release the GPU |
-| `POST` | `/v1/ocak/settings` | Save the server-wide idle timeout with `{"sleep_idle_seconds":900}`. Values are capped at 86,400 seconds. Use `0` to disable idle unloading. |
-| `DELETE` | `/v1/ocak/models/{id}` | Delete the model's `.gguf` file from disk (every part of a split model; exact id only; unloads it first; a projector or MTP head is a separate file). Only files inside a models folder |
-| `POST` | `/v1/ocak/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (`tokens` is the text; a scanned PDF's page images are `images`, and `image_tokens` bounds what they cost from above), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
+| `GET` | `/v1/raptor/status` | Loaded model, context size, KV format and pages, GPU / host telemetry |
+| `GET` | `/v1/raptor/traces` | Up to 25,000 inference records for this OS account across CLI runs, builds and server sessions. Admin port only. Pass `?after=<last-row-id>&limit=500` for bounded incremental pages; `has_more` indicates another page. A null `after` means replace the previous snapshot, including when the cursor has expired. Without `limit` the compatibility default is 25,000. The `since` field is zero because records no longer expire by age. Fetches request background journal refresh and do not wait for a disk flush, so another process's recent entries may appear on a later poll. |
+| `GET` | `/v1/raptor/deep-dive` | Active native model startup phases, available layer load measurements and expert cache counters. Returns `null` when idle. Admin port only. |
+| `GET` | `/v1/raptor/events` | The same status as a server-sent event stream |
+| `POST` | `/v1/raptor/models/{id}/load` | Load a model now |
+| `POST` | `/v1/raptor/models/{id}/sleep` | Unload a model and release the GPU |
+| `POST` | `/v1/raptor/settings` | Save the server-wide idle timeout with `{"sleep_idle_seconds":900}`. Values are capped at 86,400 seconds. Use `0` to disable idle unloading. |
+| `DELETE` | `/v1/raptor/models/{id}` | Delete the model's `.gguf` file from disk (every part of a split model; exact id only; unloads it first; a projector or MTP head is a separate file). Only files inside a models folder |
+| `POST` | `/v1/raptor/documents/estimate` | `{"model", "filename", "file_data"}`: the tokens an attached document adds, counted with the model's tokenizer (`tokens` is the text; a scanned PDF's page images are `images`, and `image_tokens` bounds what they cost from above), and the context it has to fit in (loaded model: the served context; otherwise an upper bound) |
 | `GET` | `/metrics` | Prometheus metrics |
 | `GET` | `/health` | Liveness check |
-| `GET` | `/v1/ocak/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
-| `GET` | `/v1/ocak/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
-| `GET` | `/v1/ocak/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `raptor-cli chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
-| `GET` | `/v1/ocak/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`) |
-| `POST` | `/v1/ocak/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
-| `GET` | `/v1/ocak/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.ocak-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
-| `PUT` | `/v1/ocak/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. `GET` / `DELETE /v1/ocak/attachments/{id}` read and remove it. Used by the desktop to keep chat attachments |
+| `GET` | `/v1/raptor/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
+| `GET` | `/v1/raptor/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
+| `GET` | `/v1/raptor/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `raptor-cli chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
+| `GET` | `/v1/raptor/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`) |
+| `POST` | `/v1/raptor/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
+| `GET` | `/v1/raptor/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.raptor-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
+| `GET` | `/v1/raptor/chats` | List up to 200 live chats ordered by file modification time, plus deletion markers. Use `before` with the last live entry's `_history_cursor` for older chats and optional `limit` from 1 to 200. Cursors are position markers, not a frozen snapshot. |
+| `GET` | `/v1/raptor/chats/{id}` | Read one saved chat or deletion marker; returns JSON `null` when it does not exist. |
+| `PUT` | `/v1/raptor/attachments` | Store the request body; returns `{"id", "size"}` with the SHA-256 of the body as id. The 4 GiB store rejects new data when full rather than evicting saved attachments. `GET` / `DELETE /v1/raptor/attachments/{id}` read and explicitly remove it. Used by the desktop to keep chat attachments |
 
 `--compat-port N` serves the same routes on a second port (handy for clients that expect a fixed
-port; Ocak does not implement Ollama's `/api/*` endpoints).
+port; RaptorLLM does not implement Ollama's `/api/*` endpoints).
 
 ## Using it from clients
 
@@ -65,7 +71,31 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
   not fit, `/v1/messages` returns the standard `prompt is too long` error, which makes Claude Code
   compact the conversation.
 
+OpenCode and Pi use the `raptor` provider key. On an explicit connect, an existing
+`raptorllm` provider is copied to the new key only if the new key is absent. The
+original provider and its settings remain untouched. `--remove` removes the
+new key and, in OpenCode, its default selection; it leaves the older provider.
+
 ## Request features
+
+**Cancellation and deadlines.** Native chat, text completion and Anthropic message requests accept the optional
+`timeout_ms` field. It sets a relative deadline from request handling, not a GPU execution time limit. A native
+timeout is returned as a typed `timeout` error; disconnecting a client requests cancellation. Checks are
+cooperative: model loading, input preparation, image encoding and already-submitted GPU work can remain
+uninterruptible until their current operation completes. In particular, the deadline is not a promise that the
+HTTP response or GPU work ends at that instant. For bridged and fleet chat, cancellation or a deadline stops
+the local forwarding future or closes the local stream and returns a typed error; it cannot guarantee the
+upstream provider stops computing. Fleet chat is buffered and cannot preserve text it has not sent yet.
+Stop latency, cleanup and both approved models still need runtime verification.
+
+Batch trace `queue_wait_ms` measures enqueue to dequeue, excluding later model-load and setup time.
+`active_slots` counts active and pending slots at admission. An OpenAI request with multiple choices shares
+one trace, so its last choice admitted overwrites the earlier admission values. These are not per-choice metrics.
+Responses to requests marked `x-raptor-source: chat` carry `x-raptor-trace-id`, the exact journal row ID,
+including for streams; OpenAI completion IDs are separate. Native admission can record its load ID, numeric
+allocation, backend and KV format. Cached model digests are included only when valid digest sidecars exist for
+all shards, in order; collecting them does not read weights. Missing measurements stay null. Retained-history
+totals cover at most 25,000 recorded requests, include errors, and report token coverage separately.
 
 **Chat templates.** ChatML (Qwen, LFM), Llama 3 and the native Xing and Inkling formats use
 built-in renderers. For every other model (Gemma, Phi, DeepSeek, GLM, Mistral, ...) the chat
@@ -90,8 +120,8 @@ too deeply, ...) is rejected with a 400 naming the construct.
 log-probability under the model's own distribution (before penalties and grammar masks) and the most likely
 alternatives, in the OpenAI `choices[].logprobs.content` shape. With `stream: true` they arrive in separate chunks with an
 empty `delta` and `logprobs.content`, sent as tokens are decoded (slightly ahead of the text a stop filter may
-hold back; on single-slot models all of them come once decoding ends). Speculative decoding is off for such a
-request.
+hold back; on single-slot models all of them come once decoding ends). Speculative decoding is off by default for such a
+request. The experimental solo opt-in is described in [configuration](CONFIGURATION.md).
 
 **Bridged models** (llama.cpp): `stream: true` is relayed live from llama-server's own SSE, token by token.
 
@@ -102,7 +132,7 @@ non-streaming only) returns several choices, run as concurrent requests with see
 still receive them.
 
 **Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer; native).** A decoder that has its vision `mmproj-*.gguf` in the same
-directory is served by the native engine with image input (on by default; `--native-vision false` / `OCAK_NATIVE_VISION=0`
+directory is served by the native engine with image input (on by default; `--native-vision false` / `RAPTOR_NATIVE_VISION=0`
 keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
 1.9B-parameter encoder takes ~1.1 s for a 286-token image and ~2.6 s for 512, ~1.5 s / ~3.6 s when the decoder has filled
@@ -222,9 +252,9 @@ returns `{"type": "error", "error": {"type", "message"}}`. Request bodies may be
 By default `raptor-server` listens on `127.0.0.1` and only accepts requests whose `Host` header is a
 loopback address (protection against DNS rebinding); cross-origin browser requests are refused.
 
-- `--api-key KEY` (or `OCAK_API_KEY`) requires `Authorization: Bearer KEY` or `x-api-key: KEY` on
+- `--api-key KEY` (or `RAPTOR_API_KEY`) requires `Authorization: Bearer KEY` or `x-api-key: KEY` on
   `/v1/*` and `/metrics`. Repeat the option to authorize several full-access keys.
-- Binding a non-loopback address (`--host 0.0.0.0`) or setting `OCAK_ALLOW_REMOTE_HOST=1`
+- Binding a non-loopback address (`--host 0.0.0.0`) or setting `RAPTOR_ALLOW_REMOTE_HOST=1`
   accepts other `Host` headers and enables remote administration. Keep this port private.
 
 ### Guest access
@@ -233,7 +263,7 @@ For the native app's built-in LAN and HTTPS sharing and saved keys, see [desktop
 
 Use [API sharing](../README.md#command-line-and-api) to expose inference on a separate
 port. We strongly recommend an API key and HTTPS when sharing online. With the main server bound to loopback,
-set `OCAK_SHARE_KEYS` to one or more comma-separated keys and run `raptor-server --share-port 8091`.
+set `RAPTOR_SHARE_KEYS` to one or more comma-separated keys and run `raptor-server --share-port 8091`.
 For open access, omit the keys and explicitly pass `--share-open`. To allow direct connections
 over a trusted network, add `--share-lan`.
 
@@ -244,13 +274,13 @@ Configure your proxy to preserve the public Host header and allow long-running r
 with an Origin must match the guest host and port. All guests share the same inference resources and model
 catalog. For an internet deployment, configure request limits at the proxy.
 
-Local administrators can use `GET /v1/ocak/sharing` for status and `POST /v1/ocak/sharing` for start, stop, add and
+Local administrators can use `GET /v1/raptor/sharing` for status and `POST /v1/raptor/sharing` for start, stop, add and
 revoke actions. Status contains key names and IDs only. A protected share must retain at least one key.
 To switch to open access, stop the share and explicitly restart it without a key.
 
 ## Monitoring
 
-- `GET /v1/ocak/status`: the loaded model with its effective `max_ctx`, KV page count, KV format
+- `GET /v1/raptor/status`: the loaded model with its effective `max_ctx`, KV page count, KV format
   (`q8`, `q8-gtt`, `mla-f16`, …), prefix-cache counters, VRAM / GTT use, GPU power and
   temperature. While a reply is being generated it answers immediately with the last snapshot and
   `"generating": true`. During a model change, status and the event stream include `model_progress`
@@ -264,7 +294,7 @@ To switch to open access, stop the share and explicitly restart it without a key
   and allocated context, and every model with whether it is on the GPU, asleep in RAM or only on disk). `NO_COLOR`
   turns colours off; piped output prints plain frames. For an MoE model whose experts partly live in host memory it shows the VRAM expert cache: hit
   rate since load, MiB copied in from host memory (over PCIe on a discrete GPU), and MiB per generated token of the
-  last request seen while watching. `/v1/ocak/status` has the same counters under `active.expert_cache` (`hits`,
+  last request seen while watching. `/v1/raptor/status` has the same counters under `active.expert_cache` (`hits`,
   `misses`, `fill_bytes`; refreshed between requests). Qwen4 IQ4_XS on a 12 GB RX 6700 XT, short chat, warm cache:
   93% hits, ~25-35 MiB per token.
 
@@ -280,10 +310,10 @@ overrides the saved value at startup.
 
 ## Other model sources
 
-- **llama.cpp bridge.** Models whose architecture Ocak does not implement natively are served by
+- **llama.cpp bridge.** Models whose architecture RaptorLLM does not implement natively are served by
   a `llama-server` child process started on demand (from `$LLAMA_CPP_DIR/build/bin`, default
   `~/llama.cpp`), configured from the preset file. Requests are forwarded with all their fields.
-- **Fleet.** Requests with the header `x-ocak-tier: fleet` or a model name starting with `fleet:`
+- **Fleet.** Requests with the header `x-raptor-tier: fleet` or a model name starting with `fleet:`
   are forwarded to a mergen fleet server (`MERGEN_SERVER_URL`,
   default `127.0.0.1:8088`).
 
@@ -293,13 +323,13 @@ Both bridges relay streaming requests live from the upstream server's own SSE st
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp packaging/ocakd.service ~/.config/systemd/user/
+cp packaging/raptor-server.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now ocakd.service
+systemctl --user enable --now raptor-server.service
 ```
 
-The unit runs `~/.local/bin/raptor-server` on port 8090 (plus `--compat-port 11434`) and uses
-`OCAK_MODELS_DIR` / the default models directory; edit its `ExecStart` line for other options.
+The unit runs `/usr/bin/raptor-server` on port 8090 (plus `--compat-port 11434`) and uses
+`RAPTOR_MODELS_DIR` / the default models directory; edit its `ExecStart` line for other options.
 
 ## Failure handling
 
@@ -307,14 +337,14 @@ The unit runs `~/.local/bin/raptor-server` on port 8090 (plus `--compat-port 114
   launch failure / illegal address) after a driver reset, the running requests get the error, the model
   is unloaded and the next request reloads it on a fresh device, instead of every request failing until
   `raptor-server` restarts.
-- **Sleep / unload.** Persisting the disk prefix cache (`OCAK_KV_CACHE_FILE`) and releasing the device
+- **Sleep / unload.** Persisting the disk prefix cache (`RAPTOR_KV_CACHE_FILE`) and releasing the device
   run on a blocking thread, so other requests are served meanwhile; no model loads until the old one has
   released its VRAM.
 
 ## RaptorLLM chat and context controls
 
-- POST `/v1/ocak/context` accepts `{"model":"exact-id","context":8192}`. Use 0 to restore the startup default. Nonzero values must be 2,048 to 262,144 and within the GGUF training window. Add `"preview":true` to return the native memory plan without saving or unloading anything. An applied change affects all users of this model. The server persists overrides by exact model ID.
-- POST `/v1/ocak/chat/estimate` accepts a native text chat request without tools. It counts the template, special tokens and messages without loading weights. The response includes tokens, context, loaded, budget, effort, always and sampling. Only the main listener exposes these administration routes.
+- POST `/v1/raptor/context` accepts `{"model":"exact-id","context":8192}`. Use 0 to restore the startup default. Nonzero values must be 2,048 to 262,144 and within the GGUF training window. Add `"preview":true` to return the native memory plan without saving or unloading anything. An applied change affects all users of this model. The server persists overrides by exact model ID.
+- POST `/v1/raptor/chat/estimate` accepts a native text chat request without tools. It counts the template, special tokens and messages without loading weights. The response includes tokens, context, loaded, budget, effort, always and sampling. Only the main listener exposes these administration routes.
 - Both native OpenAI chat and raw completions accept `"protect_context":true`. After native loading and media expansion, a full prompt returns HTTP 400. Otherwise the total reply cap is reduced to available space. The engine preserves its prior overflow behavior by default for existing clients. Protected reasoning budgets use at most three quarters of the available output, with additional space reserved for multi-token transitions where possible. The cap cannot guarantee a final answer. A non-native server determines its own behavior.
 - Effort values are off, low, medium, high and xhigh. Omit effort for the template default. A positive `reasoning_max_tokens` is a cumulative allowance for supported native reasoning blocks. Use `max_tokens` or `max_completion_tokens` for the total. Raw API clients must request their own limits.
 

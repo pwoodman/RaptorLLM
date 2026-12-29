@@ -7,9 +7,9 @@
       "decision": "integrated",
       "reason": "Included all 18 lifecycle inputs: model components, idle settings, multi-model admission and desktop switch choices.",
       "evidence": [
-        "crates/ocak-server/src/state/admission.rs",
-        "crates/ocak-cli/src/desktop/switch.rs",
-        "crates/ocak-cli/src/desktop/library.rs"
+        "crates/raptor-server/src/state/admission.rs",
+        "crates/raptor-app/src/desktop/switch.rs",
+        "crates/raptor-app/src/desktop/library.rs"
       ]
     },
     "codex/agent-guidance": {
@@ -28,7 +28,7 @@
       "evidence": [
         "docs/EXPERT-REPLAY.md",
         "scripts/expert_replay.py",
-        "crates/ocak-engine/src/draft_gate.rs"
+        "crates/raptor-engine/src/draft_gate.rs"
       ]
     },
     "codex/feature-map": {
@@ -49,7 +49,7 @@
         "docs/KERNEL-TRIALS.md",
         "docs/KERNEL-TRIALS-RX9060XT.csv",
         "experiments/cubecl/Cargo.toml",
-        "crates/ocak-vk/shaders/qmv_q8.comp"
+        "crates/raptor-vk/shaders/qmv_q8.comp"
       ]
     },
     "codex/model-workflow-ui": {
@@ -58,8 +58,8 @@
       "decision": "superseded",
       "reason": "The native sidebar, download-to-chat handoff and Drive controls replace the legacy browser changes.",
       "evidence": [
-        "crates/ocak-cli/src/desktop/ui.rs",
-        "crates/ocak-cli/src/desktop/library.rs",
+        "crates/raptor-app/src/desktop/ui.rs",
+        "crates/raptor-app/src/desktop/library.rs",
         "ci/smoke_windows.py"
       ]
     },
@@ -69,7 +69,7 @@
       "decision": "integrated",
       "reason": "Native window, CLI, standalone API, updater, packaging and regression tests.",
       "evidence": [
-        "crates/ocak-cli/src/desktop/main.rs",
+        "crates/raptor-app/src/desktop/main.rs",
         "crates/raptor-package/src/main.rs",
         "ci/smoke_windows.py"
       ]
@@ -81,8 +81,8 @@
       "reason": "Ported the branding, navigation and performance UI to egui. Retired the browser implementation.",
       "evidence": [
         "packaging/RaptorLLM.ico",
-        "crates/ocak-cli/src/desktop/ui.rs",
-        "crates/ocak-cli/src/desktop/runs.rs"
+        "crates/raptor-app/src/desktop/ui.rs",
+        "crates/raptor-app/src/desktop/runs.rs"
       ]
     },
     "origin/codex/windows-gpu-ux-speed-review": {
@@ -97,7 +97,7 @@
       "decision": "superseded",
       "reason": "Reviewed 180 legacy paths. The current engine, pack catalog and history implementation already cover that work.",
       "evidence": [
-        "crates/ocak-server/src/telemetry/journal.rs",
+        "crates/raptor-server/src/telemetry/journal.rs",
         "drive/catalog.json"
       ]
     },
@@ -106,9 +106,9 @@
       "decision": "integrated",
       "reason": "Verified single-token recycling, lookup search, native trace comparison and benchmark history.",
       "evidence": [
-        "crates/ocak-engine/src/lookup.rs",
+        "crates/raptor-engine/src/lookup.rs",
         "docs/DECODE-EXPERIMENTS.md",
-        "crates/ocak-cli/src/desktop/runs.rs"
+        "crates/raptor-app/src/desktop/runs.rs"
       ]
     },
     "origin/codex/decode-roadmap": {
@@ -116,9 +116,9 @@
       "decision": "integrated",
       "reason": "Verified single-token recycling, lookup search, native trace comparison and benchmark history.",
       "evidence": [
-        "crates/ocak-engine/src/lookup.rs",
+        "crates/raptor-engine/src/lookup.rs",
         "docs/DECODE-EXPERIMENTS.md",
-        "crates/ocak-cli/src/desktop/runs.rs"
+        "crates/raptor-app/src/desktop/runs.rs"
       ]
     },
     "codex/integrate-recovered": {

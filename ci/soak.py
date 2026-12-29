@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Server soak test: sustained mixed load against a running ocakd, watching for errors, wrong answers, hangs, leaks.
+"""Server soak test: sustained mixed load against a running raptor-server, watching for errors, wrong answers, hangs, leaks.
 
-    ci/soak.sh [hours]          starts ocakd on port 18110 and runs this (see ci/soak.sh)
-    ci/soak.py --url http://127.0.0.1:8090 --hours 8 --pid <ocakd pid>
+    ci/soak.sh [hours]          starts raptor-server on port 18110 and runs this (see ci/soak.sh)
+    ci/soak.py --url http://127.0.0.1:8090 --hours 8 --pid <raptor-server pid>
 
 What it does (standard library only):
   * N worker threads pick scenarios at random for the whole run: short and long chats (streaming and not), images,
@@ -18,11 +18,11 @@ import argparse, base64, json, os, random, struct, sys, threading, time, urllib.
 
 HOME = os.path.expanduser("~")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIX = os.path.join(ROOT, "crates/ocak-server/tests/fixtures/pdf")
+FIX = os.path.join(ROOT, "crates/raptor-server/tests/fixtures/pdf")
 JFK = os.path.join(HOME, "whisper.cpp/samples/jfk.wav")
 
-TEXT_A = "gemma-3-1b-it-Q4_K_M"
-TEXT_B = "Qwen3.5-4B-Q4_K_M"
+TEXT_A = os.environ.get("RAPTOR_SOAK_MODEL_ID")
+TEXT_B = TEXT_A
 MULTI = "gemma-4-E4B-it-Q4_K_M"
 ASR = "Qwen3-ASR-1.7B"
 
@@ -192,22 +192,22 @@ def build_scenarios(c):
 
     def attachments():
         blob = os.urandom(random.randrange(1000, 200000)).hex().encode()
-        d = c.json("PUT", "/v1/ocak/attachments", raw=blob, headers={"Content-Type": "text/plain"})
-        with c.req("GET", "/v1/ocak/attachments/" + d["id"]) as r:
+        d = c.json("PUT", "/v1/raptor/attachments", raw=blob, headers={"Content-Type": "text/plain"})
+        with c.req("GET", "/v1/raptor/attachments/" + d["id"]) as r:
             if r.read() != blob:
                 raise Check("attachment came back different")
-        c.json("DELETE", "/v1/ocak/attachments/" + d["id"])
+        c.json("DELETE", "/v1/raptor/attachments/" + d["id"])
 
     def estimate():
-        d = c.json("POST", "/v1/ocak/documents/estimate",
+        d = c.json("POST", "/v1/raptor/documents/estimate",
                    {"model": MULTI, "filename": "n.pdf", "file_data": data_url("application/pdf", pdf_note)})
         if not d.get("tokens"):
             raise Check(f"estimate without tokens: {d}")
 
     def admin():
         c.json("GET", "/v1/models")
-        c.json("GET", "/v1/ocak/status")
-        c.json("GET", "/v1/ocak/hf/downloads")
+        c.json("GET", "/v1/raptor/status")
+        c.json("GET", "/v1/raptor/hf/downloads")
         with c.req("GET", "/metrics") as r:
             r.read()
 
@@ -318,7 +318,7 @@ def slope_per_hour(points):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8090")
-    ap.add_argument("--pid", type=int, help="ocakd pid, for memory / fd / thread sampling")
+    ap.add_argument("--pid", type=int, help="raptor-server pid, for memory / fd / thread sampling")
     ap.add_argument("--hours", type=float, default=1.0)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=420.0, help="per request, seconds (model swaps queue behind each other)")
@@ -328,6 +328,10 @@ def main():
     ap.add_argument("--only", help="comma-separated scenario names to run (default: all)")
     ap.add_argument("--json", help="write the summary here")
     a = ap.parse_args()
+    approved_ids = {"Muse-Glimmer-1.5-30B-UD-IQ3_XXS", "Qwen4-35B-A3B-UD-Q3_K_XL"}
+    safe_scenarios = {"chat-gemma3-1b", "chat-qwen35-4b", "stream-gemma3-1b", "cancel-stream", "attachments", "admin"}
+    if TEXT_A not in approved_ids or not a.only or not set(a.only.split(",")) <= safe_scenarios:
+        sys.exit("Use ci/soak.sh with an explicitly approved model and isolated server")
     random.seed(a.seed)
     c = Client(a.url, a.timeout)
     st = Stats()

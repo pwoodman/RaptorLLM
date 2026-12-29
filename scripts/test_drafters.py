@@ -10,6 +10,21 @@ from . import drafters as d
 
 
 class DrafterTests(unittest.TestCase):
+    def test_v1_and_v2_pack_validation(self):
+        target = dict(arch="fixture", moe=False, vocab=32, fingerprint="a" * 64)
+        v1 = dict(version=1, target=target, rules=[([1, 2, 3], [4])])
+        v2 = dict(version=2, target=target, rules=[([1, 2], [3, 4])], profiles=[11], caps=[1, 2, 3, 5])
+        for pack in (v1, v2):
+            d.validate_pack(pack, 100)
+        d.validate_pack(dict(v2, template_sha256="b" * 64), 100)
+        for value in ("Z" * 64, "bad", 123):
+            with self.assertRaises(ValueError):
+                d.validate_pack(dict(v2, template_sha256=value), 100)
+        for change in (dict(profiles=[]), dict(profiles=[99]), dict(caps=[1, 2, 3, 6]),
+                       dict(rules=[([1, 2], [32])]), dict(version=3)):
+            with self.assertRaises(ValueError):
+                d.validate_pack(dict(v2, **change), 100)
+
     def test_version_order_and_paths(self):
         self.assertGreater(d.version("1.12.0"), d.version("1.9.1"))
         for bad in ("1", "2.3.a", "01.2.3", "../1.2.3"):

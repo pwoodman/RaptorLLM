@@ -32,7 +32,7 @@ try {
     } else {
         $extra = @()
         if ($Examples) { $extra = @($Examples) }
-        cargo run --locked --release -p ocak-engine --example raptor_pack -- $Model $file @extra
+        cargo run --locked --release -p raptor-engine --example raptor_pack -- $Model $file @extra
         if ($LASTEXITCODE) { throw 'Pack build failed.' }
     }
     $hash = (Get-FileHash -LiteralPath $file).Hash

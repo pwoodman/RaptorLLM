@@ -1,7 +1,7 @@
 # SWA KV pool (Gemma 3 / Gemma 4)
 
 Status: implemented on Vulkan and HIP (Gemma 3 4B, Gemma 4 12B verified at 31k tokens on both). Decisions: sliding-window prefix reuse via retained ring leases with a
-recompute fallback; Vulkan first, default on, `OCAK_SWA_POOL=0` as the escape hatch; HIP follows with the
+recompute fallback; Vulkan first, default on, `RAPTOR_SWA_POOL=0` as the escape hatch; HIP follows with the
 same plumbing.
 
 Amendment (found while implementing): the original "recompute the window tail" fallback is not exact, see
@@ -61,7 +61,7 @@ read. Gemma 4 12B costs about 193 KB/token (about 184 KB of it SWA) and is cappe
 
 ## Verification
 
-- Needle-in-a-haystack at 32k+ against the old layout (`OCAK_SWA_POOL=0`), text identical.
+- Needle-in-a-haystack at 32k+ against the old layout (`RAPTOR_SWA_POOL=0`), text identical.
 - Prefix hit tests: multi-turn continuation (adopted lease), shared system prompt (fallback), partial overlap.
 - Multi-slot through the server, speculative verify / rollback near the ring margin.
 - Vulkan first (Gemma 3 4B, Gemma 4 12B), then HIP.

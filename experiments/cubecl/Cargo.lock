@@ -2772,7 +2772,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-gguf"
+name = "raptor-gguf"
 version = "0.19.0"
 dependencies = [
  "half",
@@ -2784,13 +2784,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-vk"
+name = "raptor-vk"
 version = "0.19.0"
 dependencies = [
  "ash",
  "bytemuck",
  "half",
- "ocak-gguf",
+ "raptor-gguf",
  "thiserror 2.0.27",
 ]
 
@@ -3238,7 +3238,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "cubecl",
- "ocak-vk",
+ "raptor-vk",
 ]
 
 [[package]]

@@ -74,7 +74,7 @@ def main():
     args = parser.parse_args()
     results = {"exe_sha256": hashlib.sha256(args.exe.read_bytes()).hexdigest()}
     env = {k: v for k, v in os.environ.items()
-           if k.upper() == "OCAK_GPU" or not k.upper().startswith(("OCAK_", "RAPTOR_"))}
+           if k.upper() == "RAPTOR_GPU" or not k.upper().startswith(("RAPTOR_", "RAPTOR_"))}
     with reservation(), tempfile.TemporaryDirectory() as td, args.out.open("x", encoding="utf8") as out:
         prompts = Path(td) / "prompts.json"
         try:

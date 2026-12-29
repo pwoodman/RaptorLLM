@@ -2830,10 +2830,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-cli"
+name = "raptor-app"
 version = "0.19.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "axum",
  "base64 0.22.1",
  "clap",
@@ -2842,14 +2843,15 @@ dependencies = [
  "hyper",
  "hyper-util",
  "if-addrs",
+ "image",
  "libc",
- "ocak-engine",
- "ocak-federation",
- "ocak-gguf",
- "ocak-server",
- "ocak-sysfs",
- "ocak-tok",
- "ocak-vk",
+ "raptor-engine",
+ "raptor-federation",
+ "raptor-gguf",
+ "raptor-server",
+ "raptor-sysfs",
+ "raptor-tok",
+ "raptor-vk",
  "rand",
  "rfd",
  "russh",
@@ -2868,28 +2870,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-cpu"
+name = "raptor-cpu"
 version = "0.19.0"
 dependencies = [
  "half",
- "ocak-gguf",
+ "raptor-gguf",
  "rayon",
 ]
 
 [[package]]
-name = "ocak-engine"
+name = "raptor-engine"
 version = "0.19.0"
 dependencies = [
  "bytemuck",
  "half",
  "libc",
- "ocak-cpu",
- "ocak-gguf",
- "ocak-hip",
- "ocak-kv",
- "ocak-sysfs",
- "ocak-tok",
- "ocak-vk",
+ "raptor-cpu",
+ "raptor-gguf",
+ "raptor-hip",
+ "raptor-kv",
+ "raptor-sysfs",
+ "raptor-tok",
+ "raptor-vk",
  "opus-decoder",
  "rayon",
  "serde",
@@ -2901,11 +2903,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-federation"
+name = "raptor-federation"
 version = "0.19.0"
 dependencies = [
  "libloading",
- "ocak-gguf",
+ "raptor-gguf",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2914,7 +2916,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-gguf"
+name = "raptor-gguf"
 version = "0.19.0"
 dependencies = [
  "half",
@@ -2926,21 +2928,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-hip"
+name = "raptor-hip"
 version = "0.19.0"
 dependencies = [
  "bytemuck",
  "half",
  "libloading",
- "ocak-cpu",
- "ocak-gguf",
+ "raptor-cpu",
+ "raptor-gguf",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "ocak-kv"
+name = "raptor-kv"
 version = "0.19.0"
 dependencies = [
  "rustc-hash 2.1.3",
@@ -2948,7 +2950,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-server"
+name = "raptor-server"
 version = "0.19.0"
 dependencies = [
  "axum",
@@ -2962,15 +2964,16 @@ dependencies = [
  "libc",
  "libloading",
  "lopdf",
- "ocak-engine",
- "ocak-federation",
- "ocak-gguf",
- "ocak-sysfs",
- "ocak-tok",
+ "raptor-engine",
+ "raptor-federation",
+ "raptor-gguf",
+ "raptor-sysfs",
+ "raptor-tok",
  "pdf-extract",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tower",
@@ -2983,19 +2986,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-sysfs"
+name = "raptor-sysfs"
 version = "0.19.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "ocak-tok"
+name = "raptor-tok"
 version = "0.19.0"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
- "ocak-gguf",
+ "raptor-gguf",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -3006,14 +3009,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "ocak-vk"
+name = "raptor-vk"
 version = "0.19.0"
 dependencies = [
  "ash",
  "bytemuck",
  "half",
- "ocak-cpu",
- "ocak-gguf",
+ "raptor-cpu",
+ "raptor-gguf",
  "thiserror 2.0.21",
 ]
 

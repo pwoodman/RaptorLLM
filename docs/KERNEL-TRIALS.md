@@ -20,12 +20,12 @@ Exit code 2 with a completed profile means no winner. Check the individual logs 
 
 | Trial | Candidate environment | What changes |
 | --- | --- | --- |
-| `vk-verify-q4k` | `OCAK_VK_VERIFY=q4k` | A 16-byte aligned Q4_K projection decodes each weight block once for two through four activations. |
-| `vk-verify` | `OCAK_VK_VERIFY=1` | Also specializes IQ3_S using its existing signed lookup grid. |
-| `vk-rank` | `OCAK_VK_RANK_CACHE=1` | The expert cache ranks untouched slots in parallel by age and slot index. Duplicate misses share one fill. |
-| `vk-rank-depth-1` | `OCAK_VK_RANK_CACHE=1`, `OCAK_MTP_DRAFTS=1` | Also requests one native draft in place of the default maximum of two. Compare placement and cache capacity when interpreting this setting. |
-| `vk-dot` | `OCAK_VK_COOP=0` | Tests the existing integer dot path against the normal cooperative matrix selection. |
-| `single-off` | `OCAK_VK_SINGLE=0` | Tests generic single-token dispatch. |
+| `vk-verify-q4k` | `RAPTOR_VK_VERIFY=q4k` | A 16-byte aligned Q4_K projection decodes each weight block once for two through four activations. |
+| `vk-verify` | `RAPTOR_VK_VERIFY=1` | Also specializes IQ3_S using its existing signed lookup grid. |
+| `vk-rank` | `RAPTOR_VK_RANK_CACHE=1` | The expert cache ranks untouched slots in parallel by age and slot index. Duplicate misses share one fill. |
+| `vk-rank-depth-1` | `RAPTOR_VK_RANK_CACHE=1`, `RAPTOR_MTP_DRAFTS=1` | Also requests one native draft in place of the default maximum of two. Compare placement and cache capacity when interpreting this setting. |
+| `vk-dot` | `RAPTOR_VK_COOP=0` | Tests the existing integer dot path against the normal cooperative matrix selection. |
+| `single-off` | `RAPTOR_VK_SINGLE=0` | Tests generic single-token dispatch. |
 
 The dense verifier already reuses weights in the ordinary small-batch path. The new variants specialize the unpacking and accumulator count. Short verification batches can be rare when a prompt has little overlap with the answer. The cache trial preserves the same hits, evictions and bytes copied for a fixed request stream. It targets synchronization cost and can lose when there are few misses or many slots.
 
@@ -34,11 +34,11 @@ The dense verifier already reuses weights in the ordinary small-batch path. The 
 Run one GPU process at a time with glslangValidator on PATH. The two ignored benchmarks below use generated inputs only.
 
 ```powershell
-cargo test --locked --release -p ocak-vk --lib -- --test-threads=1
-$env:OCAK_VK_RANK_CACHE = "1"
-cargo test --locked --release -p ocak-vk --lib -- moe_expert_cache_matches_lru_model --test-threads=1
-Remove-Item Env:OCAK_VK_RANK_CACHE
-cargo test --locked --release -p ocak-vk --lib -- --ignored --nocapture --test-threads=1 vk_verify_reuse_bench vk_coop_prefill_bench
+cargo test --locked --release -p raptor-vk --lib -- --test-threads=1
+$env:RAPTOR_VK_RANK_CACHE = "1"
+cargo test --locked --release -p raptor-vk --lib -- moe_expert_cache_matches_lru_model --test-threads=1
+Remove-Item Env:RAPTOR_VK_RANK_CACHE
+cargo test --locked --release -p raptor-vk --lib -- --ignored --nocapture --test-threads=1 vk_verify_reuse_bench vk_coop_prefill_bench
 cargo run --locked --release --manifest-path experiments/cubecl/Cargo.toml --target-dir target/cubecl
 ```
 

@@ -16,13 +16,13 @@ Before a release, follow the [release checklist](RELEASE.md) to review every dev
   build; it is loaded at run time. Tested on `gfx1031` (RX 6700 XT).
 - *Optional* — parity oracle and llama.cpp bridge: a llama.cpp build in `$LLAMA_CPP_DIR`
   (default `~/llama.cpp`, needs `include/llama.h` and `build/bin/libllama.so`). Without it,
-  `ocak parity-test` reports the oracle as unavailable and nothing else changes.
+  `raptor parity-test` reports the oracle as unavailable and nothing else changes.
 
 ```bash
-cargo build --locked --release -p ocak-cli -p raptor-package
+cargo build --locked --release -p raptor-app -p raptor-package
 ```
 
-## Where things are in `ocak-engine`
+## Where things are in `raptor-engine`
 
 The engine and the two generic GPU executors are split by topic; the main file has the structs and the public interface.
 
@@ -45,60 +45,79 @@ in `~/models` and skip when a model is missing.
 
 ## Before pushing GPU-related changes
 
-There is no GPU CI: changes to kernels, executors, the engine or speculative decoding are checked
-locally with
+There is no GPU CI. After separate approval and with exclusive GPU access, the isolated
+synthetic checks for kernels and the engine can be run with:
 
 ```bash
-ci/gpu_check.sh            # build, all tests, count-test and MTP losslessness on Vulkan and HIP
-ci/gpu_check.sh --bench    # also benchmark every model against ci/bench-baseline*.md
+ci/gpu_check.sh --synthetic  # also the no-argument default
 ```
+
+This checks for a selectable Vulkan device and runs the workspace and KV-layout tests
+serially in an isolated home. It does not establish HIP, real-model, MTP, desktop or
+benchmark coverage. The nightly wrapper selects `--synthetic` when given no arguments.
+For separately approved real-model checks, supply exact paths explicitly:
+
+```bash
+ci/gpu_check.sh --model /path/to/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf --backend vk
+ci/gpu_check.sh --model /path/to/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf --shard2 /path/to/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf --backend hip
+ci/mtp_lossless.sh /path/to/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf /path/to/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf vk
+LLAMA_BENCH=/path/to/llama-bench ci/compare_llamacpp.sh /path/to/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf -
+ci/soak.sh /path/to/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf - 1 /path/to/existing-log-directory
+```
+
+Qwen shards must be in the same directory. Helpers validate names and sizes from
+`AGENTS.md`, copy the explicitly supplied regular files into a private temporary model
+directory and never discover default weights. Final-component symlinks, including
+Hugging Face cache symlinks, are rejected; supply regular files instead. The temporary
+filesystem needs space for the complete model plus 1 GiB and must support safe no-follow
+opens. Do not modify the source files while staging. The optional counting test fails on a
+skipped model or HIP fallback. MTP
+checks require a functioning embedded Qwen head and actual draft activity. The
+comparison and soak require prebuilt release binaries; the soak now runs only
+text, attachment and admin scenarios with a single model. These helpers do not
+establish desktop or multimodal coverage. The old `--bench` baseline mode remains
+unavailable because its historical baselines do not cover the approved models.
 
 After changing the KV layout, attention or `kv_write` shaders, run the Vulkan kernel tests in a separate process for each layout.
 
 ```bash
-cargo test --release -p ocak-vk                                             # default Q4
-OCAK_KV_QUANT=k8v4 cargo test --release -p ocak-vk                          # K 8-bit, V 4-bit
-OCAK_KV_QUANT=q8 cargo test --release -p ocak-vk                            # Q8 reference
+cargo test --release -p raptor-vk                                             # default Q4
+RAPTOR_KV_QUANT=k8v4 cargo test --release -p raptor-vk                          # K 8-bit, V 4-bit
+RAPTOR_KV_QUANT=q8 cargo test --release -p raptor-vk                            # Q8 reference
 for mode in q4 hq4 hk8v4 tq3 tq3v2 hk4v2 tq4nc hq8 fib3 f16; do
-    OCAK_KV_QUANT=$mode cargo test --release -p ocak-vk
-    OCAK_KV_QUANT=$mode cargo test --release -p ocak-engine packed_kv_disk_rows
+    RAPTOR_KV_QUANT=$mode cargo test --release -p raptor-vk
+    RAPTOR_KV_QUANT=$mode cargo test --release -p raptor-engine packed_kv_disk_rows
 done
 ```
 
-The HIP layouts have their own test (`cargo test --release -p ocak-hip hip_kv_layout`, which covers Q8, K8+V4 and Q4 in one run: kv_write bytes against the Vulkan layout, then decode, split-K, prefill and multi-slot attention).
+The HIP layouts have their own test (`cargo test --release -p raptor-hip hip_kv_layout`, which covers Q8, K8+V4 and Q4 in one run: kv_write bytes against the Vulkan layout, then decode, split-K, prefill and multi-slot attention).
 
-`ocak kv-probe [--backend vk|hip] --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two
-KV variants (or any numerics change) can be compared by cosine and KL; `OCAK_PARITY_CTX` enlarges the parity test's context.
+`raptor kv-probe [--backend vk|hip] --model M --prompt-file F --out X.bin` dumps the logits after prefilling 25 / 50 / 75 / 100% of a text, so two
+KV variants (or any numerics change) can be compared by cosine and KL; `RAPTOR_PARITY_CTX` enlarges the parity test's context.
 
-`ocak depth-probe --model M --prompt-file F --out X.json --depths 1000,16000,60000` records the predictions at several
+`raptor depth-probe --model M --prompt-file F --out X.json --depths 1000,16000,60000` records the predictions at several
 context lengths of one long text. `scripts/depth_compare.py ref URL X.json R.json` asks a running llama-server for the
 same positions, and `scripts/depth_compare.py cmp R.json X.json` prints KL, top-1 agreement and the loss on the real next
 token per depth. Run it for every new architecture: an error in the RoPE scaling or the sliding window barely shows on a
 short prompt and ruins a long one. Compare a difference with what a harmless change (another batch size or expert
 placement) does to the same engine before calling it a bug.
 
-The models offered on a first start are the list in `crates/ocak-server/src/starter.rs`, best first; the picks come from
+The models offered on a first start are the list in `crates/raptor-server/src/starter.rs`, best first; the picks come from
 the real fit check on built-in copies of their headers. To add or replace one, run `scripts/starter_headers.py` on the
-tested file, add the entry, and run `OCAK_STARTER_MODELS=~/models cargo test -p ocak-server starter -- --nocapture`: it
+tested file, add the entry, and run `RAPTOR_STARTER_MODELS=~/models cargo test -p raptor-server starter -- --nocapture`: it
 compares the copies with the files and prints the picks for a range of PCs.
 
-Before a release (or after changing the server, model swapping or the multimodal paths), also soak the server:
-
-```bash
-ci/soak.sh 1                 # one hour of mixed load against its own ocakd (port 18110); ci/soak.sh 8 for overnight
-ci/soak.sh 0.1 --only image-gemma4,audio-chat-gemma4 --workers 2    # a subset
-```
-
-It runs several workers over chats (streaming or not), images, audio, documents (text and scanned PDFs), speech to text,
+The historical multi-model soak covered chats (streaming or not), images, audio, documents (text and scanned PDFs), speech to text,
 attachments, estimates, admin calls and clients that hang up mid-stream, across four models so the server swaps models
 constantly, and checks every answer for a keyword. It samples the server's memory, file descriptors, threads and VRAM and
 probes decode speed every few minutes. It fails on wrong answers, errors, a dead server, or memory / fd / thread growth
-or a decode slowdown over the run. It also logs GPU board power (sampled every 2 s) and reports average, peak and kWh at the end (GPU only, not CPU / RAM / fans). Logs go to `~/.local/state/ocak/soak-<date>.log`. (It found a race where a request
+or a decode slowdown over the run. It also logs GPU board power (sampled every 2 s) and reports average, peak and kWh at the end (GPU only, not CPU / RAM / fans). Logs go to `~/.local/state/raptor/soak-<date>.log`. (It found a race where a request
 was rendered with another model's chat template when a model swap came between loading and rendering.)
 
-The checks:
+The historical checks below describe the former workloads, not coverage supplied by
+the synthetic-only helper. Explicit-model count and MTP checks are available above:
 
-- **`ocak count-test`**: every native model must continue "Counting: 1, 2, …, N," correctly at
+- **`raptor count-test`**: every native model must continue "Counting: 1, 2, …, N," correctly at
   N = 20 and 120 (catches broken attention, RoPE and KV handling at longer contexts).
 - **`ci/mtp_lossless.sh vk|hip`**: greedy output must be identical with speculative decoding on
   and off. The decode and verify paths must stay bit-identical: same kernels, same reduction
@@ -111,14 +130,14 @@ The checks:
 
 For kernel changes, also compare greedy output against the previous build on a few models
 (numerics changes, e.g. a different summation order, may legitimately change the text; check it
-stays coherent and `count-test` passes), and run once with `OCAK_VK_VALIDATION=1` (Vulkan
+stays coherent and `count-test` passes), and run once with `RAPTOR_VK_VALIDATION=1` (Vulkan
 validation layer) after changing pipelines, push constants or synchronization.
 
 ## CI
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push on a GitHub-hosted machine:
 clippy with warnings as errors, a check without the GPU features, the CPU unit tests and the
-server's loopback tests (`cargo test -p ocak-server --lib loopback`).
+server's loopback tests (`cargo test -p raptor-server --lib loopback`).
 
 The clippy command used there:
 
@@ -127,9 +146,9 @@ cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments \
   -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 ```
 
-`cargo test -p ocak-vk --lib -- shader_limits` reads the compiled shaders and fails when one needs more shared memory
+`cargo test -p raptor-vk --lib -- shader_limits` reads the compiled shaders and fails when one needs more shared memory
 than 32 KB without being listed as having a smaller build (AMD allows 64 KB, NVIDIA 48 KB, and drivers do not report
-it). Run the GPU tests with `OCAK_NO_FDOT2=1 OCAK_VK_SHARED_MAX=49152` (or `32768`) to use the builds other GPUs get.
+it). Run the GPU tests with `RAPTOR_NO_FDOT2=1 RAPTOR_VK_SHARED_MAX=49152` (or `32768`) to use the builds other GPUs get.
 
 `.github/workflows/audit.yml` runs `cargo audit` when the dependencies change and every Monday. Release packages include
 `THIRD-PARTY-LICENSES.txt`, written by `raptor-notices`.
@@ -143,13 +162,13 @@ to compare release builds and record completed trials in a shared local history.
 [PERFORMANCE.md](PERFORMANCE.md) is the log of every optimization tried, with measurements, and
 describes the tools:
 
-- `OCAK_GPU_PROFILE=1` (or `=grid`) with `ocak run` / `ocak bench`: GPU time per kernel.
+- `RAPTOR_GPU_PROFILE=1` (or `=grid`) with `raptor run` / `raptor bench`: GPU time per kernel.
   Profiling serializes dispatches, so it understates gains that come from kernels overlapping;
   confirm with alternating wall-clock runs of the old and new build.
 - `GGML_VK_PERF_LOGGER=1 llama-bench -p 512 -n 0` for llama.cpp's per-operation times on the
   same card.
-- `cargo test --release -p ocak-vk vk_qmm_tiled_bench -- --ignored --nocapture` (matmul
-  micro-benchmark; `OCAK_BENCH_SHAPE=k,m,batch`, `OCAK_BENCH_TYPES=Q4K,Q6K`).
+- `cargo test --release -p raptor-vk vk_qmm_tiled_bench -- --ignored --nocapture` (matmul
+  micro-benchmark; `RAPTOR_BENCH_SHAPE=k,m,batch`, `RAPTOR_BENCH_TYPES=Q4K,Q6K`).
 - `MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaders,shaderstats` for register use and ISA.
 
 Add a line to PERFORMANCE.md for every experiment, including the ones that did not work.
@@ -157,12 +176,12 @@ Add a line to PERFORMANCE.md for every experiment, including the ones that did n
 ## Comparing tokenization with llama.cpp
 
 ```bash
-OCAK_TOK_MODEL=~/models/Qwen3.5-4B-Q4_K_M.gguf OCAK_TOK_TEXT="नमस्ते दुनिया" \
-  cargo test --release -p ocak-tok print_ids -- --ignored --nocapture
+RAPTOR_TOK_MODEL=~/models/Qwen3.5-4B-Q4_K_M.gguf RAPTOR_TOK_TEXT="नमस्ते दुनिया" \
+  cargo test --release -p raptor-tok print_ids -- --ignored --nocapture
 ~/llama.cpp/build/bin/llama-tokenize -m ~/models/Qwen3.5-4B-Q4_K_M.gguf -p "नमस्ते दुनिया" --ids --no-bos --log-disable
 ```
 
-- **`OCAK_HIP_PROFILE=1`**: per-kernel wall time on the HIP backend (synchronizes after every launch, so it slows the run; the top kernels are printed at exit). The Vulkan equivalent is `OCAK_GPU_PROFILE=1`.
+- **`RAPTOR_HIP_PROFILE=1`**: per-kernel wall time on the HIP backend (synchronizes after every launch, so it slows the run; the top kernels are printed at exit). The Vulkan equivalent is `RAPTOR_GPU_PROFILE=1`.
 
 ## Nightly GPU check
 
@@ -171,17 +190,17 @@ There is no GPU CI runner, so regressions in kernels, executors and MTP are caug
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp packaging/systemd/ocak-gpu-check.{service,timer} ~/.config/systemd/user/
+cp packaging/systemd/raptor-gpu-check.{service,timer} ~/.config/systemd/user/
 # edit the checkout path in the .service, and OnCalendar in the .timer (default 04:30)
 systemctl --user daemon-reload
-systemctl --user enable --now ocak-gpu-check.timer
-systemctl --user list-timers ocak-gpu-check.timer      # next run
-journalctl --user -u ocak-gpu-check.service            # last run
+systemctl --user enable --now raptor-gpu-check.timer
+systemctl --user list-timers raptor-gpu-check.timer      # next run
+journalctl --user -u raptor-gpu-check.service            # last run
 ```
 
-`ci/nightly_gpu_check.sh` skips the night (logged in `~/.local/state/ocak/nightly.log`) when the GPU is
-more than 10% busy, more than 3000 MiB of VRAM is in use (`OCAK_NIGHTLY_MAX_VRAM_MB`), or an `ocak` /
-llama process is running; otherwise it writes the full log to `~/.local/state/ocak/gpu-check-DATE.log` and
+`ci/nightly_gpu_check.sh` skips the night (logged in `~/.local/state/raptor/nightly.log`) when the GPU is
+more than 10% busy, more than 3000 MiB of VRAM is in use (`RAPTOR_NIGHTLY_MAX_VRAM_MB`), or an `raptor` /
+llama process is running; otherwise it writes the full log to `~/.local/state/raptor/gpu-check-DATE.log` and
 sends a desktop notification on failure. Missed runs are not caught up after boot (`Persistent=false`),
 because that is when the machine is in use.
 
@@ -192,7 +211,7 @@ Decided against, or not possible here, with the reason:
 - **Xing / Inkling concurrent requests**: separate MoE executors that keep no exportable recurrent state;
   batching them is a per-executor rewrite, and with experts partly in host memory a batch gains little.
 - **HIP Q8 KV for head sizes that are not a multiple of 32**: the HIP Q8 KV layout is opt-in
-  (`OCAK_HIP_Q8_KV`) and falls back to FP16 for such heads (checked at load). Supporting them means a
+  (`RAPTOR_HIP_Q8_KV`) and falls back to FP16 for such heads (checked at load). Supporting them means a
   padded per-head layout in every writer and reader kernel, for models that are rare.
 - **Vulkan `Recorder` buffer lifetimes**: a recording is consumed by `finish_and_wait` in the scope that
   owns its buffers. Making the compiler prove it (`&'a Buffer` on every op) was tried: it only fails on
@@ -222,7 +241,7 @@ Decided against, or not possible here, with the reason:
   built-in parser; MP3 / FLAC / Ogg Vorbis / AAC-LC / ALAC (MP4, raw ADTS) / WebM through `symphonia` and Opus (Ogg,
   WebM) through the pure-Rust `opus-decoder` on symphonia's packets, honouring the OpusHead pre-skip
   (`audio::decode::decode_audio_mono_16k`; checked against ffmpeg's libopus decode: 78 dB SNR, SILK bit-exact, and against
-  ffmpeg's AAC / Vorbis decodes at 44 dB; fixtures in `crates/ocak-engine/tests/fixtures/audio`). Known limits: MP4
+  ffmpeg's AAC / Vorbis decodes at 44 dB; fixtures in `crates/raptor-engine/tests/fixtures/audio`). Known limits: MP4
   edit lists are not applied (M4A keeps its ~23 ms encoder delay), HE-AAC with implicit (in-band) SBR decodes at the
   core rate without a warning, and `opus-decoder` panics in debug builds on some 60 ms CELT frames (an overflowing
   shift in the collapse mask; harmless in release, and caught either way). The Qwen3-ASR
@@ -230,20 +249,20 @@ Decided against, or not possible here, with the reason:
 - **Whisper (`whisper`)**: `audio/whisper.rs` (CPU decoder, Vulkan decoder, windows and timestamp rules after OpenAI's code)
   and `audio/encoder.rs` (the encoder, CPU and Vulkan, shared with Qwen3-ASR). Same text as whisper.cpp on short clips; on 20
   minutes of an audiobook 96% of the book's words with no gaps. GPU against CPU: `audio::whisper::tests::gpu_matches_cpu` with
-  `OCAK_TEST_WHISPER_MODEL`. Not done: translation to English, word timestamps, the text of the last window as context,
+  `RAPTOR_TEST_WHISPER_MODEL`. Not done: translation to English, word timestamps, the text of the last window as context,
   and whisper.cpp's own `ggml-*.bin` files.
 - **Parakeet (`parakeet`)**: `audio/parakeet.rs` (LSTM predictor, joint network and greedy TDT decoding, always on the CPU) and
   `audio/conformer.rs` (mel frames, strided convolutions and conformer blocks, CPU and Vulkan: `conv2d_s2.comp`,
   `attention_rel.comp`, `conformer_conv.comp`). Pieces of 30 s cut in pauses: 20 to 60 s give the same accuracy, 120 s skipped
-  words. GPU against CPU: `audio::parakeet::tests::gpu_matches_cpu` with `OCAK_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested. 
+  words. GPU against CPU: `audio::parakeet::tests::gpu_matches_cpu` with `RAPTOR_TEST_PARAKEET_MODEL`. Only v3 Q8_0 was tested.
 - **Cohere Transcribe (`cohere_v2`)**: `audio/cohere.rs` (decoder with cross attention, CPU and Vulkan) on the same
   `audio/conformer.rs` (`attention_rel.comp` without REL, `qk_norm_rope.comp`, `attention_one.comp` with WIDE). Sentence times
   come from a forced alignment with the CTC head; transcribe.cpp's port was the reference for the prompt and the layers.
-  GPU against CPU: `audio::cohere::tests::gpu_matches_cpu` with `OCAK_TEST_COHERE_MODEL`. Not done: the "clean" transcript
+  GPU against CPU: `audio::cohere::tests::gpu_matches_cpu` with `RAPTOR_TEST_COHERE_MODEL`. Not done: the "clean" transcript
   style, word times and the 10 ms boundary head.
 - **Qwen3-MoE (`qwen3moe`)**: runs on Vulkan (decode, prefill, slots, prompt-lookup drafts) and the CPU executor;
   `--backend hip` loads it on Vulkan because the HIP graph executor has no routed-experts path. On a 12 GB card the
-  experts of the last N layers (N from free VRAM, `OCAK_N_CPU_MOE` overrides) stay in host-visible memory and are
+  experts of the last N layers (N from free VRAM, `RAPTOR_N_CPU_MOE` overrides) stay in host-visible memory and are
   read over PCIe by the small-batch matvecs; prefill (batches of 32+) DMA-copies a layer's experts into a VRAM
   staging buffer and runs the expert-grouped tiled matmuls. Qwen3-30B-A3B Q4_K_M with 24 of 48 layers host-resident:
   ~34 tok/s decode, ~480 tok/s prefill. Dense layers among the routed ones (`mlp_only_layers`) are rejected at load.
@@ -308,15 +327,15 @@ Decided against, or not possible here, with the reason:
   the state in registers, the `D` skip and `silu(z)` gate fused; head_dim <= 64, d_state <= 128), no-RoPE GQA on the
   paged KV kernels, `ReLU²` experts placed VRAM -> GTT -> CPU like NemoChonk. Nemotron 3 Nano 30B-A3B Q4_K_M against
   llama.cpp (oracle `parity-test`): logit cosine 0.997-0.9999 on four prompts for Vulkan and for the CPU (Vulkan vs CPU
-  0.9988-0.9997; the three disagree by about the same amount, also with `OCAK_QMV_INT8=0 OCAK_MMQ=0`), same top-1
+  0.9988-0.9997; the three disagree by about the same amount, also with `RAPTOR_QMV_INT8=0 RAPTOR_MMQ=0`), same top-1
   except one near-tie on the CPU (0.1 logit gap; Vulkan and llama.cpp agree there); count-test, counting to 1500
   (7.9k tokens) and a 5.4k-token needle pass; greedy text is identical with every expert placement (LRU slots on
   and off, 7 layers on the CPU) and across server requests (the recurrent state is reset per request). Chat renders the model's own
   template (`<think>\n` opened by the prompt, the system turn always present, tools declared in its XML layout) and
   tool calls use the Qwen4 dialect; that template needed `none is iterable` to be false, as in Python Jinja. No HIP
   path (`--backend hip` loads Vulkan), no MTP; slots on Vulkan (`seq_store.rs`); prefill submissions hold at most 8 layers
-  (`OCAK_NEMOTRON_PREFILL_SPLIT`), fewer when they would run long (`SubmitPacer`), chunk `OCAK_NEMOTRON_PB` (1024). Decode is bound by expert reads over PCIe, so VRAM
-  layers are demoted to GTT until each GTT layer has `OCAK_NEMOTRON_CACHE_SLOTS` (24) LRU slots: 7 VRAM + 16 GTT with
+  (`RAPTOR_NEMOTRON_PREFILL_SPLIT`), fewer when they would run long (`SubmitPacer`), chunk `RAPTOR_NEMOTRON_PB` (1024). Decode is bound by expert reads over PCIe, so VRAM
+  layers are demoted to GTT until each GTT layer has `RAPTOR_NEMOTRON_CACHE_SLOTS` (24) LRU slots: 7 VRAM + 16 GTT with
   30 slots decodes 51 tok/s on generated text against 42 with 10 + 13 and 7 slots, for ~10% of prefill. Dense
   `nemotron_h` is untested (no model here); Mamba2 shapes beyond the kernels (head_dim > 64 or d_state > 128)
   fall back to the CPU executor. Nemotron 3.5 Bolt 74B-A9B (NVIDIA's 24GB GGUF: NVFP4 `ssm_in` / `ssm_out` with
@@ -337,7 +356,7 @@ Decided against, or not possible here, with the reason:
   the Qwen3-MoE expert machinery on Vulkan and HIP (experts of the last N layers in host memory, grouped matmuls / expert caches):
   ~33 tok/s decode on Vulkan on the 12 GB card, same greedy text as llama.cpp up to near-ties; it needs Q5_1 (added to the
   CPU and Vulkan kernels) and runs on the CPU reference executor as well. 31B (18 GB dense) runs with the layers that do
-  not fit in free VRAM kept in host-visible memory (`ocak: weights exceed free VRAM`, generic for every dense
+  not fit in free VRAM kept in host-visible memory (`raptor: weights exceed free VRAM`, generic for every dense
   model): ~2.6 tok/s here, output identical to llama.cpp.
 - **Bienenelfe (`bienenelfe1`, added 2026-12-19)**: Aleph Alpha's Bienenelfe-Mini (12B, 384 experts of width 192,
   6 routed + 1 shared) runs on Vulkan and the CPU executor (HIP falls back to Vulkan: its router kernel stops at 256

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the predictions of `ocak depth-probe` runs with llama.cpp or with each other, by context depth.
+"""Compare the predictions of `raptor depth-probe` runs with llama.cpp or with each other, by context depth.
 
   depth_compare.py ref URL probe.json ref.json     ask a running llama-server for the same positions
   depth_compare.py cmp ref.json probe.json ...     per depth: mean loss on the real next token, KL and top-1 agreement

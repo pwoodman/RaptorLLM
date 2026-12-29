@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare an `ocak bench` Markdown table against a stored baseline.
+"""Compare an `raptor bench` Markdown table against a stored baseline.
 
 usage: bench_check.py BASELINE.md CURRENT.md [CURRENT2.md ...]
 

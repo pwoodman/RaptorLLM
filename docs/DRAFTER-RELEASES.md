@@ -4,7 +4,9 @@
 
 Engine tags use `v1.1.0` style names. Pack tags use `drafter-<model-id>-v<version>`. Each pack has its own release, history, test report and raw measurements. The Windows updater follows the latest engine release. The pack publisher always passes `--latest=false`. Compatible pack updates require no new engine build. A new runtime algorithm or format still needs engine support.
 
-For local target-generated training and held-out domain measurements, see [Train and evaluate a domain drafter](DRIVE-TRAINING.md). Keep experimental v2 packs separate from the v1 release catalog.
+The 2.0.0 product candidate also reports engine and bundled Drive runtime version 2.0.0 from `drive/version.txt`. Catalog entries with `min_engine` at or below 2.0.0 pass the version threshold; entries above it do not. This does not override the independent target, format or pack validation checks, and does not change pack versions or catalog requirements. Existing v1 packs remain supported subject to those checks. Verification of the 2.0.0 candidate is pending.
+
+For local target-generated training and held-out domain measurements, see [Train and evaluate a domain drafter](DRIVE-TRAINING.md). The tooling accepts v1 and v2 pack formats, while existing v1 releases remain valid. Do not add a v2 catalog entry until its exact pack and release measurements have been independently prepared and validated.
 
 ## One-command Windows preparation
 
@@ -23,7 +25,7 @@ Keep a stable lowercase model ID for one architecture and tokenizer fingerprint.
 ```powershell
 $folder = "drive/models/qwen4-35b-a3b/1.1.0"
 New-Item -ItemType Directory -Path $folder -ErrorAction Stop
-cargo run --locked --release -p ocak-engine --example raptor_pack -- $model "$folder/pack.raptor" $examples
+cargo run --locked --release -p raptor-engine --example raptor_pack -- $model "$folder/pack.raptor" $examples
 ```
 
 Copy the previous version's `details.json` into this folder and update its model display name, test date, tested engine version, minimum engine version and change notes. Use the first [Qwen record](../drive/models/qwen4-35b-a3b/1.0.0/details.json) as a template. The engine needs at least version 1.1.0 for independent downloads. Only include examples you can redistribute. Token tables can retain fragments of the training examples.

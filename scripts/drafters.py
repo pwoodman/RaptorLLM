@@ -75,6 +75,31 @@ def measure(rows, task):
                 proposed=sum(r["drive_proposed"] for r in runs if r["variant"] == "B"))
 
 
+def validate_pack(pack, size):
+    target = pack["target"]
+    fmt = pack["version"]
+    rules = pack["rules"]
+    require(type(fmt) is int and fmt in (1, 2)
+            and 0 < size <= 4 * 1024**2 and HEX.fullmatch(target["fingerprint"])
+            and type(target["vocab"]) is int and target["vocab"] > 0
+            and type(target["moe"]) is bool and 0 < len(rules) <= 24000, "Invalid pack")
+    profiles, caps = pack.get("profiles", []), pack.get("caps")
+    template = pack.get("template_sha256")
+    require(template is None or isinstance(template, str) and HEX.fullmatch(template), "Invalid template digest")
+    if fmt == 1:
+        require(not profiles and caps is None, "Invalid v1 profiles")
+    else:
+        require(len(profiles) == len(rules)
+                and all(type(p) is int and (0 <= p <= 4 or 11 <= p <= 19 or 21 <= p <= 22
+                        or 31 <= p <= 36 or 41 <= p <= 42) for p in profiles)
+                and isinstance(caps, list) and len(caps) == 4
+                and all(type(c) is int and 1 <= c <= 5 for c in caps), "Invalid v2 profiles or caps")
+    for prefix, suffix in rules:
+        minimum, maximum = ((5 if target["moe"] else 3), 8) if fmt == 1 else (2, 16)
+        require(minimum <= len(prefix) <= maximum and 1 <= len(suffix) <= 5
+                and all(type(t) is int and 0 <= t < target["vocab"] for t in prefix + suffix), "Invalid rule")
+
+
 def load(folder):
     slug, ver = folder.parent.name, folder.name
     require(re.fullmatch("[a-z0-9][a-z0-9-]{0,79}", slug), "Use a lowercase model ID")
@@ -90,11 +115,7 @@ def load(folder):
     digest = hashlib.sha256(data).hexdigest()
     pack = json.loads(data)
     target = pack["target"]
-    require(0 < len(data) <= 4 * 1024**2 and pack["version"] == 1
-            and HEX.fullmatch(target["fingerprint"]) and 0 < len(pack["rules"]) <= 24000, "Invalid pack")
-    for prefix, suffix in pack["rules"]:
-        require((5 if target["moe"] else 3) <= len(prefix) <= 8 and 1 <= len(suffix) <= 5
-                and all(type(t) is int and 0 <= t < target["vocab"] for t in prefix + suffix), "Invalid rule")
+    validate_pack(pack, len(data))
     report_text = (folder / "runs.jsonl").read_text(encoding="utf-8")
     header, *rows = map(json.loads, report_text.splitlines())
     require(header["pack_sha256"] == digest and HEX.fullmatch(header["cli_sha256"])

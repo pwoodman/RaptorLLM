@@ -17,7 +17,7 @@ else:
 class PlacementTest(unittest.TestCase):
     def test_calibration_excludes_concurrent_runs_and_overrides(self):
         def fake(cmd, env, **kwargs):
-            self.assertFalse(any(k.upper().startswith(("OCAK_", "RAPTOR_")) for k in env))
+            self.assertFalse(any(k.upper().startswith(("RAPTOR_", "RAPTOR_")) for k in env))
             with self.assertRaises(OSError), tune.bench_control.reservation():
                 self.fail("calibration released the GPU reservation early")
             if cmd[-1] == "hw":
@@ -28,7 +28,7 @@ class PlacementTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             args = ["tune", "--cli", __file__, "--model", __file__, "--gpu", "GPU",
                     "--out", str(Path(d) / "result.json")]
-            with (patch.object(sys, "argv", args), patch.dict(os.environ, OCAK_MTP_FROM="stale", RAPTOR_DRAFT="on"),
+            with (patch.object(sys, "argv", args), patch.dict(os.environ, RAPTOR_MTP_FROM="stale", RAPTOR_DRAFT="on"),
                   patch.object(tempfile, "gettempdir", return_value=d), patch.object(subprocess, "run", fake),
                   patch("sys.stdout")):
                 tune.main()
@@ -47,7 +47,7 @@ class PlacementTest(unittest.TestCase):
         plans = candidates(dict(partial, host_budget_mib=14500), balance=True)
         self.assertEqual(plans["balance"], {"RAPTOR_CACHE_BALANCE": "1"})
         self.assertNotIn("balance", candidates(dict(partial, cpu_layers=2), balance=True))
-        self.assertEqual(plans["more_cache"], {"OCAK_QWEN4_GTT_EXPERTS_MB": "7072"})
+        self.assertEqual(plans["more_cache"], {"RAPTOR_QWEN4_GTT_EXPERTS_MB": "7072"})
 
     def test_balance_needs_an_observed_placement_change(self):
         rows = [dict(work="code", policy=policy, cached=0, sha256="ok", input_tokens=10,

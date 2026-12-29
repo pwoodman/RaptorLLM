@@ -88,7 +88,7 @@ fn windows(platform: &str, build: &Path, licenses: &Path, version: &str) -> Resu
         zip.start_file(format!("RaptorLLM-{mode}.cmd"), SimpleFileOptions::default())?;
         write!(
             zip,
-            "@echo off\r\nsetlocal\r\nset \"OCAK_KV_QUANT={mode}\"\r\n\"%~dp0RaptorLLM.exe\"\r\n"
+            "@echo off\r\nsetlocal\r\nset \"RAPTOR_KV_QUANT={mode}\"\r\n\"%~dp0RaptorLLM.exe\"\r\n"
         )?;
     }
     let payload = zip.finish()?.into_inner();

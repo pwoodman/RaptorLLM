@@ -9,4 +9,4 @@ publish = false
 [dependencies]
 cubecl = { version = "=0.11.4", features = ["vulkan"] }
 bytemuck = "1"
-ocak-vk = { path = "../../crates/ocak-vk" }
+raptor-vk = { path = "../../crates/raptor-vk" }

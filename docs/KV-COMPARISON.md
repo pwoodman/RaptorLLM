@@ -6,7 +6,7 @@ Tested December 26, 2026 on Windows with a Radeon RX 9060 XT 16 GB and Ryzen 7 3
 
 **Q4 is the new standard Vulkan paged KV layout.** It stores 32 keys and 32 values in 40 bytes, down from 72 for Q8. This saves 44.4% of the packed KV space and fits 1.8 times as many full blocks in the same budget. The planner at 16,384 tokens and 15 GiB available VRAM reported 205.16 to 123.91 MiB on Qwen and 475.31 to 264.06 MiB on Muse. Qwen's indexer also takes space. These estimates cover KV storage only.
 
-Use `OCAK_KV_QUANT=q8` to restore the previous format or `hk8v4` to keep 8-bit keys with rotated 4-bit values. Some small models with unusually large key components are sensitive to 4-bit keys. The measurements cover only the two GGUFs and GPU listed here.
+Use `RAPTOR_KV_QUANT=q8` to restore the previous format or `hk8v4` to keep 8-bit keys with rotated 4-bit values. Some small models with unusually large key components are sensitive to 4-bit keys. The measurements cover only the two GGUFs and GPU listed here.
 
 ### Quality retest
 
@@ -26,7 +26,7 @@ Q4 had the smallest pooled perplexity increase of the three compressed finalists
 
 ### Speed retest
 
-The first pass used explicit layout overrides with the same binary as the quality probes. The reverse pass tested the four finalists with the rebuilt release binary, leaving `OCAK_KV_QUANT` unset for the new default. Each cell is mean tokens per second across the two passes for the finalists. K8V4 and TQ4NC have one fresh pass each. Each process started with an empty prompt cache. The prompts, output limits and sampling settings match the generation test below. Every output matched the Q8 reference for its task. Timings exclude startup and model loading. With only two runs, sub-percent differences are not evidence of a sustained speed advantage.
+The first pass used explicit layout overrides with the same binary as the quality probes. The reverse pass tested the four finalists with the rebuilt release binary, leaving `RAPTOR_KV_QUANT` unset for the new default. Each cell is mean tokens per second across the two passes for the finalists. K8V4 and TQ4NC have one fresh pass each. Each process started with an empty prompt cache. The prompts, output limits and sampling settings match the generation test below. Every output matched the Q8 reference for its task. Timings exclude startup and model loading. With only two runs, sub-percent differences are not evidence of a sustained speed advantage.
 
 | Layout | Qwen prefill | Qwen decode | Muse prefill | Muse decode |
 |---|---:|---:|---:|---:|
@@ -93,7 +93,7 @@ Rates are tokens per second, averaged across two fresh processes per layout and 
 
 ## Layouts
 
-Set `OCAK_KV_QUANT` before starting the process. These experiments use the native Vulkan paged-attention path. The sizes count one full block of 32 keys and 32 values with metadata and padding. They exclude model weights, recurrent state, page tables, memory reserved for other features, and unused space in partial blocks.
+Set `RAPTOR_KV_QUANT` before starting the process. These experiments use the native Vulkan paged-attention path. The sizes count one full block of 32 keys and 32 values with metadata and padding. They exclude model weights, recurrent state, page tables, memory reserved for other features, and unused space in partial blocks.
 
 - `f16` stores each component directly in half precision. The model weights still use the same GGUF quantization. This reference isolates KV storage precision.
 - `q8` is the existing 8-bit layout with a float32 scale per 32 components.
@@ -104,12 +104,12 @@ Set `OCAK_KV_QUANT` before starting the process. These experiments use the nativ
 
 ## Reproducing the quality check
 
-Build the release CLI with `cargo build --locked --release -p ocak-cli --bin raptor-cli` and provide a UTF-8 file long enough for the last depth and its 64 predictions. Use a fresh output directory for each model. The probe script runs each mode in its own process and verifies identical token IDs and positions before computing differences. The `auto` option removes the KV environment override in the child to exercise the default.
+Build the release CLI with `cargo build --locked --release -p raptor-app --bin raptor-cli` and provide a UTF-8 file long enough for the last depth and its 64 predictions. Use a fresh output directory for each model. The probe script runs each mode in its own process and verifies identical token IDs and positions before computing differences. The `auto` option removes the KV environment override in the child to exercise the default.
 
 ```powershell
 python scripts/kv_compare.py --cli target/release/raptor-cli.exe --model $model --prompt-file $text --out target/kv-qwen --depths 256,1024,2048,4096,8192 --modes q8 auto q4 hq4 hk8v4 k8v4 hk4v2 tq4nc
 ```
 
-To repeat the source-code check, use `crates/ocak-engine/src/engine/generate.rs` with `--steps 96 --depths 512,1536,3072,4096 --modes q8 q4 hq4 hk8v4` for both models.
+To repeat the source-code check, use `crates/raptor-engine/src/engine/generate.rs` with `--steps 96 --depths 512,1536,3072,4096 --modes q8 q4 hq4 hk8v4` for both models.
 
 For the documentation check on Muse use `--depths 256,1024,2048,4096`. Put `f16` first in `--modes` to compare directly against half precision. These measurements used a snapshot of the README, architecture and configuration guides concatenated with LF separators (SHA-256 `d3053d3fcab1a4bee4c9f53d59c159dd1909110e7e93821b03d0631c64e4943f`). The guides evolve, so regenerating the text may change the scores.

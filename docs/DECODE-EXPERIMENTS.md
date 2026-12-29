@@ -10,7 +10,7 @@ The results below cover synthetic fixtures and archived traces. The approved Mus
 
 ### Prompt lookup
 
-[Prompt lookup](../crates/ocak-engine/src/lookup.rs) searches up to 32,768 tokens in reverse. A single scan checks the shared three-token ending, skipping chunks of 64 without the final token. It preserves the most recent match in the highest available tier (six, four, then three tokens). The [reference tests](../crates/ocak-engine/src/lookup/recency.rs) matched the previous function on 131,068 binary sequence and cap combinations plus chunk, window and overlap boundaries.
+[Prompt lookup](../crates/raptor-engine/src/lookup.rs) searches up to 32,768 tokens in reverse. A single scan checks the shared three-token ending, skipping chunks of 64 without the final token. It preserves the most recent match in the highest available tier (six, four, then three tokens). The [reference tests](../crates/raptor-engine/src/lookup/recency.rs) matched the previous function on 131,068 binary sequence and cap combinations plus chunk, window and overlap boundaries.
 
 The first scalar implementation regressed on edits. The chunk filter fixed that. In a Windows CPU release rerun after other builds finished, five ABBA blocks gave these median times per lookup.
 
@@ -30,7 +30,7 @@ Leave `RAPTOR_RECYCLE_MISS` unset or set it to `1` for the default. Use `0` befo
 
 In a simulated 2,048-token replay, repeated pairs needed 1,110 target calls versus 2,026 without recycling, with 2,180 rows in either case. A copied passage with one edit needed 261 versus 262 calls. Random IDs and cyclic records saw no reduction.
 
-On a Radeon RX 9060 XT (15.92 GiB, driver 32.0.32031.5009, Windows Vulkan), the [synthetic request tests](../crates/ocak-engine/tests/cpu_synth.rs) exercised acceptance, rejection, rollback, corrections and conflicting observations across a page boundary. They compared token IDs, text and termination to plain greedy output. The matrix also covered sampling, log probabilities, short limits and repeated requests against one loaded target.
+On a Radeon RX 9060 XT (15.92 GiB, driver 32.0.32031.5009, Windows Vulkan), the [synthetic request tests](../crates/raptor-engine/tests/cpu_synth.rs) exercised acceptance, rejection, rollback, corrections and conflicting observations across a page boundary. They compared token IDs, text and termination to plain greedy output. The matrix also covered sampling, log probabilities, short limits and repeated requests against one loaded target.
 
 The uninstrumented comparison uses eight fresh processes in OFF–ON–ON–OFF then ON–OFF–OFF–ON order. Each of the 512 request pairs passed output checks. Each cell below sums the decoder's measured milliseconds on 32 requests per arm. The control has ordinary recency lookup enabled and recycling explicitly disabled. The small synthetic model predicts the next integer. These sums cannot predict Muse throughput.
 
@@ -81,13 +81,13 @@ Expected rows exclude the anchor. Over budget means at least one of layers 25–
 
 ### Saved comparisons and benchmark checks
 
-* [Trace comparison](../crates/ocak-cli/src/desktop/runs.rs) pins two saved run IDs across sorting and paging. It compares prefill, decode, TTFT, cache counts and draft costs and suppresses deltas under mismatched conditions. The original 64-row browser fixture tested the v1.3.0 browser implementation. The native desktop now provides this comparison under **Performance**.
+* [Trace comparison](../crates/raptor-app/src/desktop/runs.rs) pins two saved run IDs across sorting and paging. It compares prefill, decode, TTFT, cache counts and draft costs and suppresses deltas under mismatched conditions. The original 64-row browser fixture tested the v1.3.0 browser implementation. The native desktop now provides this comparison under **Performance**.
 * [Benchmark harness](../scripts/gpu_bench.py) now labels workload regime and overlap and adds prose. Complete solo traces report accepted per step, accepted/ms and committed/ms using summed whole-step time. The initial token belongs to prefill. End markers need not emit a token. A terminal trace with a proposal but no verification originally passed the recycling activity check. The regression test reproduced the false positive. The check now uses verified counts. Compare `--step-trace` diagnostic runs separately from uninstrumented speed gates.
-* [Placement calibration](../scripts/tune_placement.py) now holds the existing cross-worktree reservation and clears inherited `OCAK_*` and `RAPTOR_*` settings before applying trial overrides. The script continues to write a recommendation only.
+* [Placement calibration](../scripts/tune_placement.py) now holds the existing cross-worktree reservation and clears inherited `RAPTOR_*` and `RAPTOR_*` settings before applying trial overrides. The script continues to write a recommendation only.
 
 ### Historical verification of the v1.3.0 browser build after removing the prototypes
 
-The final Windows x64 test build used the locked dependencies and the rebuilt frontend. The CLI and desktop hashes matched the extracted ZIP. In an isolated CPU session the CLI hardware check ran and the desktop returned HTTP 200 for `/health`, `/`, `/ui` and `/v1/ocak/status`. Both pages matched their source assets. The notice generator reported four dependencies without separate license files.
+The final Windows x64 test build used the locked dependencies and the rebuilt frontend. The CLI and desktop hashes matched the extracted ZIP. In an isolated CPU session the CLI hardware check ran and the desktop returned HTTP 200 for `/health`, `/`, `/ui` and `/v1/raptor/status`. Both pages matched their source assets. The notice generator reported four dependencies without separate license files.
 
 | Local test artifact | SHA-256 |
 | --- | --- |
@@ -115,7 +115,7 @@ Rust formatting, workspace Clippy and both no-default-feature checks passed. The
 Run the CPU lookup reference and timing tests in a release build. Keep the filter in place to avoid unrelated ignored tests.
 
 ```powershell
-cargo test --locked --release -p ocak-engine --lib lookup:: -- --include-ignored --nocapture --test-threads=1
+cargo test --locked --release -p raptor-engine --lib lookup:: -- --include-ignored --nocapture --test-threads=1
 python -B -m unittest scripts.test_gpu_bench scripts.test_tune_placement scripts.test_runtime scripts.test_drafters scripts.test_drive_training scripts.test_decode_study
 ```
 
@@ -123,10 +123,10 @@ On an exclusive Vulkan device with isolated settings and no inherited model or d
 
 ```powershell
 $env:RAPTOR_DRAFT = 'off'
-$env:OCAK_DFLASH = '0'
+$env:RAPTOR_DFLASH = '0'
 $env:RAPTOR_STEP_TRACE = '1'
-cargo test --locked --release -p ocak-engine --test cpu_synth vk_recycling_default_matches_plain_greedy -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked --release -p ocak-engine --test cpu_synth vk_recycling_request_matrix -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked --release -p raptor-engine --test cpu_synth vk_recycling_default_matches_plain_greedy -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked --release -p raptor-engine --test cpu_synth vk_recycling_request_matrix -- --ignored --exact --nocapture --test-threads=1
 ```
 
 For real-model checks use the [approved files and release procedure](../AGENTS.md). Set `$baseline` and `$candidate` to the two release CLIs, `$gpu` to the device selector, `$driver` to the driver version and `$model` to the validated GGUF or first shard. Use a new `$output` path per model. Set `$extra = @()` for Muse and `$extra = @('--require-mtp')` for Qwen.

@@ -169,7 +169,7 @@ def main():
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.upper().startswith(("RAPTOR_", "OCAK_"))
+        if not k.upper().startswith(("RAPTOR_", "RAPTOR_"))
     }
     key = identity(args.cli, args.model, args.gpu, args.driver, args.ctx)
     filename = args.directory / "profile.json"

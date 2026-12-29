@@ -1,12 +1,12 @@
 # Architecture compatibility sweep (2026-12-02)
 
-Small Q4_K_M GGUFs, greedy decoding, prompt `The three laws of thermodynamics are`, Ocak on Vulkan
+Small Q4_K_M GGUFs, greedy decoding, prompt `The three laws of thermodynamics are`, RaptorLLM on Vulkan
 (RX 6700 XT) against `llama-completion` from a local llama.cpp build.
 
 | Model | GGUF architecture | Result |
 | :--- | :--- | :--- |
 | Llama-3.2-1B-Instruct | `llama` | runs; text identical to llama.cpp for 40 tokens (after the BOS fix below) |
-| LFM2.5-2.6B | `lfm2` | runs; diverges from llama.cpp at a floating-point near-tie (Ocak CPU = llama.cpp GPU, Ocak Vulkan = llama.cpp CPU) |
+| LFM2.5-2.6B | `lfm2` | runs; diverges from llama.cpp at a floating-point near-tie (RaptorLLM CPU = llama.cpp GPU, RaptorLLM Vulkan = llama.cpp CPU) |
 | OLMo-2-0425-1B-Instruct | `olmo2` | **supported on Vulkan, HIP and CPU** (HIP added later; originally added after the sweep): Vulkan matches llama.cpp exactly on 3 of 4 prompts (the fourth shares 134 chars); 326 tok/s decode on the RX 6700 XT vs 7.5 on CPU |
 | Granite-3.3-2B-Instruct | `granite` | not supported |
 | Gemma-2-2B-it | `gemma2` | **supported on Vulkan, HIP and CPU** (HIP added later; originally added after the sweep): Vulkan equals the CPU reference on 2 of 3 prompts (the third drifts after 76 chars, plausibly Q8-KV rounding); the CPU run equals llama.cpp's CPU run on the first prompt while llama.cpp's own GPU and CPU runs disagree on two prompts (near-ties). 155 tok/s decode on the RX 6700 XT vs 3.6 on CPU |
@@ -20,7 +20,7 @@ wrongly. They can still be served through the llama-server bridge.
 ## Found and fixed
 - **BOS default for llama3-style BPE vocabs.** llama.cpp prepends BOS by default for `llama3`, `llama-bpe`,
   `lfm2`, `falcon3`, `pixtral` and similar vocabs when the GGUF has no `tokenizer.ggml.add_bos_token`
-  key (Llama 3.x files usually omit it). Ocak only defaulted it on for SPM, so raw completions and the
+  key (Llama 3.x files usually omit it). RaptorLLM only defaulted it on for SPM, so raw completions and the
   built-in Llama-3 chat layout (which does not emit BOS in text) went out without `<|begin_of_text|>`.
   Now matches llama.cpp.
 

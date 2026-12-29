@@ -33,7 +33,7 @@ fn main() -> Result<()> {
             "tree",
             "--locked",
             "-p",
-            "ocak-cli",
+            "raptor-app",
             "-p",
             "raptor-package",
             "-e",
@@ -68,7 +68,11 @@ fn main() -> Result<()> {
         }
     }
     ensure!(!packages.is_empty(), "No third-party packages");
-    let mut notices=String::from("RaptorLLM includes the following third-party Rust crates. Their source code is available from the\nlinked repositories and from https://crates.io.\n\n");
+    let mut notices = format!(
+        "{}\n\n{}\n\nRaptorLLM includes the following third-party Rust crates. Their source code is available from the\nlinked repositories and from https://crates.io.\n\n",
+        include_str!("../../../../CREDITS.md"),
+        include_str!("../../../../LICENSE")
+    );
     let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut missing = Vec::new();
     for ((name, version), p) in &packages {

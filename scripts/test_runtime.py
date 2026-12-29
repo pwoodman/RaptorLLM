@@ -166,7 +166,7 @@ class Calibration(unittest.TestCase):
             "winner": "depth-2",
             "scores": {"depth-2": 0.08},
         }
-        self.assertEqual(t.options(profile, key), {"OCAK_MTP_DRAFTS": "2"})
+        self.assertEqual(t.options(profile, key), {"RAPTOR_MTP_DRAFTS": "2"})
         with self.assertRaises(ValueError):
             t.options(profile | {"scores": {}}, key)
         for field in key:
@@ -200,7 +200,7 @@ class IsolatedLibrary(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.object(Path, "home", return_value=Path(tmp)),
             patch.dict(verify.MODELS, {"synthetic": fixture}),
-            patch.dict(os.environ, {"RAPTOR_DRAFT": "on", "OCAK_GPU": "wrong"}),
+            patch.dict(os.environ, {"RAPTOR_DRAFT": "on", "RAPTOR_GPU": "wrong"}),
         ):
             folder = Path(tmp) / ".cache/huggingface/hub" / fixture[0]
             folder.mkdir(parents=True)
@@ -219,7 +219,7 @@ class IsolatedLibrary(unittest.TestCase):
                     sorted(p.name for p in model.parent.iterdir()),
                     ["first.gguf", "second.gguf"],
                 )
-                self.assertNotIn("OCAK_GPU", env)
+                self.assertNotIn("RAPTOR_GPU", env)
                 self.assertNotIn("RAPTOR_DRAFT", env)
                 self.assertEqual(Path(env["USERPROFILE"]), model.parent.parent)
             self.assertFalse(model.exists())

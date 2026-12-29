@@ -61,11 +61,11 @@ in the batching slots and with prompt-lookup speculation).
    (t=h=w must reproduce plain RoPE bit-for-bit).
 4. DeepStack add in the executors. Test: logits for a fixed image prompt vs llama.cpp.
 5. Segment-based prompt in `GenRequest` + sampling/stop/logprobs reuse; radix cache key with image hash.
-6. Server wiring, then `ocak chat --image`, docs, CI test that skips without the model.
+6. Server wiring, then `raptor chat --image`, docs, CI test that skips without the model.
 
 ## Progress
 
-- **Step 2 done** (`crates/ocak-engine/src/vision.rs`, CPU encoder + `examples/vision_debug.rs`): the encoder's
+- **Step 2 done** (`crates/raptor-engine/src/vision.rs`, CPU encoder + `examples/vision_debug.rs`): the encoder's
   main embeddings and three DeepStack taps match `llama-mtmd-debug` (F16 mmproj) on gray / checkerboard /
   rainbow images of 64, 96 and 224 px to 0.01-0.06 % of the total checksum (the residual is llama.cpp's F16
   compute), including the position-table interpolation and the 2D vision RoPE. `matches_llamacpp_checksums`
@@ -156,7 +156,7 @@ in the batching slots and with prompt-lookup speculation).
   sqrt(n_embd) (text tokens are); Gemma 4 per-layer inputs of image rows use token 0's row. Markers follow llama.cpp:
   `<|image>` + pads (`<|image|>`) + `<image|>`, `<start_of_image>` + pads (`<image_soft_token>`) + `<end_of_image>`.
 - **Verified** against upstream `llama-server` (same image, greedy, first-token log-probs): Gemma 4 E4B within 0.04
-  nat; Gemma 4 12B within 0.01-0.2 nat with float activations (`OCAK_MMQ=0 OCAK_QMV_INT8=0`; int8 activations move
+  nat; Gemma 4 12B within 0.01-0.2 nat with float activations (`RAPTOR_MMQ=0 RAPTOR_QMV_INT8=0`; int8 activations move
   it by up to ~0.5), Gemma 3 4B within 0.6 nat on square pictures. Without the bidirectional mask the 12B describes
   shapes in the wrong place. Vulkan and HIP, single and slot paths give the same text.
 
