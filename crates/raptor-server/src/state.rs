@@ -1920,11 +1920,12 @@ mod gpu_selection_tests {
             assert_eq!(governor.cfg.vram_total_bytes, 12345);
             assert_eq!(governor.state_of("resident"), ModelResidencyState::ActiveGpu);
             drop(governor);
-            let cache = state.telemetry_cache.lock().unwrap();
-            assert!(cache.capacity_unknown);
-            assert!(cache.sample.is_some());
-            assert_eq!(cache.selected_sysfs.as_ref().map(|d| d.card.as_str()), Some("fixture"));
-            drop(cache);
+            {
+                let cache = state.telemetry_cache.lock().unwrap();
+                assert!(cache.capacity_unknown);
+                assert!(cache.sample.is_some());
+                assert_eq!(cache.selected_sysfs.as_ref().map(|d| d.card.as_str()), Some("fixture"));
+            }
             let unchanged = state
                 .set_gpu_with_validator(previous.clone(), |_| panic!("same selection must not be validated"))
                 .await;

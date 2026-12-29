@@ -145,7 +145,7 @@ impl AppState {
             && gpu_candidate(self.cfg.backend, bridge)
             && residents.iter().any(|id| id != &target.id && !cpu_only.contains(id));
         let available = (!unknown)
-            .then(|| raptor_engine::fit::live_vram())
+            .then(raptor_engine::fit::live_vram)
             .flatten()
             .and_then(|(total, free)| {
                 let used = residents.iter().try_fold(0u64, |sum, id| {
