@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import platform
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -11,6 +12,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import build_opener, ProxyHandler, Request
 from zipfile import ZipFile
+
+if __package__:
+    from .windows_pe import verify_executable
+else:
+    from windows_pe import verify_executable
 
 
 def digest(path):
@@ -99,14 +105,16 @@ def verify_history(client, url, models, restarted):
     request("PUT", "/new", chat, expected=409)
 
 
-def verify(folder, env):
+def verify(folder, env, architecture, build):
     if not (folder / "raptor-update.exe").is_file():
         raise RuntimeError("Missing Windows updater")
     version = Path("drive/version.txt").read_text().strip()
     if (folder / "version.txt").read_text().strip() != version or list(folder.rglob("*.html")):
         raise RuntimeError("Expected the current native release without browser assets")
-    for name in ("RaptorLLM.exe", "raptor-cli.exe", "raptor-server.exe"):
-        if digest(folder / name) != digest(Path("target/release") / name):
+    for name in ("RaptorLLM.exe", "raptor-cli.exe", "raptor-server.exe", "raptor-update.exe"):
+        verify_executable((folder / name).read_bytes(), architecture)
+        build_name = "raptor-setup.exe" if name == "raptor-update.exe" else name
+        if digest(folder / name) != digest(build / build_name):
             raise RuntimeError(f"{name} differs from the release build")
     hw = subprocess.check_output([folder / "raptor-cli.exe", "hw"], env=env, timeout=60)
     if b"CPU:" not in hw or b"RAM:" not in hw or f"RaptorLLM v{version}".encode() not in hw:
@@ -169,8 +177,14 @@ def verify(folder, env):
 
 def main():
     artifacts = Path("target/windows-release").resolve()
+    build = Path(os.environ.get("RAPTOR_WINDOWS_BUILD_DIR", "target/release"))
+    machine = platform.machine().lower()
+    architecture = os.environ.get("RAPTOR_WINDOWS_ARCH", {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(machine))
+    if architecture not in ("x64", "arm64"):
+        raise ValueError("Set RAPTOR_WINDOWS_ARCH to x64 or arm64")
     archive, = artifacts.glob("*.zip")
     setup, = artifacts.glob("*-setup.exe")
+    verify_executable(setup.read_bytes(), architecture)
     with TemporaryDirectory(dir=artifacts.parent) as tmp:
         base = Path(tmp)
         env = smoke_environment(os.environ, base)
@@ -179,9 +193,9 @@ def main():
             if z.testzip() is not None:
                 raise RuntimeError("Bad archive checksum")
             z.extractall(portable)
-        verify(portable, env)
+        verify(portable, env, architecture, build)
         subprocess.run([setup, "/quiet", f"/dir={installed}"], check=True, timeout=120, env=env)
-        verify(installed, env)
+        verify(installed, env, architecture, build)
         # Force a mid-install failure and verify all previously replaced files roll back.
         blocked = installed / "docs" / "RAPTOR-DRIVE.md"
         blocked.unlink()

@@ -85,7 +85,7 @@ This profile skips optimization and debug symbols. Use the release build for mod
 
 CI runs the native test suite and release packaging in separate matrix jobs for Windows x64, Windows ARM64 and Linux. The release workflow waits for all of them before publishing. Each job restores a platform- and task-specific Rust dependency cache; successful runs on `main` save it for later main, pull request and tag runs. GitHub's cache eviction and branch-scope rules can still produce cold builds.
 
-CI disables dev and test debug information, and uses lld for Linux test and check jobs. Release builds keep the workspace's release optimization, thin LTO, codegen units and native linker. The CI test wrapper uses a temporary model-free home and clears model overrides. Nextest groups the tests that use the in-process GPU mutex, while retaining parallel CPU tests and serialized integration tests. Workspace doctests run separately with `cargo test --doc`.
+CI disables dev and test debug information, and uses lld for Linux test and check jobs. Windows release builds explicitly target the native MSVC architecture and statically link the C runtime. Release builds keep the workspace's release optimization, thin LTO, codegen units and native linker. The CI test wrapper uses a temporary model-free home and clears model overrides. Nextest groups the tests that use the in-process GPU mutex, while retaining parallel CPU tests and serialized integration tests. Workspace doctests run separately with `cargo test --doc`.
 
 ### Release build
 
@@ -95,20 +95,44 @@ Run at the repository root with the host toolchain matching the intended package
 cargo fmt --all -- --check
 cargo test --locked -p raptor-app --bin RaptorLLM
 cargo test --locked -p raptor-server --test model_folders --test sharing -- --test-threads=1
-cargo build --locked --release -p raptor-app -p raptor-package
-cargo run --locked --release -p raptor-package --bin raptor-notices -- target/THIRD-PARTY-LICENSES.txt
 ```
 
-Choose the matching command below. The packaging tool verifies the CPU type of each input executable. It writes a versioned setup and ZIP on Windows or both distribution packages on Linux. For cross-builds supply the target triple as the last argument to the notice tool and pass the target-specific release directory to the host packager.
+On Linux, build and package with:
 
 ```text
-target/release/raptor-package.exe x64 target/release target/THIRD-PARTY-LICENSES.txt target/windows-release
-target/release/raptor-package.exe arm64 target/release target/THIRD-PARTY-LICENSES.txt target/windows-release
+cargo build --locked --release -p raptor-app -p raptor-package
+cargo run --locked --release -p raptor-package --bin raptor-notices -- target/THIRD-PARTY-LICENSES.txt
 target/release/raptor-package linux target/release target/THIRD-PARTY-LICENSES.txt target/packages
 ```
 
+On Windows, use a native PowerShell session and select `x64` or `arm64` to match the host. Explicitly setting the target keeps the static C runtime flag off host build scripts and procedural macros. Run the notices generator and packager built for the same host and checkout:
+
+```powershell
+$architecture = "x64" # Use "arm64" on Windows ARM64.
+$triple = if ($architecture -eq "x64") { "x86_64-pc-windows-msvc" } else { "aarch64-pc-windows-msvc" }
+$oldFlags = $env:RUSTFLAGS
+$oldEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+try {
+    Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    $env:RUSTFLAGS = "-C target-feature=+crt-static"
+    cargo build --locked --release --target $triple -p raptor-app -p raptor-package
+    if ($LASTEXITCODE) { throw "Release build failed" }
+} finally {
+    $env:RUSTFLAGS = $oldFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedFlags
+}
+$env:RAPTOR_WINDOWS_BUILD_DIR = "target/$triple/release"
+$env:RAPTOR_WINDOWS_ARCH = $architecture
+& "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-notices.exe" target/THIRD-PARTY-LICENSES.txt $triple
+if ($LASTEXITCODE) { throw "Notice generation failed" }
+& "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-package.exe" $architecture $env:RAPTOR_WINDOWS_BUILD_DIR target/THIRD-PARTY-LICENSES.txt target/windows-release
+if ($LASTEXITCODE) { throw "Packaging failed" }
+```
+
+The packager checks executable architecture and writes a versioned setup and ZIP on Windows or both distribution packages on Linux. For cross-builds, run host-built packaging tools with the target triple for notices and the target-specific release directory. Windows release executables include the static MSVC runtime; rebuild and redistribute them when that runtime needs a security update.
+
 ## Verification
 
-Run `python ci/smoke_windows.py` in an interactive Windows session after packaging. It checks the ZIP, the installed copy, CLI hardware output, native startup, API health, chat retention, rollback and the absence of HTML routes. Hosted Windows CI skips only window creation when OpenGL is unavailable. Linux CI opens each extracted application in Xvfb. Also verify actual desktop launch, the file picker, generation, cancellation and unload on target hardware. A cross-build cannot establish hardware support.
+Run `python ci/smoke_windows.py` in an interactive Windows session after packaging, retaining the two `RAPTOR_WINDOWS_*` settings above. It checks the architecture and direct and delayed Visual C++ runtime DLL imports of the standalone installer and packaged executables, then checks the ZIP, the installed copy, CLI hardware output, native startup, API health, chat retention, rollback and the absence of HTML routes. Hosted Windows CI skips only window creation when OpenGL is unavailable. Also check both architectures on clean Windows installations without the Visual C++ Redistributable; a PE import check does not prove all runtime dependencies are present. Linux CI opens each extracted application in Xvfb. Also verify actual desktop launch, the file picker, generation, cancellation and unload on target hardware. A cross-build cannot establish hardware support.
 
 For real inference checks use only the weights, file sizes and isolation rules in [AGENTS.md](../AGENTS.md). In a disposable folder with a single approved model, run `RaptorLLM --models-dir PATH --smoke-model EXACT_CATALOG_ID --smoke-report REPORT_PATH`. The window requests a short answer, records the backend and response, unloads and exits. Check the report for an empty error, a nonempty answer and successful unload. Test the same file through the packaged CLI. Do not benchmark while another GPU workload is active.

@@ -70,19 +70,30 @@ jobs:
         run: "python ci/run_nextest.py --locked -p raptor-server --lib drive::"
       - if: matrix.task == 'test'
         run: python ci/run_nextest.py --locked -p raptor-server --test model_folders --test sharing --test-threads=1
-      - if: matrix.task == 'build'
+      - if: runner.os == 'Linux' && matrix.task == 'build'
         run: cargo build --locked --release -p raptor-app -p raptor-package
+      - if: runner.os == 'Windows' && matrix.task == 'build'
+        shell: pwsh
+        run: |
+          $triple = if ('${{ matrix.platform }}' -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --locked --release --target $triple -p raptor-app -p raptor-package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Package and verify Windows
         if: runner.os == 'Windows' && matrix.task == 'build'
         shell: pwsh
         env:
           # Hosted Windows sessions can lack a hardware OpenGL context.
           RAPTOR_SKIP_WINDOW: "1"
+          RAPTOR_WINDOWS_ARCH: ${{ matrix.platform }}
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:TAG = $env:GITHUB_REF_NAME }
-          ./target/release/raptor-notices.exe target/THIRD-PARTY-LICENSES.txt
+          $triple = if ('${{ matrix.platform }}' -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
+          $env:RAPTOR_WINDOWS_BUILD_DIR = "target/$triple/release"
+          & "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-notices.exe" target/THIRD-PARTY-LICENSES.txt $triple
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./target/release/raptor-package.exe ${{ matrix.platform }} target/release target/THIRD-PARTY-LICENSES.txt target/windows-release
+          & "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-package.exe" ${{ matrix.platform }} $env:RAPTOR_WINDOWS_BUILD_DIR target/THIRD-PARTY-LICENSES.txt target/windows-release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python ci/smoke_windows.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
