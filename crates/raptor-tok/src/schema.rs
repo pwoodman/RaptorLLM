@@ -760,15 +760,23 @@ mod tests {
     #[test]
     fn masks_do_not_alias_tokenizer_bytes_eog_or_vocab_size() {
         // The old sampled fingerprint skipped byte 1 of these equally sized vocabularies.
-        let mut a = vec![b' '; 8192];
+        let mut a = vec![b'x'; 8192];
         let mut b = a.clone();
-        a[1] = b'{';
+        a[0] = b'{';
+        b[0] = b'{';
+        a[1] = b'"';
         b[1] = b']';
         let a = String::from_utf8(a).unwrap();
         let b = String::from_utf8(b).unwrap();
         let ta = Tokenizer::test_vocab(&[&a, "}"], &[]);
         let tb = Tokenizer::test_vocab(&[&b, "}"], &[]);
         let g = SchemaGrammar::new(&json!({"type":"object"})).unwrap();
+        assert_eq!(ta.token_bytes_ref(0), a.as_bytes());
+        assert_eq!(tb.token_bytes_ref(0), b.as_bytes());
+        let mut serial_a = g.clone();
+        let mut serial_b = g.clone();
+        assert!(ta.token_bytes_ref(0).iter().all(|&byte| serial_a.feed_byte(byte)));
+        assert!(!tb.token_bytes_ref(0).iter().all(|&byte| serial_b.feed_byte(byte)));
         assert_eq!(mask(&g, &ta, 1), vec![true]);
         assert_eq!(mask(&g, &ta, 2), vec![true, false]);
         assert_eq!(mask(&g, &tb, 2), vec![false, false]);

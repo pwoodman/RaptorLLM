@@ -1634,7 +1634,8 @@ mod tekken_tests {
         assert_eq!(split("12345 1234567", true), ["12", "345", " ", "1", "234", "567"]);
         assert_eq!(split("123", false), ["1", "2", "3"]);
         assert_eq!(split("}\n\n/// x", true), ["}\n\n///", " x"]);
-        assert_eq!(split("RaptorLLM'ta it's", true), ["RaptorLLM", "'ta", " it", "'s"]);
+        assert_eq!(split("Raptor'ta it's", true), ["Raptor", "'ta", " it", "'s"]);
+        assert_eq!(split("RaptorLLM'ta it's", true), ["Raptor", "LLM", "'ta", " it", "'s"]);
         assert_eq!(split("getHTTPResponse HTTP", true), ["get", "HTTPResponse", " HTTP"]);
         assert_eq!(split("ÇALIŞMA şöyle Größe", true), ["ÇALIŞ", "MA", " şöyle", " Größe"]);
         assert_eq!(split("a  b\r\n\r\nc", true), ["a", " ", " b", "\r\n\r\n", "c"]);
