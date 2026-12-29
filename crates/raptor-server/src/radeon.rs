@@ -19,7 +19,6 @@ struct PowerLog {
     sensors: [[i32; 2]; 256],
 }
 
-#[link(name = "msvcrt")]
 extern "C" {
     fn malloc(bytes: usize) -> *mut c_void;
 }
