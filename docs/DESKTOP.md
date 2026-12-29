@@ -16,6 +16,28 @@ On Linux, install the Debian package with apt or the Arch package with pacman as
 - Windows on Snapdragon uses ARM64 binaries. Vulkan driver capabilities determine which models run. No NPU backend is included. The Linux packages target x86-64. The release workflow builds on Ubuntu 22.04.
 - The optional launcher scripts for Windows set `OCAK_KV_QUANT` before starting the same desktop executable. They are shortcuts for alternative cache configurations. See [KV comparison](KV-COMPARISON.md).
 
+## Managing model memory
+
+**My models** lists DFlash drafters, MTP heads and projectors under the model they accompany. Keep matching files beside the model. Built-in MTP needs no additional download. A file listed on disk is not necessarily active: the engine checks compatibility when loading. Unmatched files are still available for inspection and deletion. In Model Hub, tick optional components to include them in the same download.
+
+When switching to a model that is not loaded, choose **Keep current** to cancel without sending your draft, or **Unload & switch** to replace the loaded model. **Run side by side** is offered only when the selected discrete Vulkan GPU reports enough free VRAM for the estimated weights, components, context caches and working space. The desktop rechecks before loading. Both models stay in memory, but the engine processes replies one model at a time.
+
+Under **Settings → Runtime**, choose an idle timeout and select **Apply settings**. Each model unloads independently after 15 minutes by default. Choose **Never** to disable the timer, or enter a custom time up to 24 hours. Unloading releases memory without deleting models or conversations.
+
+## Share the inference API
+
+Sharing starts **off** each time. Open **Settings → Inference API** and choose:
+
+- **This PC** for local apps. The default base URL is `http://127.0.0.1:8091/v1`.
+- **Local network** for trusted networks only. This listens on all IPv4 interfaces. Choose the URL for your network adapter, not loopback. Your firewall may need to allow that port on private networks. HTTP does not protect keys or prompts.
+- **Public HTTPS** to use the embedded SSH client and [localhost.run](https://localhost.run/docs/faq) without installing software or signing up. Select **Start public tunnel**. No local port is opened. The provider terminates HTTPS and can read requests, credentials and responses. Use only the HTTPS URL, never HTTP, and avoid private data. Use a separate key for each guest and revoke it afterwards.
+
+For local access select **Start API**. Copy the base URL into an OpenAI-compatible client. Use **Copy key** for the generated default or enter a user name and select **Create key**. Leave the custom key blank for a random one. Send the key separately from the URL. Treat the clipboard and clipboard history as sensitive. All keys can use the same [inference routes](SERVER.md#guest-access) and compute resources, not administration or chat history. **Rotate** replaces one key and **Revoke** removes a named key for subsequent requests. Neither interrupts work already accepted.
+
+**Stop sharing** or close the app to end access. The free tunnel needs outbound TCP port 22. It shares bandwidth, has no uptime guarantee and may disconnect or change domains. Check the displayed URL before reuse. Start again after a disconnect. This is not a production gateway with quotas. The first connection trusts and saves the SSH host key in `localhost.run.hostkey`. A mismatch blocks reconnection. Verify a legitimate change with the provider before removing that file.
+
+Keys persist in `api-keys.json` in the per-user state directory (`%LOCALAPPDATA%\RaptorLLM` or `$XDG_STATE_HOME/RaptorLLM`, normally `~/.local/state/RaptorLLM` on Linux; absolute `RAPTORLLM_STATE_DIR` overrides it). This file contains plaintext secrets for copying. Keep the directory private. Only one desktop instance can manage the file at once. Desktop keys are independent of the headless server.
+
 ## Build and package
 
 Use a current Rust toolchain, a native linker and a Vulkan shader compiler on PATH. On Windows, install Visual Studio C++ Build Tools with the matching architecture. On Ubuntu install build-essential and libvulkan-dev. For Ubuntu 22.04 use the pinned glslangValidator setup in the [package workflow](../.github/workflows/packages.yml). On Arch install base-devel, shaderc and vulkan-headers. Only the development and smoke test scripts need Python 3.

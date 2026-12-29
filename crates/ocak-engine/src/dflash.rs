@@ -1037,7 +1037,7 @@ fn is_drafter_name(lower: &str) -> bool {
 /// Whether the drafter file `drafter` belongs to the model file stem `model` (both lower case). `<model>-dflash2-*` names
 /// the model it was made for, which the stem must start with; `dflash-*` has to contain the stem's first three parts
 /// (`Muse-Glimmer-1.5-30B-INT4-Q4_K` -> `dflash-Muse-Glimmer-1.5-30B-Q4_K_M`).
-fn drafter_fits(drafter: &str, model: &str) -> bool {
+pub fn drafter_fits(drafter: &str, model: &str) -> bool {
     let name = drafter.strip_prefix("dflash-").unwrap_or(drafter);
     if let Some((base, _)) = name.split_once("-dflash") {
         return !base.is_empty()

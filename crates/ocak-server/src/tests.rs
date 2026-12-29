@@ -955,9 +955,101 @@ fn catalog_entry(id: &str, path: std::path::PathBuf) -> ocak_gguf::catalog::Cata
         quant_summary: String::new(),
         n_layers: 0,
         n_ctx_train: 0,
+        embedding_length: None,
+        embedded_mtp: false,
         sha256: None,
         is_mmproj: false,
     }
+}
+
+#[tokio::test]
+async fn desktop_does_not_evict_without_a_current_choice() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    tiny_gguf(&root.join("second.gguf"));
+    tiny_gguf(&root.join("mtp-second.gguf"));
+    let st = AppState::new(ServerConfig {
+        models_dirs: vec![root.clone()],
+        history_dir: None,
+        ..Default::default()
+    });
+    assert!(st.prepare_desktop_model("mtp-second", true, None).await.is_err());
+    assert!(st.prepare_desktop_model("second", true, None).await.unwrap().is_none());
+    let old = "first".to_string();
+    st.governor
+        .lock()
+        .await
+        .set_state(&old, 1024, ModelResidencyState::ActiveGpu, Instant::now());
+    for decision in [
+        None,
+        Some((LoadChoice::Replace, vec!["stale".into()])),
+        Some((LoadChoice::Together, vec![old.clone()])),
+    ] {
+        let conflict = st.prepare_desktop_model("second", false, decision).await.unwrap().unwrap();
+        assert_eq!(conflict.residents, std::slice::from_ref(&old));
+        assert!(!conflict.can_share());
+        assert!(st.resident(&old).await);
+        assert!(!st.resident("second").await);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn desktop_watchdog_expires_parked_models_independently() {
+    let st = AppState::new(ServerConfig {
+        models_dirs: vec![],
+        history_dir: None,
+        sleep_idle_seconds: 900,
+        ..Default::default()
+    });
+    let now = Instant::now();
+    {
+        let mut g = st.governor.lock().await;
+        g.set_state("older", 500, ModelResidencyState::ActiveGpu, now - Duration::from_secs(901));
+        g.park("older");
+        g.set_state("current", 500, ModelResidencyState::ActiveGpu, now);
+    }
+    st.spawn_watchdog();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while st.resident("older").await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(st.resident("current").await);
+    assert_eq!(st.governor.lock().await.resident_bytes(), 500);
+}
+
+#[tokio::test]
+async fn catalog_groups_matching_components_only() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let st = AppState::new(ServerConfig {
+        models_dirs: vec![root.clone()],
+        history_dir: None,
+        ..Default::default()
+    });
+    let make = |name: &str| catalog_entry(name, root.join(format!("{name}.gguf")));
+    let mut model = make("Muse-Glimmer-1.5-30B-Ora-3.1bpw");
+    model.embedding_length = Some(4096);
+    let mut draft = make("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K");
+    draft.arch = "dflash".into();
+    draft.is_mmproj = true;
+    draft.embedding_length = Some(4096);
+    let mut head = make(&format!("mtp-{}", model.id));
+    head.is_mmproj = true;
+    let mut wrong = draft.clone();
+    wrong.embedding_length = Some(2048);
+    let mut elsewhere = draft.clone();
+    elsewhere.path = root.join("other").join(draft.path.file_name().unwrap());
+    let catalog = [model.clone(), draft, head, wrong, elsewhere];
+    let matches = st.companions(&model, &catalog);
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0].path, catalog[1].path);
+    assert_eq!(matches[1].path, catalog[2].path);
+    assert!(st.companions(&make("Other-7B"), &catalog).is_empty());
+    assert!(st.companions(&catalog[1], &catalog).is_empty());
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

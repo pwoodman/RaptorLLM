@@ -229,6 +229,8 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
 
 ### Guest access
 
+For the native app's built-in LAN and HTTPS sharing and saved keys, see [desktop sharing](DESKTOP.md#share-the-inference-api). The following controls are for `raptor-server` and use session-only keys.
+
 Use [API sharing](../README.md#command-line-and-api) to expose inference on a separate
 port. We strongly recommend an API key and HTTPS when sharing online. With the main server bound to loopback,
 set `OCAK_SHARE_KEYS` to one or more comma-separated keys and run `raptor-server --share-port 8091`.
@@ -242,7 +244,7 @@ Configure your proxy to preserve the public Host header and allow long-running r
 with an Origin must match the guest host and port. All guests share the same inference resources and model
 catalog. For an internet deployment, configure request limits at the proxy.
 
-The local app uses `GET /v1/ocak/sharing` for status and `POST /v1/ocak/sharing` for start, stop, add and
+Local administrators can use `GET /v1/ocak/sharing` for status and `POST /v1/ocak/sharing` for start, stop, add and
 revoke actions. Status contains key names and IDs only. A protected share must retain at least one key.
 To switch to open access, stop the share and explicitly restart it without a key.
 

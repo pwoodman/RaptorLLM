@@ -4,7 +4,11 @@ mod chat;
 mod client;
 mod library;
 mod runs;
+mod sharing;
+mod switch;
 mod ui;
+
+use switch::Intent;
 
 use clap::Parser;
 use client::{escape, Client};
@@ -75,6 +79,7 @@ fn main() -> anyhow::Result<()> {
             .with_icon(ui::icon()),
         ..Default::default()
     };
+    let desktop_state = state.clone();
     let result = eframe::run_native(
         "RaptorLLM",
         options,
@@ -82,6 +87,7 @@ fn main() -> anyhow::Result<()> {
             ui::theme(&cc.egui_ctx);
             Ok(Box::new(Desktop::new(
                 client,
+                desktop_state,
                 cc.egui_ctx.clone(),
                 args.smoke_report,
                 args.smoke_model,
@@ -109,6 +115,9 @@ fn txt(v: &Value) -> &str {
 fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
+fn loaded(model: &Value) -> bool {
+    matches!(txt(&model["residency"]), "active_gpu" | "co_resident")
+}
 fn size(v: &Value) -> String {
     match v.as_f64() {
         Some(n) if n >= 1e9 => format!("{:.2} GB", n / 1e9),
@@ -131,6 +140,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Job {
     Status,
+    Prepare,
     Queue,
     Enqueue,
     Destination,
@@ -143,19 +153,21 @@ enum Job {
     DriveCheck,
     Traces,
     Profile,
-    Share,
     Update,
     Issues,
     Estimate,
 }
 enum Event {
     Delta(u64, Value),
+    Prepared(String, Intent, Result<Option<ocak_server::LoadConflict>, String>),
     Done(u64, Job, Result<Value, String>),
 }
 
 struct Desktop {
     ctx: egui::Context,
     client: Client,
+    state: std::sync::Arc<AppState>,
+    switch: Option<switch::Switch>,
     send: mpsc::Sender<Event>,
     receive: mpsc::Receiver<Event>,
     generation: u64,
@@ -172,10 +184,7 @@ struct Desktop {
     selected: String,
     traces: runs::History,
     profile: Value,
-    share: Value,
-    key: String,
-    lan: bool,
-    port: u16,
+    sharing: sharing::Sharing,
     idle: Option<u64>,
     gpu: String,
     report: Option<PathBuf>,
@@ -185,11 +194,19 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(client: Client, ctx: egui::Context, report: Option<PathBuf>, smoke_model: Option<String>) -> Self {
+    fn new(
+        client: Client,
+        state: std::sync::Arc<AppState>,
+        ctx: egui::Context,
+        report: Option<PathBuf>,
+        smoke_model: Option<String>,
+    ) -> Self {
         let (send, receive) = mpsc::channel();
         let mut app = Self {
             ctx,
             client,
+            state,
+            switch: None,
             send,
             receive,
             generation: 0,
@@ -206,10 +223,7 @@ impl Desktop {
             selected: String::new(),
             traces: Default::default(),
             profile: Value::Null,
-            share: Value::Null,
-            key: String::new(),
-            lan: false,
-            port: 8091,
+            sharing: Default::default(),
             idle: None,
             gpu: "auto".into(),
             report,
@@ -218,7 +232,6 @@ impl Desktop {
             smoke_result: json!({}),
         };
         app.get(Job::History, "chats");
-        app.get(Job::Share, "sharing");
         app
     }
     fn busy(&self, j: Job) -> bool {
@@ -228,7 +241,7 @@ impl Desktop {
         if self.busy(job) {
             return;
         }
-        if !matches!(job, Job::Status | Job::Queue | Job::History | Job::Share | Job::Issues) {
+        if !matches!(job, Job::Status | Job::Queue | Job::History | Job::Issues) {
             self.error.clear();
             self.notice.clear();
         }
@@ -256,7 +269,9 @@ impl Desktop {
     fn events(&mut self) {
         while let Ok(event) = self.receive.try_recv() {
             let Event::Done(generation, job, result) = event else {
-                if let Event::Delta(generation, chunk) = event {
+                if let Event::Prepared(model, intent, result) = event {
+                    self.prepared(model, intent, result);
+                } else if let Event::Delta(generation, chunk) = event {
                     if generation != self.generation {
                         continue;
                     }
@@ -279,6 +294,7 @@ impl Desktop {
                 }
             };
             match job {
+                Job::Prepare => unreachable!(),
                 Job::Status => {
                     if self.idle.is_none() {
                         self.idle = result["sleep_idle_seconds"].as_u64();
@@ -288,7 +304,7 @@ impl Desktop {
                     if !models.iter().any(|m| m["id"] == self.selected) {
                         self.selected = models
                             .iter()
-                            .find(|m| list(&m["modalities"]).iter().any(|v| v == "text"))
+                            .find(|m| m["is_mmproj"] != true && list(&m["modalities"]).iter().any(|v| v == "text"))
                             .map(|m| txt(&m["id"]).to_owned())
                             .unwrap_or_default();
                     }
@@ -332,7 +348,6 @@ impl Desktop {
                 Job::Issues => self.library.issues = result,
                 Job::Traces => self.traces.replace(result),
                 Job::Profile => self.profile = result,
-                Job::Share => self.share = result,
                 Job::Estimate => self.chat.estimate = result,
                 Job::Update => {
                     self.notice = "Changes applied".into();
@@ -381,7 +396,7 @@ impl Desktop {
                     self.submit();
                     self.smoke_step = 2;
                 }
-                2 if !self.busy(Job::Chat) && !self.busy(Job::Save) => {
+                2 if self.can_switch_chat() => {
                     self.smoke_result["reply"] = json!(self.chat.answer());
                     self.post(Job::Update, &format!("models/{}/sleep", escape(&id)), json!({}));
                     self.smoke_step = 3;

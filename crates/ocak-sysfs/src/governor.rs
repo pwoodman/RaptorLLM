@@ -137,6 +137,12 @@ impl VramGovernor {
         e.last_used = now;
     }
 
+    pub fn park(&mut self, id: &str) {
+        if let Some(model) = self.models.get_mut(id) {
+            model.state = ModelResidencyState::CoResident;
+        }
+    }
+
     pub fn touch(&mut self, id: &str, now: Instant) {
         if let Some(m) = self.models.get_mut(id) {
             m.last_used = now;

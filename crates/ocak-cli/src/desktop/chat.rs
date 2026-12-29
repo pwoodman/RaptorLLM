@@ -47,7 +47,7 @@ pub struct Chat {
     search: String,
     drafts: Vec<Draft>,
     pub(super) focus_search: bool,
-    focus_draft: bool,
+    pub(super) focus_draft: bool,
     pub estimate: Value,
     stats: String,
 }
@@ -228,6 +228,10 @@ impl Desktop {
         if self.busy(Job::Chat) || self.busy(Job::Save) || self.selected.is_empty() || self.chat.input.trim().is_empty() {
             return;
         }
+        self.choose_model(self.selected.clone(), Intent::Send);
+    }
+
+    pub(super) fn send_ready(&mut self) {
         let mut user = json!({"role":"user","content":self.chat.input.trim()});
         if let Some(path) = &self.chat.attachment {
             match attachment(path) {
@@ -267,7 +271,7 @@ impl Desktop {
         self.request(Job::Save, "PUT", format!("ocak/chats/{}", c.id), record, None);
     }
     pub(super) fn can_switch_chat(&self) -> bool {
-        !self.busy(Job::Chat) && !self.busy(Job::Save)
+        !self.busy(Job::Chat) && !self.busy(Job::Save) && !self.busy(Job::Prepare) && self.switch.is_none()
     }
 
     pub(super) fn new_chat(&mut self) {
@@ -380,14 +384,17 @@ impl Desktop {
                         .truncate()
                         .selected_text(&self.selected)
                         .show_ui(ui, |ui| {
+                            let mut next = None;
                             for m in list(&self.status["models"]) {
-                                if list(&m["modalities"]).iter().any(|v| v == "text")
-                                    && ui
-                                        .selectable_value(&mut self.selected, txt(&m["id"]).to_owned(), txt(&m["id"]))
-                                        .changed()
+                                if m["is_mmproj"] != true
+                                    && list(&m["modalities"]).iter().any(|v| v == "text")
+                                    && ui.selectable_label(m["id"] == self.selected, txt(&m["id"])).clicked()
                                 {
-                                    self.chat.estimate = Value::Null;
+                                    next = Some(txt(&m["id"]).to_owned());
                                 }
+                            }
+                            if let Some(model) = next {
+                                self.choose_model(model, Intent::Select);
                             }
                         })
                         .response
@@ -617,7 +624,7 @@ impl Desktop {
                     );
                     if empty {
                         ui.weak("Add a folder of GGUF files or download a model from the Hub.");
-                    } else if self.status["active"]["id"] == self.selected {
+                    } else if list(&self.status["models"]).iter().any(|m| m["id"] == self.selected && loaded(m)) {
                         ui.weak("Your model is ready. Type a message below.");
                     } else {
                         ui.weak("Send a message to load the selected model.");

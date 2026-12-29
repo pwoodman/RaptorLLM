@@ -107,7 +107,7 @@ pub(crate) async fn update(State(st): State<Arc<AppState>>, Json(req): Json<Upda
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Cannot save context settings: {e}"));
     }
     let context = st.requested_context(&entry);
-    let unload = context != old && st.active_meta.read().unwrap().as_ref().is_some_and(|a| a.0 == entry.id);
+    let unload = context != old && st.resident(&entry.id).await;
     if unload {
         st.sleep_model_locked(&entry.id).await;
     }

@@ -55,7 +55,13 @@ fn add_key(keys: &mut Vec<Key>, input: NewKey) -> Result<(), String> {
     Ok(())
 }
 
-async fn guest_auth(State((st, id)): State<(Arc<AppState>, Uuid)>, req: Request, next: Next) -> Response {
+#[derive(Clone)]
+enum Access {
+    Server(Arc<AppState>, Uuid),
+    Desktop(tokio::sync::watch::Receiver<Vec<String>>, bool),
+}
+
+async fn guest_auth(State(access): State<Access>, req: Request, next: Next) -> Response {
     if let Some(origin) = req.headers().get("origin") {
         let authority = origin
             .to_str()
@@ -66,16 +72,29 @@ async fn guest_auth(State((st, id)): State<(Arc<AppState>, Uuid)>, req: Request,
             return oai_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
         }
     }
-    {
+    let allowed = match access {
         // An accepted keep-alive connection can outlive its listener. Never let
         // an old session inherit a later session's keys or open access.
-        let guard = st.sharing.lock().await;
-        let Some(session) = guard.as_ref().filter(|s| s.id == id) else {
-            return oai_error(StatusCode::FORBIDDEN, "sharing stopped");
-        };
-        if !authorized(&req, session.keys.iter().map(|k| k.secret.as_str())) {
-            return oai_error(StatusCode::UNAUTHORIZED, "invalid or missing API key");
+        Access::Server(st, id) => {
+            let guard = st.sharing.lock().await;
+            let Some(session) = guard.as_ref().filter(|s| s.id == id) else {
+                return oai_error(StatusCode::FORBIDDEN, "sharing stopped");
+            };
+            authorized(&req, session.keys.iter().map(|k| k.secret.as_str()))
         }
+        Access::Desktop(keys, tunnel) => {
+            if tunnel && req.headers().get("x-forwarded-proto").is_none_or(|p| p != "https") {
+                return oai_error(StatusCode::FORBIDDEN, "Use the HTTPS tunnel URL.");
+            }
+            if keys.has_changed().is_err() {
+                return oai_error(StatusCode::FORBIDDEN, "sharing stopped");
+            }
+            let current = keys.borrow();
+            !current.is_empty() && current.iter().all(|k| !k.is_empty()) && authorized(&req, current.iter().map(String::as_str))
+        }
+    };
+    if !allowed {
+        return oai_error(StatusCode::UNAUTHORIZED, "invalid or missing API key");
     }
     let mut response = next.run(req).await;
     if response.status().is_server_error() {
@@ -87,6 +106,26 @@ async fn guest_auth(State((st, id)): State<(Arc<AppState>, Uuid)>, req: Request,
 }
 
 impl AppState {
+    /// Dropping the sender invalidates all connections for this desktop session.
+    pub fn desktop_guest_router(
+        self: &Arc<Self>,
+        keys: tokio::sync::watch::Receiver<Vec<String>>,
+        tunnel: bool,
+    ) -> Result<axum::Router, String> {
+        if self.cfg.allow_remote_host {
+            return Err("Sharing requires local-only administration.".into());
+        }
+        Ok(self.guest_router(Access::Desktop(keys, tunnel)))
+    }
+
+    fn guest_router(self: &Arc<Self>, access: Access) -> axum::Router {
+        inference_routes(self)
+            .layer(middleware::from_fn_with_state(access, guest_auth))
+            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+            .with_state(self.clone())
+    }
+
     /// Start a guest server from the CLI. Keys are independent of administrative credentials.
     pub async fn start_sharing(self: &Arc<Self>, port: u16, lan: bool, secrets: Vec<String>) -> Result<(), String> {
         let keys = secrets
@@ -118,11 +157,7 @@ impl AppState {
             .map_err(|e| format!("Cannot open sharing port {port}. {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let id = Uuid::new_v4();
-        let router = inference_routes(self)
-            .layer(middleware::from_fn_with_state((self.clone(), id), guest_auth))
-            .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-            .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
-            .with_state(self.clone());
+        let router = self.guest_router(Access::Server(self.clone(), id));
         if keys.is_empty() {
             tracing::warn!(
                 "Anyone who can reach the sharing port can use your models. We strongly recommend an API key when sharing online."
