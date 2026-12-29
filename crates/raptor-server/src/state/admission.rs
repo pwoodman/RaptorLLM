@@ -144,16 +144,13 @@ impl AppState {
         let unknown = self.capacity_unknown()
             && gpu_candidate(self.cfg.backend, bridge)
             && residents.iter().any(|id| id != &target.id && !cpu_only.contains(id));
-        let available = (!unknown)
-            .then(raptor_engine::fit::live_vram)
-            .flatten()
-            .and_then(|(total, free)| {
-                let used = residents.iter().try_fold(0u64, |sum, id| {
-                    let model = catalog.iter().find(|m| &m.id == id)?;
-                    sum.checked_add(self.full_gpu_bytes(model, &catalog)?)
-                })?;
-                Some(share_budget(total, free, used))
-            });
+        let available = (!unknown).then(raptor_engine::fit::live_vram).flatten().and_then(|(total, free)| {
+            let used = residents.iter().try_fold(0u64, |sum, id| {
+                let model = catalog.iter().find(|m| &m.id == id)?;
+                sum.checked_add(self.full_gpu_bytes(model, &catalog)?)
+            })?;
+            Some(share_budget(total, free, used))
+        });
         LoadConflict {
             residents,
             required,
