@@ -143,7 +143,7 @@ fn backend_err(e: impl std::fmt::Display) -> EngineError {
 
 impl Qwen4HipBackend {
     pub(crate) fn new(g: &Arc<GgufFile>) -> Result<Self, EngineError> {
-        let ctx = HipContext::new(0).map_err(backend_err)?;
+        let ctx = HipContext::new_default().map_err(backend_err)?;
         let kernels = HipKernels::compile(&ctx).map_err(backend_err)?;
         let dense = HipDenseOps::compile(&ctx).map_err(backend_err)?;
         let hops = HipHybridOps::compile(&ctx).map_err(backend_err)?;

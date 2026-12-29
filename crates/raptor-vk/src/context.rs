@@ -46,6 +46,9 @@ pub struct VkContext {
     pub(crate) device_name: String,
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
+    pub(crate) pci_bdf: Option<[u32; 4]>,
+    #[cfg(test)]
+    pub(crate) selection_index: usize,
     pub(crate) use_tn16: bool,
     /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
     pub(crate) use_mmq_prefill: bool,
@@ -416,6 +419,9 @@ pub struct VkDeviceInfo {
     /// largest device-local heap), when the driver reports it.
     pub vram_free: Option<u64>,
     pub discrete: bool,
+    pub integrated: bool,
+    /// PCI domain, bus, device and function, when the driver exposes the extension.
+    pub pci_bdf: Option<[u32; 4]>,
 }
 
 fn select_device_index(devices: &[VkDeviceInfo], selector: Option<&str>) -> Result<usize, VkError> {
@@ -555,6 +561,20 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
     free
 }
 
+unsafe fn device_pci_bdf(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<[u32; 4]> {
+    let exts = instance.enumerate_device_extension_properties(pd).ok()?;
+    if !exts
+        .iter()
+        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::pci_bus_info::NAME)
+    {
+        return None;
+    }
+    let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+    instance.get_physical_device_properties2(pd, &mut props);
+    Some([pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function])
+}
+
 unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
     let devs = instance.enumerate_physical_devices()?;
     let mut eligible = Vec::new();
@@ -617,6 +637,8 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
                 vram_bytes: vram,
                 vram_free,
                 discrete: props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+                integrated: props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU,
+                pci_bdf: device_pci_bdf(instance, pd),
             },
         });
     }
@@ -1088,6 +1110,9 @@ impl VkContext {
                 device_name,
                 subgroup_size,
                 vram_bytes,
+                pci_bdf: chosen.info.pci_bdf,
+                #[cfg(test)]
+                selection_index: chosen_idx,
                 use_tn16,
                 use_mmq_prefill,
                 row_tiles,
@@ -1139,6 +1164,16 @@ impl VkContext {
         self.vram_bytes
     }
 
+    pub fn pci_bdf(&self) -> Option<[u32; 4]> {
+        self.pci_bdf
+    }
+
+    /// Ordinal of this device among eligible Vulkan devices at context creation.
+    #[cfg(test)]
+    pub(crate) fn selection_index(&self) -> usize {
+        self.selection_index
+    }
+
     /// PCI vendor id of the device (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel).
     pub fn vendor_id(&self) -> u32 {
         unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
@@ -1153,6 +1188,11 @@ impl VkContext {
     /// Whether the device is an integrated GPU (its device-local heap is system RAM).
     pub fn is_integrated(&self) -> bool {
         unsafe { self.instance.get_physical_device_properties(self._phys).device_type == vk::PhysicalDeviceType::INTEGRATED_GPU }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_discrete(&self) -> bool {
+        unsafe { self.instance.get_physical_device_properties(self._phys).device_type == vk::PhysicalDeviceType::DISCRETE_GPU }
     }
 
     /// Whether the unabsorbed MLA prefill kernel (`Recorder::mla_mha_prefill`) is available (always, unless
@@ -1682,6 +1722,8 @@ mod device_select_tests {
                 vram_bytes: 4 << 30,
                 vram_free: None,
                 discrete: false,
+                integrated: true,
+                pci_bdf: None,
             },
             VkDeviceInfo {
                 index: 1,
@@ -1691,6 +1733,8 @@ mod device_select_tests {
                 vram_bytes: 8 << 30,
                 vram_free: None,
                 discrete: true,
+                integrated: false,
+                pci_bdf: None,
             },
             VkDeviceInfo {
                 index: 2,
@@ -1700,6 +1744,8 @@ mod device_select_tests {
                 vram_bytes: 16 << 30,
                 vram_free: None,
                 discrete: true,
+                integrated: false,
+                pci_bdf: None,
             },
         ]
     }

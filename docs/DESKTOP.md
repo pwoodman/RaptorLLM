@@ -35,6 +35,16 @@ The guided setup ranks local fit-checked starter picks for the selected task, th
 
 Performance displays available device readings, allocation and load measurements, and paged request history. Charts sample status rather than reconstructing historical device measurements. While generation holds the engine, cache and placement can be the last idle snapshot. Missing counters are not zero. Process-wide server counters include failed attempts and do not cover every CLI or bridge request.
 
+Device identity and sensor availability depend on the selected backend and platform. AMD Linux
+telemetry is matched to a Vulkan device by its full PCI address when available; missing identity
+or sensors do not establish zero usage. A Vulkan heap-based placement estimate is not live free
+VRAM. The current matching and desktop reporting changes await runtime verification.
+
+About uses the executor's backend name for its summary, without exposing the device descriptor.
+CPU-only Xing reports CPU; a Xing Vulkan context is described as “Hybrid (GPU use unverified).”
+This label describes the configured execution path, not proof that GPU work was dispatched or
+that CPU fallback did not occur.
+
 The engine pager occupancy excludes executor-owned contiguous KV buffers. The queue count covers only the native batch queue. Throughput charts repeat the last completed request rather than showing live decode. Load-profile bars compare per-layer durations, not a reconstructed timeline; process-wide page faults include soft faults. The retained-history cache ratio and latency histogram exclude records without the needed measurements.
 
 The load profile shows per-layer expert-cache counters when the executor supplies them. These counters come from the idle snapshot at profile fetch and can become stale. Layer rows also show whether the loader flagged CPU fallback; “not flagged” does not prove CPU work was absent. Per-layer load measurements are available only for instrumented executors. Vulkan upload copy and wait totals describe loader-thread work, not GPU DMA durations. The current data has no event offsets, so it cannot show an upload waterfall.
@@ -54,6 +64,14 @@ The fixed-prompt benchmark is explicitly started in Performance and uses the ord
 Filter the local library by name or path, quantization and architecture, and sort by name, size or last retained request. Last-request ordering uses only the request history loaded in the desktop and includes failed requests. The displayed indexed size includes components. Matching starter files show a setup fit estimate, not a guarantee; other files show fit unknown. The download view shows free space when available; the server checks queued transfers and a reserve before starting or resuming a job. Opt in on a download to load and open chat after verification; the choice lasts only for that session and requires one unambiguous indexed text model.
 
 When switching to a model that is not loaded, choose **Keep current** to cancel without sending your draft, or **Unload & switch** to replace the loaded model. **Run side by side** is offered only when the selected discrete Vulkan GPU reports enough free VRAM for the estimated weights, components, context caches and working space. The desktop rechecks before loading. Both models stay in memory, but the engine processes replies one model at a time.
+
+When GPU capacity is unknown, the server requires an explicit unload before admitting a distinct
+top-level GPU candidate alongside another loading or resident GPU candidate. CPU-only models are
+excluded; HIP capacity is unknown when the server cannot identify its device. The guard permits
+one GPU candidate but does not establish that its projector or other auxiliary components fit in
+memory, and does not prohibit ordinary same-model multimodal use. The desktop's existing
+side-by-side policy above remains separate and can be more restrictive. The admission changes
+await runtime verification.
 
 Under **Settings → Runtime**, choose an idle timeout and select **Apply settings**. Each model unloads independently after 15 minutes by default. Choose **Never** to disable the timer, or enter a custom time up to 24 hours. Unloading releases memory without deleting models or conversations.
 

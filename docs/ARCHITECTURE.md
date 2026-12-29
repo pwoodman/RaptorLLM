@@ -30,6 +30,12 @@ flowchart TD
 | `raptor-sysfs` | `amdgpu` sysfs / hwmon telemetry (VRAM, GTT, power, temperature, load) and the VRAM / idle governor. |
 | `raptor-app` | The `raptor-server` server binary and the `raptor` command line. |
 
+Vulkan is the shared native GPU path for eligible AMD and NVIDIA devices; it is not a CUDA
+backend. HIP is a separate AMD-specific path. Device eligibility and a reported backend do not
+establish numerical correctness or prove that a particular inference dispatched on the GPU.
+NVIDIA Vulkan inference remains unverified; the observed Radeon Muse smoke tests do not establish
+general model or device coverage.
+
 ## Executors
 
 `NativeEngine` (in `raptor-engine`) owns one executor, chosen by architecture and backend:
@@ -45,7 +51,7 @@ flowchart TD
 | `Dory2VkExec`, `Dory2CpuExec` | `dory2` | Vulkan / CPU reference |
 | `ZayaVkExec`, `ZayaCpuExec` | `zaya1` | Vulkan / CPU reference |
 | `DeltaMlaVkExec`, `DeltaMlaCpuExec` | `gigachat4`, `raon1` | Vulkan (experts in VRAM, host memory or the file) / CPU reference |
-| `XingExec` | `xing4_0` | Vulkan (+ CPU for offloaded experts) |
+| `XingExec` | `xing4_0` | Vulkan and CPU hybrid, or CPU-only fallback |
 | `InklingExec` | `inkling2_loop` | Vulkan (+ host memory for experts that do not fit VRAM) |
 | `HipExec`, `XingHipExec`, `InklingHipExec` | dense / hybrid / MoE architectures with HIP support | HIP |
 | `CpuExec` | dense and hybrid models | CPU |
@@ -167,10 +173,32 @@ process one request at a time.
 
 ## Memory planning for large models
 
-At load time RaptorLLM measures free VRAM and sizes the KV cache to fit, shrinking the context if
-necessary. MoE models place as many expert layers as fit in VRAM and keep the rest in host
+At load time RaptorLLM uses available memory information to plan the KV cache and may shrink the
+context. For Vulkan, AMD-specific Linux telemetry is used only when the selected adapter exposes
+a PCI address that uniquely matches an AMD DRM device. Otherwise the selected device's Vulkan
+memory budget is used when available. Some planning paths fall back to heap capacity less a
+reserve; that is an estimate, not a live free-memory measurement or a guarantee of safe admission.
+Without usable identity or telemetry, a reading can be unknown. The selected context retains its
+own PCI identity; pre-context planning enumerates separately and does not attest later physical
+device identity. MoE models place as many expert layers as fit in VRAM and keep the rest in host
 memory (GTT, read over PCIe) or, for Xing, compute them on the CPU. Inkling prioritizes its
 looped middle layers for VRAM because they run three times per token.
+
+Rust callers constructing `GpuDeviceInfo` or `VkDeviceInfo` with struct literals must supply the
+new `integrated` and `pci_bdf` fields; `GpuDeviceInfo` also adds `vram_free`. The PCI address and
+free-memory reading are optional: use `None` when unknown rather than inventing an identity or
+measurement. `integrated` reflects the Vulkan device type, not a guess from its name.
+
+These identity and planning changes have not yet been validated on mixed or multiple GPU systems.
+Some model-specific unknown-memory and growth fallbacks remain; a capacity estimate is not proof
+that a model or its growing cache will fit.
+
+When the server cannot determine GPU capacity, its admission guard requires an explicit unload
+before admitting a distinct top-level GPU candidate alongside another loading or resident GPU
+candidate. CPU-only models are excluded; HIP capacity is unknown when its device is not
+identified. The guard permits a single GPU candidate but does not prove that projectors or other
+auxiliary components fit, and does not prohibit normal same-model multimodal use. This behavior
+awaits runtime validation.
 
 ## Power management
 

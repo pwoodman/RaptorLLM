@@ -9,12 +9,34 @@ use raptor_vk::VkContext;
 
 const AMD: u32 = 0x1002;
 
-/// amdgpu telemetry, only when `ctx` is an AMD device.
+/// Load-planning estimate; a heap-based result is not a live free-memory measurement.
+pub(crate) fn selected_placement_estimate(device: &crate::GpuDeviceInfo, telemetry: Option<GpuTelemetry>) -> u64 {
+    if let Some(t) = telemetry {
+        return t.effective_free_bytes();
+    }
+    let host = if device.discrete {
+        0
+    } else {
+        raptor_sysfs::amdgpu::host_memory().available_bytes
+    };
+    selected_placement_estimate_with_host(device, host)
+}
+
+fn selected_placement_estimate_with_host(device: &crate::GpuDeviceInfo, host_available: u64) -> u64 {
+    let free = device.vram_free.unwrap_or_else(|| device.vram_bytes.saturating_sub(768 << 20));
+    if !device.discrete && host_available > 0 {
+        free.min(host_available)
+    } else {
+        free
+    }
+}
+
+/// amdgpu telemetry only for the physical device used by `ctx`.
 pub fn amd_telemetry(ctx: &VkContext) -> Option<GpuTelemetry> {
     if ctx.vendor_id() != AMD {
         return None;
     }
-    raptor_sysfs::amdgpu::discover_amd_gpu()
+    raptor_sysfs::amdgpu::discover_amd_gpu_by_pci(ctx.pci_bdf()?)
         .map(|d| d.telemetry())
         .filter(|t| t.vram_total_bytes > 0)
 }
@@ -49,4 +71,33 @@ pub(crate) fn host_has_room(bytes: u64) -> bool {
     let mb = std::env::var("RAPTOR_PARK_RESERVE_MB").ok().and_then(|v| v.parse::<u64>().ok());
     let want = bytes + (mb.unwrap_or(2048) << 20);
     clamp_to_host(want) == want
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_discrete_unknown_budget_is_clamped_to_host() {
+        let device = crate::GpuDeviceInfo {
+            index: 0,
+            name: "unclassified".into(),
+            vendor_id: 0,
+            subgroup_size: 32,
+            vram_bytes: 8 << 30,
+            discrete: false,
+            integrated: false,
+            vram_free: None,
+            pci_bdf: None,
+        };
+        assert_eq!(selected_placement_estimate_with_host(&device, 1 << 30), 1 << 30);
+        assert_eq!(selected_placement_estimate_with_host(&device, 0), (8 << 30) - (768 << 20));
+        let live = crate::GpuDeviceInfo {
+            vram_free: Some(4 << 30),
+            ..device.clone()
+        };
+        assert_eq!(selected_placement_estimate_with_host(&live, 1 << 30), 1 << 30);
+        let discrete = crate::GpuDeviceInfo { discrete: true, ..device };
+        assert_eq!(selected_placement_estimate_with_host(&discrete, 1 << 30), (8 << 30) - (768 << 20));
+    }
 }

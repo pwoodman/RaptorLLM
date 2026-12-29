@@ -147,6 +147,44 @@ pub fn discover_amd_gpu() -> Option<GpuDevice> {
     discover_amd_gpu_in(Path::new("/sys/class/drm"))
 }
 
+/// Finds exactly one AMD DRM card whose device resolves to the given PCI address.
+pub fn discover_amd_gpu_by_pci(bdf: [u32; 4]) -> Option<GpuDevice> {
+    discover_amd_gpu_by_pci_in(Path::new("/sys/class/drm"), bdf)
+}
+
+fn discover_amd_gpu_by_pci_in(root: &Path, bdf: [u32; 4]) -> Option<GpuDevice> {
+    let pci = format!("{:04x}:{:02x}:{:02x}.{:x}", bdf[0], bdf[1], bdf[2], bdf[3]);
+    let mut found = None;
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let card = entry.file_name().to_string_lossy().into_owned();
+        if !card.starts_with("card") || card.len() <= 4 || !card[4..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let matches = fs::canonicalize(&dev)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|name| name == pci);
+        if !matches || read_hex(dev.join("vendor")) != Some(0x1002) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let hwmon_path = fs::read_dir(dev.join("hwmon"))
+            .ok()
+            .and_then(|rd| rd.filter_map(|e| e.ok()).map(|e| e.path()).min());
+        found = Some(GpuDevice {
+            device_id: read_hex(dev.join("device")).unwrap_or(0),
+            vendor_id: 0x1002,
+            card,
+            device_path: dev,
+            hwmon_path,
+        });
+    }
+    found
+}
+
 pub fn discover_amd_gpu_in(root: &Path) -> Option<GpuDevice> {
     let mut cards: Vec<_> = fs::read_dir(root)
         .ok()?
@@ -323,6 +361,30 @@ pub fn cpu_info() -> CpuInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn pci_discovery_requires_unique_exact_device() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("raptor-pci-test-{}", std::process::id()));
+        let drm = root.join("drm");
+        let first = root.join("0000:03:00.0");
+        let second = root.join("0000:04:00.0");
+        for dev in [&first, &second] {
+            fs::create_dir_all(dev).unwrap();
+            fs::write(dev.join("vendor"), "0x1002\n").unwrap();
+        }
+        for (card, dev) in [("card0", &first), ("card1", &second)] {
+            fs::create_dir_all(drm.join(card)).unwrap();
+            symlink(dev, drm.join(card).join("device")).unwrap();
+        }
+        assert_eq!(discover_amd_gpu_by_pci_in(&drm, [0, 3, 0, 0]).unwrap().card, "card0");
+        assert_eq!(discover_amd_gpu_by_pci_in(&drm, [0, 4, 0, 0]).unwrap().card, "card1");
+        assert!(discover_amd_gpu_by_pci_in(&drm, [0, 5, 0, 0]).is_none());
+        fs::create_dir_all(drm.join("card2")).unwrap();
+        symlink(&first, drm.join("card2/device")).unwrap();
+        assert!(discover_amd_gpu_by_pci_in(&drm, [0, 3, 0, 0]).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn meminfo_parses() {
         let m = parse_meminfo("MemTotal:       1000 kB\nMemFree: 5 kB\nMemAvailable:    400 kB\n");

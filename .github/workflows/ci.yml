@@ -67,6 +67,9 @@ jobs:
         # On its own: in the workspace check above the server and the CLI turn the GPU features back on.
         run: cargo check -p raptor-engine --no-default-features
 
+      - name: Engine with HIP only
+        run: cargo check --locked -p raptor-engine --no-default-features --features hip
+
       - name: Synthetic CPU inference without GPU features
         run: python3 ci/run_nextest.py --locked -p raptor-engine --no-default-features --test cpu_synth --test-threads=1
 
@@ -75,6 +78,28 @@ jobs:
 
       - name: Shader limits (shared memory and workgroup size, no GPU needed)
         run: python3 ci/run_nextest.py -p raptor-vk --lib -- shader_limits
+
+      - name: Synthetic GPU selection without hardware
+        run: |
+          set -eu
+          for name in \
+            selected_inventory_and_budget_follow_device \
+            missing_capacity_is_an_estimate_not_zero_or_previous_card \
+            unknown_capacity_never_plans_eviction_or_sharing \
+            cpu_and_bridge_admission_remains_distinct_from_gpu_sharing \
+            empty_inventory_rejects_only_explicit_vulkan_selection \
+            device_switch_discards_old_sample; do
+            echo "Testing state::gpu_selection_tests::$name"
+            python3 ci/run_nextest.py --locked -p raptor-server --lib --no-tests=fail --test-threads=1 -E "test(=state::gpu_selection_tests::$name)"
+          done
+          for name in \
+            kv_layout_defaults_and_overrides \
+            select_default_prefers_discrete_amd \
+            select_by_index_and_substring \
+            select_rejects_bad_index_or_name; do
+            echo "Testing context::device_select_tests::$name"
+            python3 ci/run_nextest.py --locked -p raptor-vk --lib --no-tests=fail --test-threads=1 -E "test(=context::device_select_tests::$name)"
+          done
 
       - name: Unit tests (CPU / non-GPU crates)
         # raptor-vk needs a GPU; raptor-server's end-to-end tests need models (both run on the GPU

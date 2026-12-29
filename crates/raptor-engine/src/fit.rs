@@ -258,21 +258,37 @@ pub struct FreeMem {
 
 impl FreeMem {
     pub fn now(backend: BackendKind) -> Self {
-        // sysfs describes the AMD card, which may not be the selected one.
-        let devs = crate::list_gpu_devices();
-        let selected = crate::resolve_gpu_index(&devs, crate::preferred_gpu().as_deref())
-            .ok()
-            .and_then(|i| devs.iter().find(|d| d.index == i));
-        let amd = selected.is_none_or(|d| d.vendor_id == 0x1002);
-        let amd_tel = raptor_sysfs::amdgpu::discover_amd_gpu().filter(|_| amd).map(|d| d.telemetry());
+        let selected = crate::selected_gpu_device().ok().flatten();
+        let amd_tel = if matches!(backend, BackendKind::Vulkan) {
+            selected.as_ref().and_then(crate::selected_amd_telemetry)
+        } else {
+            raptor_sysfs::amdgpu::discover_amd_gpu()
+                .filter(|_| selected.as_ref().is_none_or(|d| d.vendor_id == 0x1002))
+                .map(|d| d.telemetry())
+        };
         let gtt = amd_tel.and_then(|t| (t.gtt_total_bytes > 0).then(|| t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes)));
-        let uma = amd_tel.map_or_else(|| selected.is_some_and(|d| !d.discrete), |t| t.is_apu());
+        let shared = selected.as_ref().is_some_and(|d| {
+            if matches!(backend, BackendKind::Vulkan) {
+                d.integrated
+            } else {
+                !d.discrete
+            }
+        });
+        let uma = amd_tel.map_or(shared, |t| t.is_apu());
+        #[cfg(feature = "vulkan")]
+        let vram = if matches!(backend, BackendKind::Vulkan) {
+            selected.as_ref().map(|d| crate::gpu_mem::selected_placement_estimate(d, amd_tel))
+        } else {
+            load_free_vram(backend)
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let vram = load_free_vram(backend);
         Self {
-            vram: load_free_vram(backend),
+            vram,
             host: host_available(),
             gtt,
             uma,
-            shared: selected.is_some_and(|d| !d.discrete),
+            shared,
         }
     }
 

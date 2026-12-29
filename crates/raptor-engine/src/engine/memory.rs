@@ -222,7 +222,7 @@ fn plan_memory_with(
         let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
         // Room for the rings once the requested context has its pages, and (dense Vulkan models, see
         // `VkExec`'s placement) without pushing layers to host memory.
-        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes)) {
+        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(backend, free_vram, weight_bytes)) {
             let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
             let mut room = budget.saturating_sub(pages);
             if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
@@ -274,7 +274,7 @@ fn plan_memory_with(
         let budget = if host_budget {
             host_kv_budget()
         } else {
-            vram_kv_budget(free_vram, weight_bytes)
+            vram_kv_budget(backend, free_vram, weight_bytes)
         };
         if let Some(budget) = budget {
             let budget = budget.saturating_sub(budget_offset);
@@ -426,23 +426,14 @@ fn moe_layer_count(g: &GgufFile, arch: &str) -> usize {
         .count()
 }
 
-/// Free VRAM at load, for expert placement and the KV budget: the amdgpu telemetry, else (other Vulkan GPUs, Windows) the selected device's
-/// `VK_EXT_memory_budget` free bytes, else its device-local heap size less a 768 MiB desktop reserve.
-/// The sysfs figure is read only for an AMD device: with an NVIDIA card selected next to an amdgpu iGPU, sysfs
-/// describes the iGPU.
+/// Load planning uses matched amdgpu telemetry or the selected Vulkan device's live budget.
+/// Without a live budget, the heap minus a desktop reserve remains an estimate, not measured free memory.
 pub(super) fn placement_free_vram(backend: BackendKind) -> Option<u64> {
     #[cfg(feature = "vulkan")]
     if matches!(backend, BackendKind::Vulkan) {
-        let devs = raptor_vk::VkContext::list_devices().ok()?;
-        let d = devs.get(raptor_vk::VkContext::selected_device_index(&devs).ok()?)?;
-        if d.vendor_id == 0x1002 {
-            if let Some(f) = vram_total_free() {
-                return Some(f);
-            }
-        }
-        let free = d.vram_free.unwrap_or_else(|| d.vram_bytes.saturating_sub(768 << 20));
-        // An integrated GPU's heap is system RAM.
-        return Some(if d.discrete { free } else { crate::gpu_mem::clamp_to_host(free) });
+        let d = crate::selected_gpu_device().ok()??;
+        let telemetry = crate::selected_amd_telemetry(&d);
+        return Some(crate::gpu_mem::selected_placement_estimate(&d, telemetry));
     }
     let _ = backend;
     vram_total_free()
@@ -643,8 +634,15 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
 }
 
 /// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin (512 MiB on an AMD APU).
-fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
-    let apu = raptor_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
+fn vram_kv_budget(backend: BackendKind, free: Option<u64>, weight_bytes: u64) -> Option<u64> {
+    let apu = if matches!(backend, BackendKind::Vulkan) {
+        crate::selected_gpu_device()
+            .ok()
+            .flatten()
+            .is_some_and(|d| crate::selected_amd_telemetry(&d).map_or(d.vendor_id == 0x1002 && d.integrated, |t| t.is_apu()))
+    } else {
+        raptor_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu())
+    };
     let margin = if apu { 512 << 20 } else { 768 << 20 };
     Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
 }

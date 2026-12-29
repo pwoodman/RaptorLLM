@@ -26,7 +26,7 @@ pub fn set_preferred_gpu(selector: Option<String>) {
     }
 }
 
-fn preferred_gpu() -> Option<String> {
+pub fn preferred_gpu() -> Option<String> {
     if let Ok(g) = PREFERRED_GPU.read() {
         if let Some(over) = g.as_ref() {
             return over.clone();
@@ -36,6 +36,94 @@ fn preferred_gpu() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+}
+
+fn resolve_gpu_selector(
+    count: i32,
+    selector: Option<&str>,
+    mut name: impl FnMut(i32) -> Result<String, HipError>,
+) -> Result<i32, HipError> {
+    let selector = selector.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    if count <= 0 {
+        return Err(HipError::InvalidArg("no HIP devices found".into()));
+    }
+    let Some(sel) = selector else {
+        return Ok(0);
+    };
+    if let Ok(idx) = sel.parse::<i32>() {
+        if idx >= 0 && idx < count {
+            return Ok(idx);
+        }
+        if sel.len() < 3 {
+            return Err(HipError::InvalidArg(format!(
+                "RAPTOR_GPU={sel} out of range (found {count} HIP devices)"
+            )));
+        }
+    }
+    let needle = sel.to_ascii_lowercase();
+    let mut names = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let found = name(i)?;
+        if found.to_ascii_lowercase().contains(&needle) {
+            return Ok(i);
+        }
+        names.push(format!("[{i}] {found}"));
+    }
+    Err(HipError::InvalidArg(format!(
+        "RAPTOR_GPU={sel:?} matched no HIP device (available: {})",
+        names.join(", ")
+    )))
+}
+
+fn resolve_with_api(api: &HipApi, selector: Option<&str>) -> Result<i32, HipError> {
+    let mut count: c_int = 0;
+    api.check(unsafe { (api.get_device_count)(&mut count) })?;
+    resolve_gpu_selector(count, selector, |device_id| {
+        let mut name = [0u8; 256];
+        api.check(unsafe { (api.device_get_name)(name.as_mut_ptr() as *mut c_char, name.len() as c_int, device_id) })?;
+        name[name.len() - 1] = 0;
+        Ok(unsafe { CStr::from_ptr(name.as_ptr() as *const c_char) }
+            .to_string_lossy()
+            .into_owned())
+    })
+}
+
+/// Validate an intended HIP selector without selecting a device or creating a context.
+pub fn validate_gpu_selector(selector: Option<&str>) -> Result<(), HipError> {
+    let api = HipApi::load()?;
+    resolve_with_api(&api, selector).map(|_| ())
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    #[test]
+    fn auto_and_numeric_indices_do_not_scan_names() {
+        for selector in [None, Some("auto"), Some(""), Some("0"), Some("1")] {
+            let mut calls = 0;
+            let result = resolve_gpu_selector(2, selector, |_| {
+                calls += 1;
+                Err(HipError::InvalidArg("unexpected lookup".into()))
+            });
+            assert_eq!(result.unwrap(), if selector == Some("1") { 1 } else { 0 });
+            assert_eq!(calls, 0);
+        }
+        assert!(resolve_gpu_selector(0, None, |_| unreachable!()).is_err());
+        assert!(resolve_gpu_selector(2, Some("9"), |_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn names_numeric_substrings_and_lookup_failure() {
+        let names = ["AMD Radeon 9070", "AMD Radeon 9060"];
+        let lookup = |i: i32| Ok(names[i as usize].to_string());
+        assert_eq!(resolve_gpu_selector(2, Some("radeon 9060"), lookup).unwrap(), 1);
+        assert_eq!(resolve_gpu_selector(2, Some("9070"), lookup).unwrap(), 0);
+        assert_eq!(resolve_gpu_selector(2, Some("RADEON"), lookup).unwrap(), 0);
+        assert!(resolve_gpu_selector(2, Some("missing"), lookup).is_err());
+        assert!(resolve_gpu_selector(2, Some("999"), lookup).is_err());
+        assert!(resolve_gpu_selector(2, Some("9060"), |_| Err(HipError::InvalidArg("lookup failed".into()))).is_err());
+    }
 }
 
 /// Process-wide lock separating synchronous HIP memory operations (`hipMemcpy`, `hipMemset`)
@@ -77,6 +165,10 @@ impl HipContext {
                 "device_id {device_id} out of range (found {count} HIP devices)"
             )));
         }
+        Self::with_api(api, device_id)
+    }
+
+    fn with_api(api: HipApi, device_id: i32) -> Result<Arc<Self>, HipError> {
         api.check(unsafe { (api.set_device)(device_id) })?;
         let info = query_device_info(&api, device_id)?;
         Ok(Arc::new(Self {
@@ -89,37 +181,10 @@ impl HipContext {
     /// Initializes HIP on the device selected by [`set_preferred_gpu`] / `RAPTOR_GPU` (0-based index or
     /// case-insensitive name substring), defaulting to device `0` when unset.
     pub fn new_default() -> Result<Arc<Self>, HipError> {
-        let sel = preferred_gpu();
-        let Some(sel) = sel.as_deref() else {
-            return Self::new(0);
-        };
         let api = HipApi::load()?;
-        let mut count: c_int = 0;
-        api.check(unsafe { (api.get_device_count)(&mut count) })?;
-        if let Ok(idx) = sel.parse::<i32>() {
-            if idx >= 0 && idx < count {
-                return Self::new(idx);
-            }
-            if sel.len() < 3 {
-                return Err(HipError::InvalidArg(format!(
-                    "RAPTOR_GPU={sel} out of range (found {count} HIP devices)"
-                )));
-            }
-        }
-        let needle = sel.to_ascii_lowercase();
-        let mut names = Vec::with_capacity(count.max(0) as usize);
-        for i in 0..count {
-            if let Ok(info) = query_device_info(&api, i) {
-                if info.name.to_ascii_lowercase().contains(&needle) {
-                    return Self::new(i);
-                }
-                names.push(format!("[{i}] {}", info.name));
-            }
-        }
-        Err(HipError::InvalidArg(format!(
-            "RAPTOR_GPU={sel:?} matched no HIP device (available: {})",
-            names.join(", ")
-        )))
+        let sel = preferred_gpu();
+        let device_id = resolve_with_api(&api, sel.as_deref())?;
+        Self::with_api(api, device_id)
     }
 
     pub fn library_name(&self) -> &str {

@@ -20,7 +20,10 @@ pub use kernels::{HipKernels, HipWType};
 pub use moe_ops::{HipMoeOps, INK_ATTN_PART_FLOATS_PER_HEAD};
 pub use qwen4_ops::HipQwen4Ops;
 pub use rtc::{fast_math_enabled, Hiprtc};
-pub use runtime::{set_preferred_gpu, HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule, HipPinnedBuffer, HipStream};
+pub use runtime::{
+    preferred_gpu, set_preferred_gpu, validate_gpu_selector, HipBuffer, HipContext, HipEvent, HipFunction, HipGraphExec, HipModule,
+    HipPinnedBuffer, HipStream,
+};
 
 use std::ffi::c_int;
 

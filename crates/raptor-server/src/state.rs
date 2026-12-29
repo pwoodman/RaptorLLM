@@ -5,8 +5,7 @@ use raptor_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBrid
 use raptor_gguf::catalog::{is_speech_arch, scan_with_issues, CatalogEntry, ScanIssue};
 use raptor_gguf::preset::Presets;
 use raptor_sysfs::{
-    cpu_info, discover_amd_gpu, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState,
-    VramBudgetConfig, VramGovernor,
+    cpu_info, host_memory, Admission, CpuInfo, GpuDevice, GpuTelemetry, HostMemory, ModelResidencyState, VramBudgetConfig, VramGovernor,
 };
 use raptor_tok::template::resolve_template;
 use serde::Serialize;
@@ -18,6 +17,117 @@ use tokio::sync::Mutex;
 
 mod admission;
 pub use admission::{LoadChoice, LoadConflict};
+
+const ESTIMATED_GPU_BYTES: u64 = 12 << 30;
+
+fn selected_device<'a>(
+    devices: &'a [raptor_engine::GpuDeviceInfo],
+    selector: Option<&str>,
+    backend: BackendKind,
+) -> Option<&'a raptor_engine::GpuDeviceInfo> {
+    if backend != BackendKind::Vulkan {
+        return None;
+    }
+    let index = raptor_engine::resolve_gpu_index(devices, selector).ok()?;
+    devices.iter().find(|device| device.index == index)
+}
+
+fn gpu_budget(device: Option<&raptor_engine::GpuDeviceInfo>, telemetry: Option<GpuTelemetry>, host_available: u64) -> (u64, bool) {
+    if let (Some(device), Some(t)) = (device, telemetry) {
+        if device.vendor_id == 0x1002 && device.integrated && t.is_apu() && t.vram_total_bytes > 0 {
+            let total = t.effective_total_bytes();
+            return (if host_available > 0 { total.min(host_available) } else { total }, false);
+        }
+    }
+    match device.map(|d| d.vram_bytes).filter(|&bytes| bytes > 0) {
+        Some(bytes) => (bytes, false),
+        None => (ESTIMATED_GPU_BYTES, true),
+    }
+}
+
+fn report_estimated_budget(estimated: bool) {
+    if estimated {
+        tracing::warn!("selected GPU capacity unavailable; simultaneous model admission requires an explicit unload");
+    }
+}
+
+fn gpu_candidate(backend: BackendKind, bridge: bool) -> bool {
+    bridge || backend != BackendKind::CpuAvx2
+}
+
+fn validate_gpu_selector(
+    devices: &[raptor_engine::GpuDeviceInfo],
+    selector: Option<&str>,
+    backend: BackendKind,
+    validate_hip: impl FnOnce(Option<&str>) -> Result<(), String>,
+) -> Result<(), String> {
+    match backend {
+        BackendKind::Hip => validate_hip(selector)?,
+        BackendKind::Vulkan if selector.is_some() || !devices.is_empty() => {
+            raptor_engine::resolve_gpu_index(devices, selector)?;
+        }
+        BackendKind::CpuAvx2 if !devices.is_empty() => {
+            raptor_engine::resolve_gpu_index(devices, selector)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn planned_evictions(
+    g: &VramGovernor,
+    id: &str,
+    bytes: u64,
+    unknown: bool,
+    native: bool,
+    cpu_only: &[String],
+) -> Result<Vec<String>, String> {
+    if unknown {
+        if g.snapshot().iter().any(|m| {
+            m.id != id
+                && !cpu_only.contains(&m.id)
+                && matches!(
+                    m.state,
+                    ModelResidencyState::Loading | ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident
+                )
+        }) {
+            return Err("GPU capacity is unavailable. Unload the other model explicitly, then retry.".into());
+        }
+        return Ok(Vec::new());
+    }
+    Ok(match g.plan(bytes) {
+        Admission::Fits => Vec::new(),
+        Admission::EvictFirst(v) => v,
+        Admission::TooLarge if native => g
+            .snapshot()
+            .into_iter()
+            .filter(|m| m.state == ModelResidencyState::CoResident)
+            .map(|m| m.id)
+            .collect(),
+        Admission::TooLarge => Vec::new(),
+    })
+}
+
+fn selected_sysfs_device(device: Option<&raptor_engine::GpuDeviceInfo>) -> Option<GpuDevice> {
+    device
+        .filter(|d| d.vendor_id == 0x1002)
+        .and_then(|d| d.pci_bdf)
+        .and_then(raptor_sysfs::amdgpu::discover_amd_gpu_by_pci)
+}
+
+#[derive(Default)]
+struct DeviceTelemetryCache {
+    selected_sysfs: Option<GpuDevice>,
+    sample: Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>,
+    capacity_unknown: bool,
+}
+
+impl DeviceTelemetryCache {
+    fn switch_device(&mut self, selected_sysfs: Option<GpuDevice>) {
+        self.selected_sysfs = selected_sysfs;
+        self.sample = None;
+    }
+}
 
 pub(crate) struct ActiveNative {
     pub(crate) id: String,
@@ -98,6 +208,7 @@ pub struct AppState {
     pub(crate) scan_lock: std::sync::Mutex<()>,
     pub presets: Presets,
     pub(crate) contexts: std::sync::RwLock<crate::contexts::Contexts>,
+    /// Legacy startup snapshot; current telemetry follows the selected device instead.
     pub gpu: Option<GpuDevice>,
     pub vk_devices: Vec<raptor_engine::GpuDeviceInfo>,
     pub hip: HipProbe,
@@ -143,7 +254,7 @@ pub struct AppState {
     vision_mmproj_cache: std::sync::Mutex<std::collections::HashMap<String, Option<std::path::PathBuf>>>,
     /// Memoized "the projector has an audio encoder" per model id (see `modalities`).
     audio_cache: std::sync::Mutex<std::collections::HashMap<String, bool>>,
-    telemetry_cache: std::sync::Mutex<Option<(Instant, Option<GpuTelemetry>, HostMemory, CpuInfo)>>,
+    telemetry_cache: std::sync::Mutex<DeviceTelemetryCache>,
     /// Last engine status read while the engine was idle, served while a generation holds it.
     active_status_cache: std::sync::Mutex<Option<ActiveEngineStatus>>,
 }
@@ -543,23 +654,13 @@ impl AppState {
         }
         let (catalog, issues) = server_catalog(&dirs, cfg.models_dirs.first());
         let presets = Presets::load(&cfg.presets_path);
-        let gpu = discover_amd_gpu();
-        let vram_total = gpu
-            .as_ref()
-            .map(|g| {
-                let t = g.telemetry();
-                if t.is_apu() && raptor_engine::amd_apu_selected() {
-                    let host = raptor_sysfs::amdgpu::host_memory().available_bytes;
-                    if host > 0 {
-                        t.effective_total_bytes().min(host)
-                    } else {
-                        t.effective_total_bytes()
-                    }
-                } else {
-                    t.effective_total_bytes()
-                }
-            })
-            .unwrap_or(12 << 30);
+        let vk_devices = raptor_engine::list_gpu_devices();
+        let selector = raptor_engine::preferred_gpu();
+        let selected = selected_device(&vk_devices, selector.as_deref(), cfg.backend);
+        let gpu = selected_sysfs_device(selected);
+        let telemetry = gpu.as_ref().map(GpuDevice::telemetry);
+        let (vram_total, estimated) = gpu_budget(selected, telemetry, host_memory().available_bytes);
+        report_estimated_budget(estimated);
         if cfg.sleep_idle_seconds == 0 {
             cfg.sleep_idle_seconds = cfg
                 .models_dirs
@@ -587,8 +688,8 @@ impl AppState {
             scan_issues: std::sync::RwLock::new(issues),
             scan_lock: std::sync::Mutex::new(()),
             presets,
-            gpu,
-            vk_devices: raptor_engine::list_gpu_devices(),
+            gpu: gpu.clone(),
+            vk_devices,
             hip: hip_probe(),
             strata: StrataBridge::probe(),
             mergen: MergenBridge::default(),
@@ -616,7 +717,11 @@ impl AppState {
             requests_total: AtomicU64::new(0),
             vision_mmproj_cache: std::sync::Mutex::new(Default::default()),
             audio_cache: std::sync::Mutex::new(Default::default()),
-            telemetry_cache: std::sync::Mutex::new(None),
+            telemetry_cache: std::sync::Mutex::new(DeviceTelemetryCache {
+                selected_sysfs: gpu,
+                sample: None,
+                capacity_unknown: estimated,
+            }),
             active_status_cache: std::sync::Mutex::new(None),
         });
         crate::hf::restore(&st);
@@ -792,15 +897,41 @@ impl AppState {
     /// On an APU (unified memory), the usable budget fluctuates with other desktop apps' RAM usage.
     /// Refresh `vram_total_bytes` to `min(effective_total, host_available + resident)` before planning evictions.
     fn refresh_uma_budget(&self, g: &mut VramGovernor) {
-        let Some(gpu) = self.gpu.as_ref() else { return };
-        let t = gpu.telemetry();
-        if !t.is_apu() || !raptor_engine::amd_apu_selected() {
+        let selector = raptor_engine::preferred_gpu();
+        let Some(device) = selected_device(&self.vk_devices, selector.as_deref(), self.cfg.backend) else {
+            return;
+        };
+        let Some(t) = raptor_engine::selected_amd_telemetry(device) else {
+            return;
+        };
+        if !device.integrated || !t.is_apu() || t.vram_total_bytes == 0 {
             return;
         }
         let host = raptor_sysfs::amdgpu::host_memory().available_bytes;
         if host > 0 {
             g.cfg.vram_total_bytes = t.effective_total_bytes().min(host.saturating_add(g.resident_bytes()));
         }
+    }
+
+    fn capacity_unknown(&self) -> bool {
+        self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner()).capacity_unknown
+    }
+
+    async fn cpu_only_models(&self) -> Vec<String> {
+        if self.cfg.backend != BackendKind::CpuAvx2 {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        if let Some((id, ..)) = self.active_meta.read().unwrap().as_ref() {
+            ids.push(id.clone());
+        }
+        ids.extend(self.parked.lock().unwrap().keys().cloned());
+        if let Some((id, _)) = self.asr.lock().await.as_ref() {
+            ids.push(id.clone());
+        }
+        let bridges = self.bridges.lock().await;
+        ids.retain(|id| !bridges.contains_key(id));
+        ids
     }
 
     pub async fn ensure_asr(&self, entry: &CatalogEntry, mmproj: Option<&std::path::Path>) -> Result<(), String> {
@@ -828,10 +959,10 @@ impl AppState {
         let evict = {
             let mut g = self.governor.lock().await;
             self.refresh_uma_budget(&mut g);
-            match g.plan(est) {
-                Admission::Fits => Vec::new(),
-                Admission::EvictFirst(v) => v,
-                Admission::TooLarge => Vec::new(),
+            if !gpu_candidate(self.cfg.backend, false) {
+                Vec::new()
+            } else {
+                planned_evictions(&g, &entry.id, est, self.capacity_unknown(), false, &[])?
             }
         };
         for old in evict {
@@ -985,8 +1116,11 @@ impl AppState {
         // Room for two full-length contexts on discrete/large-RAM hosts (prefix cache + concurrent slots).
         // On <= 16 GiB APUs, default to one full context (+ 16 pages) to avoid reserving ~1.4-2.6 GiB
         // of unified RAM upfront for a second unused context.
-        let low_ram_uma = self.gpu.as_ref().is_some_and(|g| g.telemetry().is_apu())
-            && raptor_engine::amd_apu_selected()
+        let selector = raptor_engine::preferred_gpu();
+        let low_ram_uma = selected_device(&self.vk_devices, selector.as_deref(), self.cfg.backend)
+            .filter(|d| d.integrated)
+            .and_then(raptor_engine::selected_amd_telemetry)
+            .is_some_and(|t| t.is_apu())
             && raptor_sysfs::amdgpu::host_memory().total_bytes <= (16u64 << 30);
         let max_ctx = self.requested_context(entry);
         let default_kv_pages = if low_ram_uma {
@@ -1023,11 +1157,22 @@ impl AppState {
                 return Ok((fam, multi));
             }
         }
-        let parked = self.parked.lock().unwrap().remove(&entry.id);
-        if let Some(other) = parked {
-            if other.engine.model_revision() == entry.revision {
-                return Ok(self.activate(entry, other.engine).await);
-            }
+        let parked_matches = self
+            .parked
+            .lock()
+            .unwrap()
+            .get(&entry.id)
+            .is_some_and(|other| other.engine.model_revision() == entry.revision);
+        if parked_matches {
+            let other = self.parked.lock().unwrap().remove(&entry.id).unwrap();
+            return Ok(self.activate(entry, other.engine).await);
+        }
+        let unknown = gpu_candidate(self.cfg.backend, false) && self.capacity_unknown();
+        if unknown {
+            let g = self.governor.lock().await;
+            planned_evictions(&g, &entry.id, 0, true, true, &[])?;
+        }
+        if self.parked.lock().unwrap().remove(&entry.id).is_some() {
             self.governor
                 .lock()
                 .await
@@ -1044,15 +1189,10 @@ impl AppState {
             let evict = {
                 let mut g = self.governor.lock().await;
                 self.refresh_uma_budget(&mut g);
-                match g.plan(est) {
-                    Admission::Fits => Vec::new(),
-                    Admission::EvictFirst(v) => v,
-                    Admission::TooLarge => g
-                        .snapshot()
-                        .into_iter()
-                        .filter(|m| m.state == ModelResidencyState::CoResident)
-                        .map(|m| m.id)
-                        .collect(),
+                if !gpu_candidate(self.cfg.backend, false) {
+                    Vec::new()
+                } else {
+                    planned_evictions(&g, &entry.id, est, unknown, true, &[])?
                 }
             };
             for old in evict {
@@ -1170,14 +1310,12 @@ impl AppState {
                 return Ok(h.base_addr());
             }
         }
+        let cpu_only = self.cpu_only_models().await;
         let est = entry.size_bytes + 512 * 1024 * 1024;
         let evict = {
             let mut g = self.governor.lock().await;
             self.refresh_uma_budget(&mut g);
-            match g.plan(est) {
-                Admission::EvictFirst(v) => v,
-                _ => Vec::new(),
-            }
+            planned_evictions(&g, &entry.id, est, self.capacity_unknown(), false, &cpu_only)?
         };
         for old in evict {
             self.sleep_model_locked(&old).await;
@@ -1264,27 +1402,35 @@ impl AppState {
                 })
                 .collect()
         };
-        let (gpu, host_memory, cpu) = {
+        let (gpu, host_memory, cpu, selected_gpu, gpu_devices) = {
+            let mut guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            let cached = {
-                let guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .as_ref()
-                    .and_then(|(ts, g, hm, ci)| (now.duration_since(*ts) < Duration::from_millis(400)).then_some((*g, *hm, *ci)))
-            };
-            match cached {
+            let cached = guard
+                .sample
+                .as_ref()
+                .and_then(|(ts, g, hm, ci)| (now.duration_since(*ts) < Duration::from_millis(400)).then_some((*g, *hm, *ci)));
+            let (gpu, host_memory, cpu) = match cached {
                 Some(hit) => hit,
                 None => {
-                    let g = self.gpu.as_ref().map(|d| d.telemetry());
+                    let g = guard
+                        .selected_sysfs
+                        .as_ref()
+                        .map(GpuDevice::telemetry)
+                        .filter(|t| t.vram_total_bytes > 0);
                     #[cfg(windows)]
-                    let g = g.or_else(|| crate::radeon::sample(&self.vk_devices));
+                    let g = g.or_else(|| {
+                        let selector = raptor_engine::preferred_gpu();
+                        selected_device(&self.vk_devices, selector.as_deref(), self.cfg.backend)
+                            .and_then(|_| crate::radeon::sample(&self.vk_devices))
+                    });
                     let hm = host_memory();
                     let ci = cpu_info();
-                    let mut guard = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = Some((now, g, hm, ci));
+                    guard.sample = Some((now, g, hm, ci));
                     (g, hm, ci)
                 }
-            }
+            };
+            let (selected_gpu, gpu_devices) = self.gpu_devices_status();
+            (gpu, host_memory, cpu, selected_gpu, gpu_devices)
         };
         // The batcher holds the engine lock for a whole generation: never wait for it here (the
         // status endpoint would hang until the reply finished). Serve the last idle snapshot of
@@ -1304,7 +1450,6 @@ impl AppState {
             }
         };
         let sleep_idle_seconds = self.governor.lock().await.cfg.sleep_idle_seconds;
-        let (selected_gpu, gpu_devices) = self.gpu_devices_status();
         let serving = active.as_ref().map(|a| a.id.as_str()).or_else(|| {
             models
                 .iter()
@@ -1466,7 +1611,7 @@ impl AppState {
     /// Returns `(selected_gpu_override, gpu_devices)` for status/settings responses.
     pub(crate) fn gpu_devices_status(&self) -> (Option<String>, Vec<GpuDeviceStatus>) {
         let sel = raptor_engine::preferred_gpu();
-        let chosen = raptor_engine::resolve_gpu_index(&self.vk_devices, sel.as_deref()).ok();
+        let chosen = selected_device(&self.vk_devices, sel.as_deref(), self.cfg.backend).map(|d| d.index);
         let devs = self
             .vk_devices
             .iter()
@@ -1485,17 +1630,23 @@ impl AppState {
     /// unloads it so the next load initializes on the newly selected GPU. Returns `Ok(true)` if an
     /// active model was unloaded.
     pub(crate) async fn set_gpu(&self, selector: Option<String>) -> Result<bool, String> {
+        self.set_gpu_with_validator(selector, raptor_engine::validate_hip_selector).await
+    }
+
+    async fn set_gpu_with_validator(
+        &self,
+        selector: Option<String>,
+        validate_hip: impl FnOnce(Option<&str>) -> Result<(), String>,
+    ) -> Result<bool, String> {
         let clean = selector
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
-        if !self.vk_devices.is_empty() {
-            raptor_engine::resolve_gpu_index(&self.vk_devices, clean.as_deref())?;
-        }
+        let _load_guard = self.load_lock.lock().await;
         let prev = raptor_engine::preferred_gpu();
         if prev == clean {
             return Ok(false);
         }
-        let _load_guard = self.load_lock.lock().await;
+        validate_gpu_selector(&self.vk_devices, clean.as_deref(), self.cfg.backend, validate_hip)?;
         let mut unloaded = false;
         for id in self.residents().await {
             self.sleep_model_locked(&id).await;
@@ -1510,7 +1661,17 @@ impl AppState {
         if self.asr.lock().await.take().is_some() {
             unloaded = true;
         }
+        let selected = selected_device(&self.vk_devices, clean.as_deref(), self.cfg.backend);
+        let sysfs = selected_sysfs_device(selected);
+        let telemetry = sysfs.as_ref().map(GpuDevice::telemetry);
+        let (vram_total, estimated) = gpu_budget(selected, telemetry, host_memory().available_bytes);
+        let mut governor = self.governor.lock().await;
+        let mut cache = self.telemetry_cache.lock().unwrap_or_else(|e| e.into_inner());
         raptor_engine::set_preferred_gpu(clean);
+        governor.cfg.vram_total_bytes = vram_total;
+        cache.switch_device(sysfs);
+        cache.capacity_unknown = estimated;
+        report_estimated_budget(estimated);
         Ok(unloaded)
     }
 }
@@ -1601,4 +1762,200 @@ pub struct StatusSnapshot {
     pub models: Vec<ModelStatus>,
     /// Effective settings of the currently resident native model (after VRAM/RAM clamping).
     pub active: Option<ActiveEngineStatus>,
+}
+
+#[cfg(test)]
+mod gpu_selection_tests {
+    use super::*;
+
+    fn device(index: usize, vendor_id: u32, integrated: bool, vram_bytes: u64) -> raptor_engine::GpuDeviceInfo {
+        raptor_engine::GpuDeviceInfo {
+            index,
+            name: if vendor_id == 0x1002 { "AMD" } else { "NVIDIA" }.into(),
+            vendor_id,
+            subgroup_size: 32,
+            vram_bytes,
+            discrete: !integrated,
+            integrated,
+            vram_free: None,
+            pci_bdf: Some([0, index as u32, 0, 0]),
+        }
+    }
+
+    #[test]
+    fn selected_inventory_and_budget_follow_device() {
+        let devices = [device(0, 0x1002, true, 1 << 30), device(1, 0x10de, false, 24 << 30)];
+        let nvidia = selected_device(&devices, None, BackendKind::Vulkan).unwrap();
+        assert_eq!(nvidia.index, 1);
+        let foreign = GpuTelemetry {
+            vram_total_bytes: 1 << 30,
+            gtt_total_bytes: 8 << 30,
+            ..GpuTelemetry::default()
+        };
+        assert_eq!(gpu_budget(Some(nvidia), Some(foreign), 4 << 30), (24 << 30, false));
+        let amd = selected_device(&devices, Some("0"), BackendKind::Vulkan).unwrap();
+        assert_eq!(amd.index, 0);
+        assert_eq!(gpu_budget(Some(amd), None, 4 << 30), (1 << 30, false));
+        assert_eq!(gpu_budget(None, Some(foreign), 4 << 30), (ESTIMATED_GPU_BYTES, true));
+        assert!(selected_device(&devices, Some("99"), BackendKind::Vulkan).is_none());
+        assert!(selected_device(&devices, None, BackendKind::CpuAvx2).is_none());
+        assert!(selected_device(&devices, None, BackendKind::Hip).is_none());
+    }
+
+    #[test]
+    fn missing_capacity_is_an_estimate_not_zero_or_previous_card() {
+        let unknown = device(0, 0x10de, false, 0);
+        assert_eq!(gpu_budget(Some(&unknown), None, 0), (ESTIMATED_GPU_BYTES, true));
+    }
+
+    #[test]
+    fn unknown_capacity_never_plans_eviction_or_sharing() {
+        let gib = 1u64 << 30;
+        let mut g = VramGovernor::new(VramBudgetConfig {
+            vram_total_bytes: 12 * gib,
+            compositor_headroom_bytes: 0,
+            sleep_idle_seconds: 0,
+        });
+        assert_eq!(
+            planned_evictions(&g, "second", 16 * gib, true, false, &[]).unwrap(),
+            Vec::<String>::new()
+        );
+        for state in [
+            ModelResidencyState::ActiveGpu,
+            ModelResidencyState::CoResident,
+            ModelResidencyState::Loading,
+        ] {
+            g.set_state("first", 4 * gib, state, Instant::now());
+            let error = planned_evictions(&g, "second", 4 * gib, true, false, &[]).unwrap_err();
+            assert!(error.contains("capacity is unavailable"));
+            assert_eq!(g.state_of("first"), state);
+            assert!(planned_evictions(&g, "first", 4 * gib, true, true, &[]).unwrap().is_empty());
+        }
+        g.set_state("first", 0, ModelResidencyState::WarmSleep, Instant::now());
+        assert!(planned_evictions(&g, "second", 4 * gib, true, false, &[]).unwrap().is_empty());
+        g.set_state("first", 4 * gib, ModelResidencyState::ActiveGpu, Instant::now());
+        assert!(planned_evictions(&g, "second", 4 * gib, false, false, &[]).unwrap().is_empty());
+        assert_eq!(planned_evictions(&g, "second", 9 * gib, false, false, &[]).unwrap(), vec!["first"]);
+    }
+
+    #[test]
+    fn cpu_and_bridge_admission_remains_distinct_from_gpu_sharing() {
+        let mut g = VramGovernor::new(VramBudgetConfig::default());
+        let cpu = vec!["cpu-model".to_string()];
+        g.set_state("cpu-model", 4 << 30, ModelResidencyState::ActiveGpu, Instant::now());
+        assert!(gpu_candidate(BackendKind::CpuAvx2, true));
+        assert!(planned_evictions(&g, "bridge", 4 << 30, true, false, &cpu).unwrap().is_empty());
+        g.set_state("bridge", 4 << 30, ModelResidencyState::ActiveGpu, Instant::now());
+        assert!(!gpu_candidate(BackendKind::CpuAvx2, false));
+        assert!(planned_evictions(&g, "another-bridge", 4 << 30, true, false, &cpu).is_err());
+        assert!(gpu_candidate(BackendKind::Vulkan, false));
+        assert!(planned_evictions(&g, "gpu-model", 4 << 30, true, true, &[]).is_err());
+    }
+
+    #[test]
+    fn empty_inventory_rejects_only_explicit_vulkan_selection() {
+        let no_hip = |_| -> Result<(), String> { panic!("unexpected HIP validation") };
+        assert!(validate_gpu_selector(&[], Some("0"), BackendKind::Vulkan, no_hip).is_err());
+        assert!(validate_gpu_selector(&[], None, BackendKind::Vulkan, no_hip).is_ok());
+        assert!(validate_gpu_selector(&[], Some("0"), BackendKind::CpuAvx2, no_hip).is_ok());
+        assert!(validate_gpu_selector(&[], Some("0"), BackendKind::Hip, |_| Ok(())).is_ok());
+        assert!(validate_gpu_selector(&[], Some("99"), BackendKind::Hip, |_| Err("invalid HIP device".into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_selector_switch_preserves_residents_and_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        for backend in [BackendKind::Hip, BackendKind::CpuAvx2] {
+            let mut state = AppState::new(ServerConfig {
+                backend,
+                models_dirs: Vec::new(),
+                presets_path: tmp.path().join("presets.ini"),
+                ..ServerConfig::default()
+            });
+            Arc::get_mut(&mut state).unwrap().vk_devices = vec![device(0, 0x10de, false, 8 << 30)];
+            let previous = raptor_engine::preferred_gpu();
+            let invalid = if previous.as_deref() == Some("not-a-real-device") {
+                "another-invalid-device"
+            } else {
+                "not-a-real-device"
+            };
+            {
+                let mut governor = state.governor.lock().await;
+                governor.cfg.vram_total_bytes = 12345;
+                governor.set_state("resident", 42, ModelResidencyState::ActiveGpu, Instant::now());
+            }
+            {
+                let mut cache = state.telemetry_cache.lock().unwrap();
+                cache.capacity_unknown = true;
+                cache.selected_sysfs = Some(GpuDevice {
+                    card: "fixture".into(),
+                    device_path: "fixture".into(),
+                    vendor_id: 0x1002,
+                    device_id: 1,
+                    hwmon_path: None,
+                });
+                cache.sample = Some((
+                    Instant::now(),
+                    None,
+                    HostMemory::default(),
+                    CpuInfo {
+                        avx2: false,
+                        fma: false,
+                        f16c: false,
+                        logical_cpus: 1,
+                    },
+                ));
+            }
+            let result = state
+                .set_gpu_with_validator(Some(invalid.into()), |_| {
+                    assert_eq!(backend, BackendKind::Hip, "CPU must not validate via HIP");
+                    Err("invalid HIP device".into())
+                })
+                .await;
+            assert!(result.is_err());
+            assert_eq!(raptor_engine::preferred_gpu(), previous);
+            let governor = state.governor.lock().await;
+            assert_eq!(governor.cfg.vram_total_bytes, 12345);
+            assert_eq!(governor.state_of("resident"), ModelResidencyState::ActiveGpu);
+            drop(governor);
+            let cache = state.telemetry_cache.lock().unwrap();
+            assert!(cache.capacity_unknown);
+            assert!(cache.sample.is_some());
+            assert_eq!(cache.selected_sysfs.as_ref().map(|d| d.card.as_str()), Some("fixture"));
+            drop(cache);
+            let unchanged = state
+                .set_gpu_with_validator(previous.clone(), |_| panic!("same selection must not be validated"))
+                .await;
+            assert_eq!(unchanged.unwrap(), false);
+        }
+    }
+
+    #[test]
+    fn device_switch_discards_old_sample() {
+        let amd = GpuDevice {
+            card: "fixture".into(),
+            device_path: "fixture".into(),
+            vendor_id: 0x1002,
+            device_id: 1,
+            hwmon_path: None,
+        };
+        let mut cache = DeviceTelemetryCache {
+            selected_sysfs: Some(amd),
+            sample: Some((
+                Instant::now(),
+                Some(GpuTelemetry::default()),
+                HostMemory::default(),
+                CpuInfo {
+                    avx2: false,
+                    fma: false,
+                    f16c: false,
+                    logical_cpus: 1,
+                },
+            )),
+            capacity_unknown: false,
+        };
+        cache.switch_device(None);
+        assert!(cache.selected_sysfs.is_none());
+        assert!(cache.sample.is_none());
+    }
 }

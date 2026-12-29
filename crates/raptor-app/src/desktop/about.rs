@@ -17,7 +17,13 @@ impl AboutState {
         self.backend = match status["active"]["backend"].as_str().map(str::to_ascii_lowercase).as_deref() {
             Some("vulkan" | "vk" | "native-vulkan") => Some("Vulkan"),
             Some("hip" | "native-hip") => Some("HIP"),
-            Some("cpu" | "native-cpu") => Some("CPU"),
+            Some("cpu" | "native-cpu" | "cpu-avx2") => Some("CPU"),
+            Some(s) if s.starts_with("cpu (") && s.ends_with(')') => Some("CPU"),
+            Some(s) if (s.starts_with("cpu-xing4 (") || s.starts_with("cpu-inkling (")) && s.ends_with(')') => Some("CPU"),
+            Some(s) if s.starts_with("xing4-hybrid (") && s.ends_with(')') => Some("Hybrid (GPU use unverified)"),
+            Some(s) if s.starts_with("vulkan-inkling-1sub (") && s.ends_with(')') => Some("Hybrid (GPU use unverified)"),
+            Some(s) if s.starts_with("vulkan (") && s.ends_with(')') => Some("Vulkan"),
+            Some(s) if s.starts_with("hip (") && s.ends_with(')') => Some("HIP"),
             _ => None,
         };
         self.drive_version = status["drive_version"]
@@ -137,6 +143,31 @@ pub fn show_welcome(ctx: &egui::Context, state: &mut AboutState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_classifies_executor_names_without_exposing_descriptors() {
+        let mut state = AboutState::default();
+        for (name, expected) in [
+            ("vulkan (NVIDIA device)", Some("Vulkan")),
+            ("Vulkan (qwen4exp)", Some("Vulkan")),
+            ("HIP (AMD device, gfx1100)", Some("HIP")),
+            ("cpu-avx2", Some("CPU")),
+            ("CPU (qwen4exp reference)", Some("CPU")),
+            ("cpu-xing4 (gpu_moe=0, cpu_moe=4)", Some("CPU")),
+            ("cpu-inkling (cpu_moe=4)", Some("CPU")),
+            ("xing4-hybrid (gpu_moe=0, cpu_moe=4)", Some("Hybrid (GPU use unverified)")),
+            (
+                "vulkan-inkling-1sub (device, gpu_moe=1, cpu_moe=2)",
+                Some("Hybrid (GPU use unverified)"),
+            ),
+            ("vulkan-ish", None),
+            ("hip (unterminated", None),
+            ("/private/file", None),
+        ] {
+            state.update_status(&serde_json::json!({"active": {"backend": name}}));
+            assert_eq!(state.backend, expected, "{name}");
+        }
+    }
 
     #[test]
     fn status_whitelist_and_headless_dialog_render() {

@@ -538,6 +538,11 @@ pub struct XingExec {
     hidden: Vec<f32>,
 }
 
+fn xing_backend_name(has_vulkan: bool, gpu_moe: usize, cpu_moe: usize) -> String {
+    let kind = if has_vulkan { "xing4-hybrid" } else { "cpu-xing4" };
+    format!("{kind} (gpu_moe={gpu_moe}, cpu_moe={cpu_moe})")
+}
+
 impl XingExec {
     pub fn new(g: Arc<GgufFile>, use_vulkan: bool, max_ctx: usize, n_cpu_moe: usize) -> Result<Self, EngineError> {
         let cfg = XingConfig::from_gguf(&g)?;
@@ -1235,7 +1240,11 @@ impl Executor for XingExec {
     }
 
     fn name(&self) -> String {
-        format!("xing4-hybrid (gpu_moe={}, cpu_moe={})", self.gpu_moe_layers, self.cpu_moe_layers)
+        #[cfg(feature = "vulkan")]
+        let has_vulkan = self.vk.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let has_vulkan = false;
+        xing_backend_name(has_vulkan, self.gpu_moe_layers, self.cpu_moe_layers)
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -2935,6 +2944,15 @@ impl XingExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_name_distinguishes_cpu_and_hybrid() {
+        let cpu = xing_backend_name(false, 0, 4);
+        assert_eq!(cpu, "cpu-xing4 (gpu_moe=0, cpu_moe=4)");
+        assert!(cpu.starts_with("cpu"));
+        assert_eq!(xing_backend_name(true, 2, 2), "xing4-hybrid (gpu_moe=2, cpu_moe=2)");
+        assert_eq!(xing_backend_name(true, 0, 4), "xing4-hybrid (gpu_moe=0, cpu_moe=4)");
+    }
 
     #[test]
     #[ignore]

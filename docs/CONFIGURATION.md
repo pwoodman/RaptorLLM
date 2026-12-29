@@ -28,11 +28,11 @@ Set **Thinking → On** to reveal the effort slider (Low, Medium or High). Effor
 | `--extra-models-dir DIR` | â€” | A second directory to scan. |
 | `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
 | `--sleep-idle-seconds N` | `900` | A positive value overrides the idle timeout at startup. Omit the flag or pass `0` to use the saved Settings value, then `sleep-idle-seconds` in the preset file's `[*]` section, then 15 minutes. A saved or preset value of `0` disables idle unloading. |
-| `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and to the VRAM free at load time. |
+| `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and, when a memory budget is available, by the load-time memory plan. Some paths use an estimate rather than measured free VRAM. |
 | `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `RAPTOR_NATIVE_VISION`. |
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `RAPTOR_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1Ã— + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `raptor-server` defaults to one context window plus 16 pages instead of two. Also `RAPTOR_KV_PAGES`. |
-| `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |
+| `--backend vk\|hip\|cpu` | `vk` | Vulkan is the shared GPU path for eligible AMD and NVIDIA devices; HIP is a separate AMD-specific path needing the ROCm runtime. CPU is the reference/fallback backend. A backend label alone does not prove GPU dispatch. |
 | `--api-key KEY` | â€” | Require a full-access key on the main and compatibility ports for `/v1/*` and `/metrics`. Repeat for multiple keys. Also `RAPTOR_API_KEY`. |
 | `--share-port N` | off | Start a separate inference API on `127.0.0.1:N` for an HTTPS tunnel or proxy. Requires local-only administration. |
 | `--share-key KEY` | â€” | Repeat for multiple guest keys, or use `RAPTOR_SHARE_KEYS` with a comma-separated list. |
@@ -40,6 +40,29 @@ Set **Thinking → On** to reveal the effort slider (Low, Medium or High). Effor
 | `--share-lan` | off | Bind the guest port to all IPv4 interfaces over unencrypted HTTP. |
 
 Logging uses `RUST_LOG` (e.g. `RUST_LOG=info`).
+
+The Vulkan GPU selector accepts an eligible-device index or a name substring. Automatic selection
+prefers discrete devices and then AMD; matching names select the first match. A numeric value
+first selects an index, and an out-of-range value of at least three digits can match a model name.
+`raptor-cli hw` prints the eligible devices and marks the selected one, but a selection error in
+that output does not itself make the command fail. Enumeration and selection do not prove inference
+or physical device identity across later process launches.
+
+HIP resolves the selector against HIP devices, whose indices need not match Vulkan indices. With
+no selector it uses HIP device 0. Names match case-insensitively and select the first match; a
+numeric value first selects an index, with an out-of-range value of at least three digits also
+tried as a name substring. Qwen4's HIP executor uses the same HIP preference. Selection and
+validation do not prove that the requested model ran on that device; HIP can fall back to Vulkan
+for some models. When changing the server's HIP selector, it validates the new preference before
+unloading residents; an unchanged preference does not trigger validation. These selector changes
+await runtime verification.
+
+For Vulkan memory planning, AMD Linux telemetry is associated only through a unique full PCI
+address match to the selected device. If no match is available, the Vulkan memory budget may be
+used; where that is unavailable, some paths use a heap-based estimate or leave memory unknown.
+An estimate is not a live free-memory reading or a safety guarantee. Identity matching and
+NVIDIA inference remain unverified on the target hardware. See
+[memory planning](ARCHITECTURE.md#memory-planning-for-large-models).
 
 Single-request text prefill uses segments of at most 64 tokens for cooperative request checks.
 The batcher also caps chunked prompt work between decode steps at 64 tokens; `RAPTOR_BATCH_PREFILL_CHUNK`

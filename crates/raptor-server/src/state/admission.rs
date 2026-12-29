@@ -114,7 +114,8 @@ impl AppState {
             } else {
                 let state = self.clone();
                 let target = entry.clone();
-                let mut conflict = tokio::task::spawn_blocking(move || state.conflict(&target, residents))
+                let cpu_only = self.cpu_only_models().await;
+                let mut conflict = tokio::task::spawn_blocking(move || state.conflict(&target, residents, &cpu_only))
                     .await
                     .map_err(|e| e.to_string())?;
                 if conflict.residents.contains(&entry.id) {
@@ -136,16 +137,23 @@ impl AppState {
         Ok(None)
     }
 
-    fn conflict(&self, target: &CatalogEntry, residents: Vec<String>) -> LoadConflict {
+    fn conflict(&self, target: &CatalogEntry, residents: Vec<String>, cpu_only: &[String]) -> LoadConflict {
         let catalog = self.catalog();
         let required = self.full_gpu_bytes(target, &catalog);
-        let available = raptor_engine::fit::live_vram().and_then(|(total, free)| {
-            let used = residents.iter().try_fold(0u64, |sum, id| {
-                let model = catalog.iter().find(|m| &m.id == id)?;
-                sum.checked_add(self.full_gpu_bytes(model, &catalog)?)
-            })?;
-            Some(share_budget(total, free, used))
-        });
+        let bridge = !is_speech_arch(&target.arch) && self.engine_kind(target) != "native-vulkan";
+        let unknown = self.capacity_unknown()
+            && gpu_candidate(self.cfg.backend, bridge)
+            && residents.iter().any(|id| id != &target.id && !cpu_only.contains(id));
+        let available = (!unknown)
+            .then(|| raptor_engine::fit::live_vram())
+            .flatten()
+            .and_then(|(total, free)| {
+                let used = residents.iter().try_fold(0u64, |sum, id| {
+                    let model = catalog.iter().find(|m| &m.id == id)?;
+                    sum.checked_add(self.full_gpu_bytes(model, &catalog)?)
+                })?;
+                Some(share_budget(total, free, used))
+            });
         LoadConflict {
             residents,
             required,

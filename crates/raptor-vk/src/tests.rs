@@ -1312,6 +1312,18 @@ fn mla_mha_prefill_bench_case(c: &Arc<VkContext>, nh: usize, nope: usize, vdim: 
 #[test]
 fn vk_moe_topk_softmax_matches_cpu() {
     let c = ctx();
+    let kind = if c.is_discrete() {
+        "discrete"
+    } else if c.is_integrated() {
+        "integrated"
+    } else {
+        "other"
+    };
+    eprintln!(
+        "RAPTOR_GPU_CHECK vendor={:04x} type={kind} index={}",
+        c.vendor_id(),
+        c.selection_index()
+    );
     let mut rng = Lcg(31337);
     let (nexp, nused, batch) = (128usize, 8usize, 3usize);
     let logits: Vec<f32> = (0..nexp * batch).map(|_| rng.f() * 4.0).collect();
