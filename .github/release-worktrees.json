@@ -9,6 +9,13 @@
         "AGENTS.md"
       ]
     },
+    "codex/blood-microtest": {
+      "changes": "67579222d11705f43fea02cbd4a8047a6404f16e76dfff36bec8fcc053de3424",
+      "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
+      "decision": "deferred",
+      "reason": "The standalone Blood experiment checks the fixed 24-byte GGUF prefix against the Rust reader. It has its own toolchain and synthetic fixtures. The v2 package builds and tests the Rust reader directly.",
+      "evidence": ["crates/raptor-gguf/src/gguf.rs", "docs/FEATURE-MAP.md"]
+    },
     "codex/ci-build-speed": {
       "changes": "37deb6f77063c990bd1442d3468d36085d47273bd523b7817f0019032743b539",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
