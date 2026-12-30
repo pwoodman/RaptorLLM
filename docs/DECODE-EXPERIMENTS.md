@@ -56,13 +56,45 @@ On 30 December 2026, a Kaggle Tesla T4 test used 744 generated token IDs per fix
 
 The candidate keeps numbered tool excerpts out of the prompt's token and cache keys. For an ordinary greedy API request, `RAPTOR_NUMBERED_LOOKUP=1` allows up to four recent OpenCode Read results to supply proposals after a raw-source lookup miss. Both arms must use the same `RAPTOR_LOOKUP_BLOCK` verifier reservation. The trial only uses a sanitized excerpt after matching its tool call ID and checking that the displayed line range is contiguous. It needs 16 matching generated tokens and a long enough continuation in a single excerpt. The target verifies every proposal.
 
-Run `python -B -m scripts.numbered_lookup --help` for the real-model trial after prefill recovery. It keeps the verifier shape and solo scheduler fixed, disables native MTP in both arms to isolate lookup, and runs ABBA for each approved model. It checks full numbered-copy output, a fresh prompt with no lookup source, and an executable file edit through OpenCode. Hashes of generated token IDs give exact parity for the two API prompts, and the report requires a numbered-source verification in both enabled arms. The synthetic test counts calls in a toy verifier. RaptorLLM task latency, extraction overhead and greedy output agreement on both approved models still need measurement.
+Run `python -B -m scripts.numbered_lookup --help` for the real-model trial. It keeps the verifier shape and solo scheduler fixed, disables native MTP in both arms to isolate lookup, and runs ABBA for each approved benchmark model. It checks full numbered-copy output, an uncached prompt after model reload, and an executable file edit through OpenCode. Hashes of generated token IDs give exact parity for the two API prompts, and the report requires a numbered-source verification in both enabled arms.
+
+On 30 December 2026, the RX 9060 XT ran this trial using the Windows package built from the `d9740ee` source tree. Both arms reserved 128 verification rows. Qwen's first block varied between 35 and 36 expert cache slots. The matched replication capped it at 35 and recorded identical placement in both arms. All four ABBA outputs for each API fixture matched exactly within each model. Both enabled copy requests for each model verified two numbered-source spans. The fresh probes verified zero numbered-source spans and reused zero prompt tokens. All eight OpenCode edits passed the byte comparison and executable checks.
+
+| Model | Copy median, control to numbered | Fresh median, control to numbered | OpenCode edit median, control to numbered |
+| --- | ---: | ---: | ---: |
+| Muse | 9.00 s → 3.19 s | 10.84 s → 10.85 s | 43.11 s → 44.63 s |
+| Qwen | 3.50 s → 1.68 s | 5.22 s → 5.26 s | 10.58 s → 9.11 s |
+
+Keep numbered lookup opt-in. The exact-copy improvement held in both orders on this fixture. The short OpenCode edit did not show a consistent improvement across models.
 
 ### Matched active-session comparison
 
 After the numbered lookup trial, run `python -B -m scripts.slot_mtp` on the packaged Windows Radeon server at 16K context. With the approved isolated Qwen shards, it runs ABBA blocks with 1, 2 and 4 concurrent requests. Both arms attach the native head and reserve space at the same draft depth. The control suppresses slot drafting and the candidate enables it where the scheduler supports it. The current scheduler pauses native drafting during row batching or interleaved prefill. Admission includes pending prefill, so the runner also requires the requested number of rows in a measured decode forward. Drafts in a multi-request block can come from time spent decoding alone. Check the recorded KV format, expert placement and verifier bytes before comparing timings. The runner reports per-request queue time and first-text latency, and separately reports committed tokens per millisecond across the group. With `--opencode`, it also measures actual file edits and their executable checks. Use `--policy yield` for a second comparison against the current native policy.
 
+The RX 9060 XT passed the Windows `2517777` trial at 1, 2 and 4 measured decode rows. Both arms used a 16,384-token Q4 cache, 24 resident and 16 host-backed expert layers, 32 expert cache slots and 201,859,088 verifier bytes. All 28 fresh completions matched by generated-token hash within their occupancy and prompt. All 28 OpenCode edits passed their exact and executable checks.
+
+| Occupancy | Committed tokens/ms, control to native | Median queue time, control to native | Median first text, control to native | Median edit-group time, control to native |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.05515 → 0.06176 | 0 → 0 ms | 305 → 305 ms | 13.53 → 13.80 s |
+| 2 | 0.07562 → 0.07755 | 134 → 134 ms | 594 → 563 ms | 39.55 → 39.20 s |
+| 4 | 0.09457 → 0.09544 | 432 → 439 ms | 758 → 766 ms | 78.20 → 80.38 s |
+
+Native MTP proposed 65 tokens in each enabled single-session request. It proposed zero tokens in the enabled two- and four-session groups. The small multi-session timing differences do not establish a drafting benefit. Keep the current native scheduling policy.
+
 For long-context work, the Windows runner records first-text and full-request wall time with token usage for fresh, identical, suffix-edited and early-edited requests. Start Qwen at 32K before raising the limit for finalists. Use CLI `--prompt-file` and `RAPTOR_GPU_PROFILE=1` in separate runs for individual Vulkan pipeline totals. Serialized dispatch profiles can rank sparse indexing and expert matmuls. Exposed PCIe wait requires measuring the normal overlapping copy queue.
+
+The Qwen package from `d9740ee` retrieved the correct number on the RX 9060 XT for all four 32K cases on 30 December. Each request received 32,306 input tokens with zero trimming. Model load preceded the requests.
+
+| Case | First text | Full request | Reused prompt tokens |
+| --- | ---: | ---: | ---: |
+| Fresh | 20.259 s | 20.358 s | 0 |
+| Identical | 0.104 s | 0.168 s | 32,301 |
+| Suffix edit | 1.214 s | 1.283 s | 30,720 |
+| Early edit | 19.693 s | 19.761 s | 0 |
+
+The separate serialized profile measured 18.189 s of GPU dispatch time. Sparse attention took 7.729 s (42.5%), grouped expert matrix products took 2.359 s (13.0%), and index scoring, selection and pooling took 0.791 s (4.3%). Test a four-key sparse-attention tile against the default eight-key tile with the same Q4 cache and require a faster full request. The 32K fresh baseline also qualifies the bounded Qwen disk-prefix prototype for a restart trial.
+
+An AMD Radeon GPU Profiler capture on the same Windows card used the ordinary overlapping copy queue. It recorded 84 main submissions and 47 copy submissions across 4.896 s of main-queue time. The idle intervals around 45 recorded copy-wait boundaries totalled 31.21 ms, a 0.64% upper bound on exposed copy wait in this sample. The median boundary gap was 0.639 ms and the median copy submission ran for 18.94 ms. These gaps include driver and submission delay. The capture does not retain the timeline semaphore values needed to account for each wait individually. This profile supports testing sparse attention first and gives no evidence that host KV staging would improve this request.
 
 ## 28 December 2026
 

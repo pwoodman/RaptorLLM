@@ -393,6 +393,12 @@ fn main() {
             &["-DNOPE_DIM=192u", "-DVAL_DIM=256u", "-DLR=8u", "-DBK=8u", "-DR=32u"],
         ),
         ("attn_sparse_f2", "shaders/attn_sparse.comp", &["-DFDOT2"]),
+        ("attn_sparse_bt4_q4", "shaders/attn_sparse.comp", &["-DKV_K4", "-DKV_V4", "-DBT=4u"]),
+        (
+            "attn_sparse_f2_bt4_q4",
+            "shaders/attn_sparse.comp",
+            &["-DKV_K4", "-DKV_V4", "-DBT=4u", "-DFDOT2"],
+        ),
         ("inkling_attn_prefill_f2", "shaders/inkling_attn_prefill.comp", &["-DFDOT2"]),
         ("quant_q8_256", "shaders/quant_q8.comp", &["-DGROUP256"]),
         ("idx_score", "shaders/idx_topk.comp", &["-DSCORE"]),

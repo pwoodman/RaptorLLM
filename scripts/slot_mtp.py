@@ -102,7 +102,7 @@ def placement(status, log):
 def run_arm(args, model, env, occupancy, arm, index):
     log = args.out / f"{occupancy}-{index}-{arm}.log"
     overrides = {"RAPTOR_MTP_DRAFTS": "3", "RAPTOR_HYBRID_SOLO": "0", "RAPTOR_SLOTS_MTP": str(int(arm != "plain")),
-                 "RAPTOR_BENCH_TOKEN_SHA256": "1"}
+                 "RAPTOR_BENCH_TOKEN_SHA256": "1", "RAPTOR_CACHE_CEILING": str(args.cache_ceiling)}
     if arm == "yield":
         overrides["RAPTOR_DEPTH_YIELD"] = "1"
     bench_control.idle(args.idle_timeout)
@@ -145,6 +145,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--opencode", type=Path)
     parser.add_argument("--idle-timeout", type=int, default=300)
+    parser.add_argument("--cache-ceiling", type=int, choices=range(12, 129), default=32, metavar="12..128")
     parser.add_argument("--policy", choices=("native", "yield"), default="native")
     args = parser.parse_args()
     args.folder = args.folder.resolve(strict=True)

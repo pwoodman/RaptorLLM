@@ -433,7 +433,7 @@ impl NativeEngine {
         let has_images = !spans.is_empty();
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
-        let (cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
+        let (mut cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
             // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here (the live one
             // is parked first where the executor can).
             if !self.rec_ok {
@@ -446,6 +446,21 @@ impl NativeEngine {
         } else {
             self.match_prefix_for_prompt(&tokens)?
         };
+        if cache_n == 0 && !has_images && dropped == 0 && self.cfg.arch == "qwen4exp" {
+            match self.exec.restore_disk_prefix(&self.model_revision, &tokens) {
+                Ok(Some((len, state))) => {
+                    cache_n = len;
+                    self.linear_snap = Some((tokens[..len].to_vec(), state));
+                }
+                Ok(None) => (),
+                Err(err) => {
+                    eprintln!("raptor: Qwen disk prefix unavailable: {err}");
+                    self.linear_snap = None;
+                    self.exec.reset_recurrent()?;
+                    req.control.check()?;
+                }
+            }
+        }
         let (swa_lease, cache_n) = self.swa_begin(&tokens, has_images, cache_n, &mut pages)?;
         if let Some(l) = swa_lease {
             self.swa_solo = Some(l);
@@ -2126,6 +2141,13 @@ impl NativeEngine {
                     self.linear_snap = pending_snap;
                 } else {
                     self.linear_snap = pending_snap.or(keep);
+                }
+            }
+            if dropped == 0 && finish != FinishReason::Cancelled && self.cfg.arch == "qwen4exp" {
+                if let Some((prefix, state)) = self.linear_snap.as_ref().filter(|(prefix, _)| cache_n < prefix.len()) {
+                    if let Err(err) = self.exec.save_disk_prefix(&self.model_revision, prefix, state) {
+                        eprintln!("raptor: Qwen disk prefix could not be saved: {err}");
+                    }
                 }
             }
         }

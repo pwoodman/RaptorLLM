@@ -3,6 +3,8 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
+mod snapshot;
+
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
 use raptor_gguf::GgufFile;
@@ -1188,6 +1190,23 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize, slots: usize) -> (u64, u64) {
 }
 
 impl Qwen4VkExec {
+    fn disk_cache_regions(&self, len: usize) -> Vec<(&Buffer, usize)> {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let kv_bytes = len.div_ceil(raptor_kv::PAGE_TOKENS) * raptor_vk::kv_page_words(n_kv, hd) * 4;
+        let mut regions = vec![(&self.b.pos3_all, len * 12)];
+        for layer in &self.layers {
+            if let GMixer::Full { kv, idx, .. } = &layer.mixer {
+                regions.push((kv, kv_bytes));
+                if let Some(indexer) = idx {
+                    regions.push((&indexer.raw, len * idx_dim * 4));
+                    regions.push((&indexer.pooled, (len / kpool.max(1)) * idx_dim * 4));
+                }
+            }
+        }
+        regions
+    }
+
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
         Self::with_progress(g, max_ctx, &|_, _| {})
     }
@@ -4902,7 +4921,7 @@ impl Executor for Qwen4VkExec {
         }
         let n_toks = rd(0);
         let mut at = 8;
-        if data.len() < at + n_toks * 4 + 8 {
+        if n_toks > self.max_ctx || data.len() < at + n_toks * 4 + 8 {
             return Ok(false);
         }
         let toks: Vec<u32> = data[at..at + n_toks * 4]
@@ -4912,7 +4931,10 @@ impl Executor for Qwen4VkExec {
         at += n_toks * 4;
         let n_hist = rd(at);
         at += 8;
-        if data.len() < at + n_hist * 4 {
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
+        let expected_hist = if self.ple_layer.is_some() { hl * streams * n } else { 0 };
+        if n_hist != expected_hist || data.len() < at + n_hist * 4 || toks.iter().any(|&tok| tok as usize >= self.n_vocab) {
             return Ok(false);
         }
         let hist: Vec<f32> = data[at..at + n_hist * 4]
@@ -4946,6 +4968,74 @@ impl Executor for Qwen4VkExec {
         }
         self.cpu.cpu_restore(toks, &[]);
         Ok(true)
+    }
+
+    fn save_disk_prefix(&mut self, revision: &str, tokens: &[u32], state: &[u8]) -> Result<(), EngineError> {
+        let Some(dir) = std::env::var_os("RAPTOR_QWEN4_SNAPSHOT_DIR").filter(|dir| !dir.is_empty()) else {
+            return Ok(());
+        };
+        if tokens.len() < snapshot::MIN_TOKENS || tokens.len() > self.cap {
+            return Ok(());
+        }
+        let regions = self.disk_cache_regions(tokens.len());
+        if regions.iter().any(|(buffer, size)| *size as u64 > buffer.size()) {
+            return Ok(());
+        }
+        let cache_bytes = regions.iter().map(|(_, size)| size).sum();
+        let Some(mut bytes) = snapshot::start(&snapshot::key(revision), tokens, state, cache_bytes) else {
+            return Ok(());
+        };
+        for (buffer, size) in regions {
+            check_request_control(self.request_control.as_ref(), false)?;
+            let start = bytes.len();
+            bytes.resize(start + size, 0);
+            self.ctx.download(buffer, 0, &mut bytes[start..]).map_err(be)?;
+        }
+        snapshot::write(std::path::Path::new(&dir), &mut bytes, self.request_control.as_ref())
+            .map_err(|err| EngineError::Backend(err.to_string()))
+    }
+
+    fn restore_disk_prefix(&mut self, revision: &str, prompt: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
+        let Some(dir) = std::env::var_os("RAPTOR_QWEN4_SNAPSHOT_DIR").filter(|dir| !dir.is_empty()) else {
+            return Ok(None);
+        };
+        if prompt.len() <= snapshot::MIN_TOKENS {
+            return Ok(None);
+        }
+        let key = snapshot::key(revision);
+        let Some(bytes) = snapshot::read(std::path::Path::new(&dir), &key, prompt, self.request_control.as_ref())
+            .map_err(|err| EngineError::Backend(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let Some(restored) = snapshot::decode(&bytes, &key, prompt) else {
+            return Ok(None);
+        };
+        let history_size = restored.tokens * 4;
+        let saved_len = (restored.tokens as u64).to_le_bytes();
+        let expected: &[u8] = bytemuck::cast_slice(&prompt[..restored.tokens]);
+        if restored.state.get(..8) != Some(saved_len.as_slice()) || restored.state.get(8..8 + history_size) != Some(expected) {
+            return Ok(None);
+        }
+        self.ensure_cap(restored.tokens + 1)?;
+        let regions = self.disk_cache_regions(restored.tokens);
+        if regions.iter().any(|(buffer, size)| *size as u64 > buffer.size())
+            || regions.iter().map(|(_, size)| size).sum::<usize>() != restored.cache.len()
+        {
+            return Ok(None);
+        }
+        let mut cache = restored.cache;
+        for (buffer, size) in regions {
+            check_request_control(self.request_control.as_ref(), false)?;
+            let (data, rest) = cache.split_at(size);
+            self.ctx.upload(buffer, 0, data).map_err(be)?;
+            cache = rest;
+        }
+        if self.import_linear_state(restored.state)? {
+            Ok(Some((restored.tokens, restored.state.to_vec())))
+        } else {
+            Ok(None)
+        }
     }
 
     fn logits(&self) -> &[f32] {

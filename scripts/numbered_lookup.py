@@ -56,6 +56,8 @@ def run_arm(args, model, env, name, numbered, index):
     overrides = dict(RAPTOR_NUMBERED_LOOKUP=str(int(numbered)), RAPTOR_LOOKUP_BLOCK="128",
                      RAPTOR_PROMPT_LOOKUP="1", RAPTOR_HYBRID_SOLO="1", RAPTOR_DISABLE_MTP="1",
                      RAPTOR_STEP_TRACE="1", RAPTOR_BENCH_TOKEN_SHA256="1")
+    if name == "Qwen":
+        overrides["RAPTOR_CACHE_CEILING"] = str(args.qwen_cache_ceiling)
     stem = args.out / f"{name}-{index}-numbered-{int(numbered)}"
     bench_control.idle(args.idle_timeout)
     with windows.desktop(args.folder / "raptor-server.exe", model, env | overrides,
@@ -67,13 +69,17 @@ def run_arm(args, model, env, name, numbered, index):
         if (not windows.selected_gpu(status, args.gpu) or "vulkan" not in active["backend"].lower()
                 or budget.get("lookup_verify_rows", 0) < 64):
             raise RuntimeError("Expected the selected Vulkan GPU and an allocated verifier")
-        fixed = {k: active[k] for k in ("allocation", "kv_format", "kv_capacity")}
-        fixed["lookup_verify_rows"] = budget["lookup_verify_rows"]
-        fixed["verify_device_bytes"] = budget["verify_device_bytes"]
+        def placement(active):
+            result = {k: active[k] for k in ("allocation", "kv_format", "kv_capacity")}
+            result.update({k: active["draft_memory"][k] for k in ("lookup_verify_rows", "verify_device_bytes")})
+            return result
+
+        fixed = {"copy": placement(active)}
         messages, expected = numbered_copy()
         copy = greedy(client, mid, messages, expected)
         client(f"/v1/raptor/models/{quote(mid)}/sleep", {})
         client(f"/v1/raptor/models/{quote(mid)}/load", {})
+        fixed["fresh"] = placement(client("/v1/raptor/status")["active"])
         fresh = greedy(client, mid, [dict(role="user", content="Explain how deciduous trees respond to shorter autumn days.")])
         edit = windows.opencode_edit(client, mid, args.opencode, stem, 16384)
         passed = (copy["passed"] and fresh["passed"] and edit["passed"] and fresh["number_verified"] == 0
@@ -87,6 +93,8 @@ def main():
     parser.add_argument("--opencode", type=Path, required=True)
     parser.add_argument("--muse-dir", type=Path)
     parser.add_argument("--qwen-dir", type=Path)
+    parser.add_argument("--models", nargs="+", choices=("Muse", "Qwen"), default=("Muse", "Qwen"))
+    parser.add_argument("--qwen-cache-ceiling", type=int, choices=range(12, 129), default=35, metavar="12..128")
     parser.add_argument("--staging-dir", type=Path)
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -101,6 +109,8 @@ def main():
     with (bench_control.reservation(args.idle_timeout),
           (args.out / "numbered.jsonl").open("x", encoding="utf-8") as report):
         for name, source in (("Muse", args.muse_dir), ("Qwen", args.qwen_dir)):
+            if name not in args.models:
+                continue
             block = []
             try:
                 with windows.library(name, source, args.staging_dir) as (model, env):

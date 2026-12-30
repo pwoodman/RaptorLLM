@@ -855,7 +855,15 @@ impl Pipelines {
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 32)?,
             idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 32)?,
             idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 5, 32)?,
-            attn_sparse: if has_mixed_dot {
+            attn_sparse: if crate::kv_mode() == crate::KvMode::Q4 && std::env::var("RAPTOR_VK_SPARSE_BT4").as_deref() == Ok("1") {
+                eprintln!("raptor: sparse attention trial uses four keys per wave tile");
+                let spv = if has_mixed_dot {
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/attn_sparse_f2_bt4_q4.spv"))[..]
+                } else {
+                    &include_bytes!(concat!(env!("OUT_DIR"), "/attn_sparse_bt4_q4.spv"))[..]
+                };
+                bp(spv, "attn_sparse", 7, 40)?
+            } else if has_mixed_dot {
                 bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 40)?
             } else {
                 bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?

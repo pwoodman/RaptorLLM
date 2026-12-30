@@ -370,6 +370,12 @@ pub trait Executor: Send {
     fn import_linear_state(&mut self, _data: &[u8]) -> Result<bool, EngineError> {
         Ok(false)
     }
+    fn save_disk_prefix(&mut self, _revision: &str, _tokens: &[u32], _state: &[u8]) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn restore_disk_prefix(&mut self, _revision: &str, _prompt: &[u32]) -> Result<Option<(usize, Vec<u8>)>, EngineError> {
+        Ok(None)
+    }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]
     fn mtp_gpu_shared(
