@@ -116,6 +116,35 @@ class Calibration(unittest.TestCase):
             self.assertFalse(any("KV_QUANT" in k for k in c.TRIALS[name]))
         self.assertEqual(t.options(dict(identity=key, winner=None), key), {})
 
+    def test_sparse_attention_profile_requires_long_prefill(self):
+        name = "vk-sparse-bt4"
+        for ctx, objective in ((16384, "prefill"), (32768, "decode"), (32768, "prefill")):
+            key = {"gpu": "gpu-a", "ctx": ctx}
+            profile = dict(identity=key, winner=name, scores={name: 0.18}, objective=objective)
+            if ctx == 32768 and objective == "prefill":
+                self.assertEqual(t.options(profile, key), {"RAPTOR_VK_SPARSE_BT4": "1"})
+            else:
+                with self.assertRaises(ValueError):
+                    t.options(profile, key)
+
+    def test_sparse_calibration_uses_the_long_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = [
+                "tune_runtime.py", "--cli", "cli", "--model", "model", "--gpu", "gpu",
+                "--driver", "driver", "--directory", str(Path(tmp) / "trial"), "--require-mtp",
+                "--ctx", "32768", "--objective", "prefill", "--trials", "vk-sparse-bt4",
+            ]
+            with (
+                patch.object(t.sys, "argv", args),
+                patch.object(t, "identity", return_value={"gpu": "gpu", "ctx": 32768}),
+                patch.object(t.subprocess, "run", return_value=t.subprocess.CompletedProcess([], 1)) as run,
+                patch("sys.stdout"),
+            ):
+                self.assertEqual(t.main(), 2)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--workloads") + 1:cmd.index("--trial")], ["context32k"])
+            self.assertIn("--require-mtp", cmd)
+
     def test_screen_only_rejects_and_never_promotes(self):
         rows = comparison()
         self.assertTrue(t.improved_in_both_orders(rows[:4], "decode"))

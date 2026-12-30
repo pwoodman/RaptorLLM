@@ -42,6 +42,7 @@ TRIALS = {
     "vk-verify-q4k": {"RAPTOR_VK_VERIFY": "q4k"},
     "vk-verify": {"RAPTOR_VK_VERIFY": "1"},
     "vk-dot": {"RAPTOR_VK_COOP": "0"},
+    "vk-sparse-bt4": {"RAPTOR_VK_SPARSE_BT4": "1"},
     "vk-rank": {"RAPTOR_VK_RANK_CACHE": "1"},
     "vk-rank-depth-1": {"RAPTOR_VK_RANK_CACHE": "1", "RAPTOR_MTP_DRAFTS": "1"},
     "single-off": {"RAPTOR_VK_SINGLE": "0"},

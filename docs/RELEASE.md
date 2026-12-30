@@ -48,3 +48,10 @@ Check all three platform jobs, the Windows setup and ZIP, the Ubuntu and Arch pa
 The [Render Workflow](../ci/render_build.py) builds the native Linux desktop, CLI, API and packaging tools from a supplied candidate revision. Register it with the build command `pip install -r ci/render-requirements.txt` and the start command `python ci/render_build.py`. Disable automatic deployment and start `linux_packages` with the exact Git commit expected in the registered version. The task returns package sizes, hashes, revision and build time. Release publication still uses the native Windows and Linux GitHub matrix.
 
 The full Rust build exceeded the Workflow's temporary storage on the 2.0 candidate. A Render Sandbox with 8 CPUs, 16 GB RAM and about 39 GB free compiled the exact `d9740ee` source and passed native Xvfb window checks for the DEB and Arch archive. To keep packages from a Sandbox build, check out the exact commit, install the Linux build and smoke dependencies from the native package workflow, install `ci/render-requirements.txt` in a virtual environment, and run `python ci/render_build.py --revision "$revision" --packages "$PWD/packages"`. Copy the packages and verify the reported hashes before stopping the Sandbox.
+
+The same procedure built candidate `212b462` in 187.6 seconds. The DEB and Arch archives contained matching desktop, CLI and server binaries. Both archives launched the native window in Xvfb, and their copied SHA-256 checksums matched the Render build reports.
+
+| Render 2.0.0 candidate package | SHA-256 |
+| --- | --- |
+| `raptorllm_2.0.0-1_amd64.deb` | `1c09308a3bf6d7e6a5e745b98866e4628a93307d4d5b32a02419218edace732e` |
+| `raptorllm-2.0.0-1-x86_64.pkg.tar.gz` | `807d6685fcfd038b4f1aa3c9073609e60943f65d6d1bb3db5d57a5d357b075a3` |

@@ -153,11 +153,12 @@ pub(super) fn write(dir: &Path, bytes: &mut Vec<u8>, control: Option<&crate::eng
     let digest = Sha256::digest(&*bytes);
     bytes.extend_from_slice(&digest);
     if partial.exists() {
-        let mut magic = [0; MAGIC.len()];
-        File::open(&partial)?.read_exact(&mut magic)?;
-        if &magic != MAGIC {
+        let mut magic = Vec::with_capacity(MAGIC.len());
+        File::open(&partial)?.take(MAGIC.len() as u64).read_to_end(&mut magic)?;
+        if !MAGIC.starts_with(&magic) {
             return Err(io::Error::other("Qwen snapshot staging path contains an unrelated file"));
         }
+        // An interrupted writer can leave an incomplete header before it reaches the atomic rename.
         fs::remove_file(&partial)?;
     }
     let mut temp = options.create_new(true).open(&partial)?;
@@ -218,6 +219,7 @@ fn cancelled_snapshot_preserves_the_last_completed_publication() {
     changed[0] = 0;
     assert!(read(&dir, &key, &changed, None).unwrap().is_none());
     let mut next = start(&key, &prefix, b"next", 0).unwrap();
+    fs::write(dir.join("prefix.partial"), &MAGIC[..3]).unwrap();
     write(&dir, &mut next, None).unwrap();
     assert_eq!(read(&dir, &key, &prompt, None).unwrap().unwrap(), next);
     fs::remove_dir_all(dir).unwrap();

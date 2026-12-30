@@ -11,6 +11,7 @@ import re
 import statistics
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 if __package__:
@@ -83,10 +84,13 @@ WORKLOADS = {
     "code": "code", "agent": "json", "cli": "tutorial", "website": "walkthrough",
     "audit": "audit", "edit": "edit", "header": "edit", "copy": "copy",
     "python": "code", "rust_edit": "code", "prose": "prose",
+    "context32k": "long-context",
 }
 
 
 def prompt(workload):
+    if workload == "context32k":
+        return ("Ignore the sample text below.\n" + " blue" * (32768 - 768) + "\n\n" + prompt("prose"))
     if workload == "prose":
         return ("Write a short story in five paragraphs about a night-shift train dispatcher "
                 "who discovers that the same passenger has left a different postcard each winter. "
@@ -401,6 +405,8 @@ def main():
         args.step_trace = True
     if args.step_trace or args.trial == "step-trace":
         args.measure = True
+    if args.trial == "vk-sparse-bt4":
+        args.measure = True
     if args.plain and (lookup_trial or args.require_mtp or args.no_mtp
                        or args.drafts or args.lookup_block or args.drive_pack):
         parser.error("--plain conflicts with speculation options")
@@ -411,6 +417,8 @@ def main():
         parser.error("Serialized kernel profiling cannot be used for throughput targets")
     if args.idle_timeout is not None and args.idle_timeout < 0:
         parser.error("Idle timeout must be non-negative")
+    if "context32k" in args.workloads and args.ctx < 32768:
+        parser.error("The context32k workload requires a context of at least 32,768 tokens")
     if args.require_mtp and args.no_mtp:
         parser.error("--require-mtp conflicts with --no-mtp")
     if gain is not None and not (args.candidate_cli or args.drive_pack or args.gtt is not None
@@ -508,7 +516,8 @@ def main():
                   cli_sha256=hashlib.sha256(args.cli.read_bytes()).hexdigest(),
                   candidate_sha256=candidate_hash, require_double=args.require_double, **metadata)
     with (control.reservation(args.idle_timeout or 0), experiment(args, header) as summary,
-          args.out.open("x", encoding="utf-8") as f):
+          args.out.open("x", encoding="utf-8") as f,
+          TemporaryDirectory(prefix="raptor-benchmark-prompts-") as prompt_dir):
         def record(row):
             print(json.dumps(row), file=f, flush=True)
 
@@ -518,11 +527,18 @@ def main():
         request_id = 0
         for workload in args.workloads:
             rows = []
+            text = prompt(workload)
+            prompt_hash = hashlib.sha256(text.encode()).hexdigest()
+            prompt_args = ["--prompt", text]
+            if workload == "context32k":
+                prompt_file = Path(prompt_dir) / "context32k.txt"
+                prompt_file.write_bytes(text.encode())
+                prompt_args = ["--prompt-file", str(prompt_file)]
             for variant in ("ABBA" if paired else "AA") * args.blocks:
                 binary = candidate if variant == "B" else cli
                 cmd = binary + ["run", "--model", str(model), "--backend", "vk", "--no-think",
                              "--temp", "0", "--seed", "42", "--max-ctx", str(args.ctx),
-                             "--max-tokens", str(args.tokens), "--prompt", prompt(workload)]
+                             "--max-tokens", str(args.tokens)] + prompt_args
                 if args.drive_pack and variant == "B":
                     cmd.extend(["--drive-pack", str(args.drive_pack)])
                 sensors = control.idle(args.idle_timeout) if args.idle_timeout is not None else None
@@ -533,6 +549,10 @@ def main():
                 try:
                     proc.check_returncode()
                     row = parse_run(log)
+                    if args.trial == "vk-sparse-bt4":
+                        enabled = "sparse attention trial uses four keys per wave tile" in log
+                        if "qwen4exp" not in row["backend"] or enabled != (variant == "B"):
+                            raise ValueError("Expected the Qwen4 Vulkan Q4 sparse tile for the selected arm")
                     if variant == "B" and args.cache_priorities:
                         sizes = row.get("layer_slots", [])
                         if len(sizes) != len(scores) or len(set(sizes) - {0}) < 2:
@@ -544,7 +564,7 @@ def main():
                 row.update(workload=workload, regime=WORKLOADS[workload],
                            overlap="high" if workload in ("copy", "edit", "header") else "fresh",
                            variant=variant, request_id=request_id, order=len(rows), limit=args.tokens,
-                           prompt_sha256=hashlib.sha256(prompt(workload).encode()).hexdigest(),
+                           prompt_sha256=prompt_hash,
                            wall_s=round(time.monotonic() - start, 3),
                            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
                 if sensors:
@@ -634,6 +654,14 @@ def main():
             if len({(r["input_tokens"], r["output_tokens"], r["stdout_sha256"]) for r in rows}) != 1:
                 print(f"{workload}: greedy output or token counts differed", file=sys.stderr)
                 failures.append(f"{workload} output or token count mismatch")
+            if args.trial == "vk-sparse-bt4":
+                placement = {
+                    (r["vram_layers"], r["host_layers"], r["cpu_layers"], r["slots"], r["runtime"]["capacity"],
+                     r["runtime"]["draft_memory"]["verify_device_bytes"])
+                    for r in rows
+                }
+                if len(placement) != 1:
+                    failures.append(f"{workload} sparse trial placement or verifier allocation changed")
             if lookup_trial and not any(
                     r["variant"] == "B" and "lookup" in s["eligible"]
                     for r in rows for s in r["runtime"]["trace"]["steps"]):
