@@ -244,12 +244,19 @@ fn is_zero_f64(value: &f64) -> bool {
     *value == 0.0
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DraftProfile {
     /// Opt-in benchmark data. Never persist individual steps in desktop history.
     #[serde(skip)]
     pub trace: Option<Box<DecodeTrace>>,
+    /// Largest number of decode rows evaluated in one multi-slot forward.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub max_slot_decode_rows: usize,
     #[serde(skip_serializing_if = "DraftCounters::empty")]
     pub drive: DraftCounters,
     /// Recorded decisions only; absence means the path did not report a reason.
@@ -277,6 +284,7 @@ pub struct DraftProfile {
 
 impl DraftProfile {
     pub fn merge(&mut self, other: &Self) {
+        self.max_slot_decode_rows = self.max_slot_decode_rows.max(other.max_slot_decode_rows);
         self.drive.add(other.drive);
         self.drive_positions.merge(&other.drive_positions);
         self.drive_attribution.merge(&other.drive_attribution);
@@ -301,12 +309,15 @@ impl DraftProfile {
 fn drive_abstention_counts_merge_and_round_trip() {
     let mut first = DraftProfile::default();
     let mut second = DraftProfile::default();
+    first.max_slot_decode_rows = 2;
+    second.max_slot_decode_rows = 4;
     first.record_drive_abstain(DriveAbstainReason::NativePreferred);
     second.record_drive_abstain(DriveAbstainReason::NativePreferred);
     second.record_drive_abstain(DriveAbstainReason::CostGate);
     first.merge(&second);
     let encoded = serde_json::to_vec(&first).unwrap();
     let decoded: DraftProfile = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.max_slot_decode_rows, 4);
     assert_eq!(decoded.drive_abstain_reasons[&DriveAbstainReason::NativePreferred], 2);
     assert_eq!(decoded.drive_abstain_reasons[&DriveAbstainReason::CostGate], 1);
     let old: DraftProfile = serde_json::from_str("{}").unwrap();

@@ -75,6 +75,7 @@ class LoopbackClient:
     def __init__(self, url, pid):
         self.url = url
         self.pid = pid
+        self.management = "/v1/raptor"
 
     def open(self, path, data=None, timeout=480, headers=None):
         client = build_opener(ProxyHandler({}))
@@ -107,7 +108,7 @@ def events(response):
 
 
 @contextmanager
-def desktop(app, model, env, gpu, ctx, log, count=1):
+def desktop(app, model, env, gpu, ctx, log, count=1, *, allow_legacy=False):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -145,7 +146,14 @@ def desktop(app, model, env, gpu, ctx, log, count=1):
                     time.sleep(0.2)
             else:
                 raise RuntimeError("Packaged server did not become healthy")
-            records = call("/v1/raptor/status")["models"]
+            try:
+                records = call(f"{call.management}/status")["models"]
+            except HTTPError as err:
+                if not allow_legacy or err.code != 404:
+                    raise
+                err.close()
+                call.management = "/v1/ocak"
+                records = call(f"{call.management}/status")["models"]
             if len(records) != count:
                 raise RuntimeError("Unexpected isolated catalogue")
             yield (
@@ -399,20 +407,21 @@ def plain_parity(a, name, model, env, mid, record):
     for arm, folder in (("baseline", a.compare_plain_to), ("candidate", a.folder)):
         bench_control.idle(300)
         engine = folder / "raptor-server.exe"
-        with desktop(engine, model, env, a.gpu, a.max_ctx, a.out / f"{name}-plain-{arm}.log") as (client, found):
+        with desktop(engine, model, env, a.gpu, a.max_ctx, a.out / f"{name}-plain-{arm}.log",
+                     allow_legacy=arm == "baseline") as (client, found):
             if found != mid:
                 raise ValueError(f"Unexpected model for the {arm} server")
             for index, workload in enumerate(scenarios):
                 body = payload_for(mid, gpu_bench.prompt(workload), logprobs=True, top_logprobs=4, max_tokens=96,
                                    repeat_penalty=1)
                 result = client("/v1/chat/completions", body)
-                active = client("/v1/raptor/status")["active"]
+                active = client(f"{client.management}/status")["active"]
                 if not active or "vulkan" not in active["backend"].lower():
                     raise RuntimeError(f"{arm} logprob diagnostic requires Vulkan")
                 results[arm, workload] = result
                 report = dict(task="plain_logprobs", arm=arm, workload=workload, active=active, response=result)
                 (a.out / f"{name}-plain-{arm}-{index}.json").write_text(json.dumps(report), encoding="utf-8")
-                client(f"/v1/raptor/models/{quote(mid)}/sleep", {})
+                client(f"{client.management}/models/{quote(mid)}/sleep", {})
     for workload in scenarios:
         result = compare_logprobs(results["baseline", workload], results["candidate", workload])
         record(dict(task="plain_logprob_diff", workload=workload, **result))

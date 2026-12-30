@@ -8,7 +8,29 @@ The Windows RX 9060 XT release comparison used v1.6.0 (`aff375e`) and the 2.0 ca
 
 Qwen code matched. Qwen audit and both Muse workloads differed. Muse audit also differed with drafting disabled on both versions. The previous Qwen drafting toggle changed placement and verifier memory, so it cannot isolate MTP. The first divergent token and its cause are still open. Compare the recovered build against both binaries. For persistent differences, test matched placement and verifier reservations, then compare top logits and routing on the same fixed input and continuation. Keep those diagnostic runs separate from throughput measurements.
 
-The recovery candidate gives Qwen4 with GPU-executed experts and dense Vulkan their ordinary prefill batch sizes and checks request control between their bounded submissions. The fallback still slices at up to 64 tokens, including Qwen4 requests that use CPU expert layers. A synthetic Kaggle Tesla T4 check used 1,937 generated rows and 16 toy layers. It used 124 groups at 64 rows versus 16 at 512 rows and produced an exact same-tile retry after interruption at three group boundaries. Cross-tile outputs matched the experiment's numerical tolerance. This check used PyTorch on CUDA. Packaged Vulkan performance and Radeon Stop latency remain open.
+The recovery candidate gives Qwen4 with GPU-executed experts and dense Vulkan their ordinary prefill batch sizes and checks request control between their bounded submissions. The fallback still slices at up to 64 tokens, including Qwen4 requests that use CPU expert layers. A synthetic Kaggle Tesla T4 check used 1,937 generated rows and 16 toy layers. It used 124 groups at 64 rows versus 16 at 512 rows and produced an exact same-tile retry after interruption at three group boundaries. Cross-tile outputs matched the experiment's numerical tolerance. This check used PyTorch on CUDA.
+
+### Windows Radeon recovery measurements
+
+On 30 December 2026, the RX 9060 XT with driver `32.0.32031.5009` ran one ABBA block per approved model and workload against the v1.6.0 CLI. The recovery CLI SHA-256 starts with `f009e6d5dc6e` and contains the prefill and Stop changes in `f25a6f4`. Qwen used native MTP with 25 resident expert layers, 15 host-visible layers, 38 expert cache slots, and Q4 KV in both arms. All 16 measurements were fresh, completed 96 tokens and reported no contention. Every generated-token hash matched across versions within its model and workload.
+
+| Model and workload | Median input tok/s, v1.6 to recovery | Median output tok/s, v1.6 to recovery | Candidate input change, AB / BA | Candidate output change, AB / BA |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen audit | 1,983.6 → 1,972.2 | 78.85 → 80.45 | +8.4% / −9.0% | +0.1% / +4.0% |
+| Qwen code | 270.10 → 258.25 | 85.35 → 87.30 | +4.2% / −12.4% | +13.9% / −7.9% |
+| Muse audit | 571.60 → 569.55 | 22.45 → 21.45 | +0.5% / −1.2% | −5.2% / −3.7% |
+| Muse code | 545.55 → 564.00 | 22.95 → 23.25 | +7.0% / 0.0% | +4.0% / −1.3% |
+
+The median prefill regression recovered on the audit workload for both models. The 5% gate failed for Qwen audit prefill, Qwen code prefill and decode, and Muse audit decode. The ordered data warrant a replication after the filesystem cache is warm. The packaged API replay using the candidate tree at `d9740ee` and v1.6.0 with drafting disabled also matched all 96 greedy token bytes per model and workload. The earlier divergence is consistent with the changed prefill partitioning in the regressed build. These comparisons do not qualify a speedup claim.
+
+| Native Windows model | Stop acknowledgement | Prefill drain | Same-chat retry ready | Uncached retry input |
+| --- | ---: | ---: | ---: | ---: |
+| Muse | 5.4 ms | 64.3 ms | 67.3 ms | 7,886 tokens |
+| Qwen | 7.3 ms | 3.9 ms | 10.4 ms | 8,856 tokens |
+
+Both windows returned `COBALT` on the same-chat retry without trimming or reusing prompt tokens and completed a separate Stop during decode. Packaged CLI, API tool round trips, OpenCode Read and Edit, disconnect recovery and the short Muse → Qwen → Muse switch passed. The edited files matched the expected bytes and executed correctly. Qwen again returned the correct number with extra formatting and explanation in the exact-response coding fixture. The switch test released all dedicated and shared GPU memory allocated by the server. The recovery benchmark and release packaging remain separate gates.
+
+The confirmation used the GitHub Windows x64 package whose source tree matched `d9740ee`. A separate desktop process interrupted the Qwen audit block, so those rows do not qualify. Muse audit met the 5% gate in both orders, with candidate input at 584.4 and 583.7 tok/s against 584.1 and 586.7. Muse code prefill missed in the AB pair at 485.6 versus 566.9 tok/s and passed in the BA pair at 564.6 versus 562.5. The full gate remains open.
 
 Run the benchmark once for each approved model with distinct output files and a shared local history. Use the v1.6.0 CLI for `$baseline`, the recovered package CLI for `$candidate` and the isolated first model file for `$model`. Add `--require-mtp` for Qwen.
 
@@ -38,7 +60,7 @@ Run `python -B -m scripts.numbered_lookup --help` for the real-model trial after
 
 ### Matched active-session comparison
 
-After the numbered lookup trial, run `python -B -m scripts.slot_mtp` on the packaged Windows Radeon server at 16K context. With the approved isolated Qwen shards, it runs ABBA blocks with 1, 2 and 4 concurrent requests. Both arms attach the native head and reserve space at the same draft depth. The control suppresses slot drafting and the candidate enables it where the scheduler supports it. The current scheduler pauses native drafting during row batching or interleaved prefill. The admission count includes pending prefill, and drafts in a multi-request block can come from time spent decoding alone. Check the recorded KV format, expert placement and verifier bytes before comparing timings. The runner reports per-request queue time and first-text latency, and separately reports committed tokens per millisecond across the group. With `--opencode`, it also measures actual file edits and their executable checks. Use `--policy yield` for a second comparison against the current native policy.
+After the numbered lookup trial, run `python -B -m scripts.slot_mtp` on the packaged Windows Radeon server at 16K context. With the approved isolated Qwen shards, it runs ABBA blocks with 1, 2 and 4 concurrent requests. Both arms attach the native head and reserve space at the same draft depth. The control suppresses slot drafting and the candidate enables it where the scheduler supports it. The current scheduler pauses native drafting during row batching or interleaved prefill. Admission includes pending prefill, so the runner also requires the requested number of rows in a measured decode forward. Drafts in a multi-request block can come from time spent decoding alone. Check the recorded KV format, expert placement and verifier bytes before comparing timings. The runner reports per-request queue time and first-text latency, and separately reports committed tokens per millisecond across the group. With `--opencode`, it also measures actual file edits and their executable checks. Use `--policy yield` for a second comparison against the current native policy.
 
 For long-context work, the Windows runner records first-text and full-request wall time with token usage for fresh, identical, suffix-edited and early-edited requests. Start Qwen at 32K before raising the limit for finalists. Use CLI `--prompt-file` and `RAPTOR_GPU_PROFILE=1` in separate runs for individual Vulkan pipeline totals. Serialized dispatch profiles can rank sparse indexing and expert matmuls. Exposed PCIe wait requires measuring the normal overlapping copy queue.
 

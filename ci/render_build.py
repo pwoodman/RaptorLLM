@@ -1,5 +1,7 @@
 """Build an exact release candidate's native Linux packages on Render."""
+import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -61,8 +63,7 @@ def revision(ctx: TaskContext) -> dict:
     return {"revision": build_revision(), "platform": platform.platform()}
 
 
-@app.task
-def linux_packages(ctx: TaskContext, expected_revision: str) -> dict:
+def package_build(expected_revision, packages):
     source = build_revision()
     if source != expected_revision:
         raise RuntimeError(f"Expected {expected_revision} but Render registered {source}")
@@ -73,7 +74,7 @@ def linux_packages(ctx: TaskContext, expected_revision: str) -> dict:
     with TemporaryDirectory(prefix="raptor-render-") as temp:
         scratch = Path(temp)
         target = scratch / "target"
-        packages = scratch / "packages"
+        packages = packages or scratch / "packages"
         notices = scratch / "THIRD-PARTY-LICENSES.txt"
         env = os.environ.copy()
         env.update(GITHUB_SHA=source, CARGO_TARGET_DIR=str(target), CARGO_PROFILE_RELEASE_DEBUG="0")
@@ -94,5 +95,19 @@ def linux_packages(ctx: TaskContext, expected_revision: str) -> dict:
                              for package in (deb, arch)}}
 
 
+@app.task
+def linux_packages(ctx: TaskContext, expected_revision: str) -> dict:
+    return package_build(expected_revision, None)
+
+
 if __name__ == "__main__":
-    app.start()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", help="Exact Git revision for a standalone Sandbox build")
+    parser.add_argument("--packages", type=Path, help="New folder for standalone Sandbox packages")
+    options = parser.parse_args()
+    if options.revision or options.packages:
+        if not options.revision or not options.packages or options.packages.exists():
+            parser.error("Standalone builds need an exact --revision and a new --packages directory")
+        print(json.dumps(package_build(options.revision, options.packages.resolve()), indent=2))
+    else:
+        app.start()

@@ -81,6 +81,7 @@ def attach_traces(client, rows):
         trace = traces[row["trace_id"]]
         row["queue_ms"] = trace["queue_wait_ms"]
         row["active_slots"] = trace["active_slots"]
+        row["max_slot_decode_rows"] = (trace.get("drafting") or {}).get("max_slot_decode_rows", 0)
         row["token_sha256"] = trace.get("generated_token_sha256")
         if row["queue_ms"] is None or row["active_slots"] is None or not row["token_sha256"]:
             raise RuntimeError("Missing queue, occupancy or greedy token measurement")
@@ -125,12 +126,13 @@ def run_arm(args, model, env, occupancy, arm, index):
                        and row["usage"]["prompt_tokens_details"]["dropped_tokens"] == 0
                        and row["usage"]["prompt_tokens_details"]["cached_tokens"] == 0 for row in requests)
         observed_admission = max(row["active_slots"] for row in requests)
+        observed_decode = max(row["max_slot_decode_rows"] for row in requests)
         valid_draft_count = drafted == 0 if arm == "plain" else (occupancy > 1 or drafted > 0)
-        passed = (observed_admission >= occupancy and expected and valid_draft_count
+        passed = (observed_admission >= occupancy and observed_decode >= occupancy and expected and valid_draft_count
                   and all(row["passed"] for row in edits))
         return dict(arm=arm, occupancy=occupancy, wall_ms=elapsed, committed_tokens=tokens,
                     committed_tokens_per_ms=tokens / elapsed, native_drafted=drafted,
-                    admission_peak=observed_admission,
+                    admission_peak=observed_admission, decode_peak=observed_decode,
                     placement=fixed, requests=requests, edit_wall_ms=edit_ms, edits=edits, passed=passed)
 
 

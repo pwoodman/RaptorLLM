@@ -846,13 +846,19 @@ impl NativeEngine {
                 for (&idx, l) in need_fwd.iter().zip(all_logits) {
                     slots[idx].logits = l;
                     slots[idx].eval_len = slots[idx].tokens.len();
+                    let rows = &mut slots[idx].drafting.max_slot_decode_rows;
+                    *rows = (*rows).max(need_fwd.len());
                 }
             } else {
                 for &idx in &need_fwd {
                     self.forward_one_slot(&mut slots[idx])?;
+                    let rows = &mut slots[idx].drafting.max_slot_decode_rows;
+                    *rows = (*rows).max(1);
                 }
             }
         } else if let Some(&idx) = need_fwd.first() {
+            let rows = &mut slots[idx].drafting.max_slot_decode_rows;
+            *rows = (*rows).max(1);
             if slots[idx].mtp_paused && !self.hybrid_pending {
                 // Alone again: this step runs without a draft and gives the hidden row for the next one.
                 slots[idx].mtp_paused = false;

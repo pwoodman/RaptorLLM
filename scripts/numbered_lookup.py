@@ -72,6 +72,8 @@ def run_arm(args, model, env, name, numbered, index):
         fixed["verify_device_bytes"] = budget["verify_device_bytes"]
         messages, expected = numbered_copy()
         copy = greedy(client, mid, messages, expected)
+        client(f"/v1/raptor/models/{quote(mid)}/sleep", {})
+        client(f"/v1/raptor/models/{quote(mid)}/load", {})
         fresh = greedy(client, mid, [dict(role="user", content="Explain how deciduous trees respond to shorter autumn days.")])
         edit = windows.opencode_edit(client, mid, args.opencode, stem, 16384)
         passed = (copy["passed"] and fresh["passed"] and edit["passed"] and fresh["number_verified"] == 0
