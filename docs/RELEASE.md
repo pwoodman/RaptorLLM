@@ -49,9 +49,9 @@ The [Render Workflow](../ci/render_build.py) builds the native Linux desktop, CL
 
 The full Rust build exceeded the Workflow's temporary storage on the 2.0 candidate. A Render Sandbox with 8 CPUs, 16 GB RAM and about 39 GB free compiled the exact `d9740ee` source and passed native Xvfb window checks for the DEB and Arch archive. To keep packages from a Sandbox build, check out the exact commit, install the Linux build and smoke dependencies from the native package workflow, install `ci/render-requirements.txt` in a virtual environment, and run `python ci/render_build.py --revision "$revision" --packages "$PWD/packages"`. Copy the packages and verify the reported hashes before stopping the Sandbox.
 
-The same procedure built candidate `212b462` in 187.6 seconds. The DEB and Arch archives contained matching desktop, CLI and server binaries. Both archives launched the native window in Xvfb, and their copied SHA-256 checksums matched the Render build reports.
+The same procedure built candidate `718f04c` in 189.4 seconds. The DEB and Arch archives contained matching desktop, CLI and server binaries. Both archives launched the native window in Xvfb, and their copied SHA-256 checksums matched the Render build reports.
 
 | Render 2.0.0 candidate package | SHA-256 |
 | --- | --- |
-| `raptorllm_2.0.0-1_amd64.deb` | `1c09308a3bf6d7e6a5e745b98866e4628a93307d4d5b32a02419218edace732e` |
-| `raptorllm-2.0.0-1-x86_64.pkg.tar.gz` | `807d6685fcfd038b4f1aa3c9073609e60943f65d6d1bb3db5d57a5d357b075a3` |
+| `raptorllm_2.0.0-1_amd64.deb` | `a0bfba2e01c01fd9149b37ac99eb959cb2a2ae7eec9c1b165315587e830f49fb` |
+| `raptorllm-2.0.0-1-x86_64.pkg.tar.gz` | `043b26edcb2efa23531d0f59c9b0e516ac887f1a58feb1bede5188e3aa3be5fe` |
