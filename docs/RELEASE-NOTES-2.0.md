@@ -9,6 +9,7 @@ The product, engine and bundled Drive runtime share version 2.0.0. Drive packs r
 ## Runtime and verification
 
 - Vulkan prefill checks cancellation between bounded GPU submissions while preserving the normal batching path for dense and GPU-executed Qwen4 prefill. The Windows package verified Stop and same-chat retry for both approved benchmark models on the RX 9060 XT.
+- Vulkan decodes IQ3_XXS token embeddings used by Muse Glimmer Ora 3.1 bpw. The exact approved Ora file passed all 41 checks across the Windows native desktop, CLI, API and OpenCode on the RX 9060 XT.
 - The Windows package exercised native chat, CLI generation, API tool calls and real OpenCode Read and Edit operations. A four-hour run completed 456 long prompts and 456 disconnect recoveries across 152 cycles. The server reported zero GPU bytes after each unload. Post-unload private commit peaked at 142 MiB above the short-switch baseline, within the 512 MiB test limit.
 - The Windows x64 installer passed a disposable install and rollback check. An interactive install created both Start menu shortcuts in an isolated profile. The launch shortcut pointed at the packaged executable, and its target opened the native window.
 - Render built the Linux DEB and Arch archives. Both packages launched the native window in Xvfb, and their copied checksums matched the build report. See [release build evidence](RELEASE.md#render-candidate-build).
