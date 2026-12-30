@@ -32,7 +32,15 @@ On 30 December 2026, a Kaggle Tesla T4 test used 744 generated token IDs per fix
 | Two edits | 394 | 63 | 351 / 858 | 682 / 712 |
 | Fresh tokens | 744 | 744 | 0 / 0 | 0 / 0 |
 
-Carry the proposal-source change forward as a candidate for a real-model trial after prefill recovery. The test counts calls in a toy verifier. RaptorLLM task latency, the overhead of source extraction and greedy output agreement on both approved models still need measurement.
+The candidate keeps numbered tool excerpts out of the prompt's token and cache keys. For an ordinary greedy API request, `RAPTOR_NUMBERED_LOOKUP=1` allows up to four recent OpenCode Read results to supply proposals after a raw-source lookup miss. Both arms must use the same `RAPTOR_LOOKUP_BLOCK` verifier reservation. The trial only uses a sanitized excerpt after matching its tool call ID and checking that the displayed line range is contiguous. It needs 16 matching generated tokens and a long enough continuation in a single excerpt. The target verifies every proposal.
+
+Run the real-model trial after prefill recovery. The synthetic test counts calls in a toy verifier. RaptorLLM task latency, the overhead of source extraction and greedy output agreement on both approved models still need measurement.
+
+### Matched active-session comparison
+
+After the numbered lookup trial, run `python -B -m scripts.slot_mtp` on the packaged Windows Radeon server at 16K context. With the approved isolated Qwen shards, it runs ABBA blocks with 1, 2 and 4 concurrent requests. Both arms attach the native head and reserve space at the same draft depth. The control suppresses slot drafting and the candidate enables it where the scheduler supports it. The current scheduler pauses native drafting during row batching or interleaved prefill. The admission count includes pending prefill, and drafts in a multi-request block can come from time spent decoding alone. Check the recorded KV format, expert placement and verifier bytes before comparing timings. The runner reports per-request queue time and first-text latency, and separately reports committed tokens per millisecond across the group. With `--opencode`, it also measures actual file edits and their executable checks. Use `--policy yield` for a second comparison against the current native policy.
+
+For long-context work, the Windows runner records first-text and full-request wall time with token usage for fresh, identical, suffix-edited and early-edited requests. Start Qwen at 32K before raising the limit for finalists. Use CLI `--prompt-file` and `RAPTOR_GPU_PROFILE=1` in separate runs for individual Vulkan pipeline totals. Serialized dispatch profiles can rank sparse indexing and expert matmuls. Exposed PCIe wait requires measuring the normal overlapping copy queue.
 
 ## 28 December 2026
 

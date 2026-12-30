@@ -407,6 +407,8 @@ pub struct GenRequest {
     /// Vision-encoder outputs, one per `<|image_pad|>` marker in the prompt (in order). The marker expands to
     /// one KV slot per image token. Image requests skip prefix-cache reuse, speculation and batching.
     pub images: Vec<std::sync::Arc<crate::vision::VisionEmbeds>>,
+    /// Unnumbered file excerpts supplied by the tool adapter for verified lookup proposals.
+    pub numbered_lookup_sources: Vec<std::sync::Arc<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

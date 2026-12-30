@@ -1196,6 +1196,7 @@ mod tests {
                 logprobs: None,
                 thinking: None,
                 images: vec![img.clone()],
+                numbered_lookup_sources: Vec::new(),
             };
             let t1 = std::time::Instant::now();
             let res = eng.generate(&req, |_, _| true).unwrap();

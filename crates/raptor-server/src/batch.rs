@@ -915,6 +915,7 @@ mod tests {
             logprobs: None,
             thinking: None,
             images: Vec::new(),
+            numbered_lookup_sources: Vec::new(),
         };
         let (done_tx, done_rx) = oneshot::channel();
         st.batcher.submit(

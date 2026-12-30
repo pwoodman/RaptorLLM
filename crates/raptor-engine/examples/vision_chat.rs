@@ -86,6 +86,7 @@ fn main() {
         logprobs: None,
         thinking: None,
         images: vec![std::sync::Arc::new(emb)],
+        numbered_lookup_sources: Vec::new(),
     };
     let t1 = std::time::Instant::now();
     let mut text = String::new();

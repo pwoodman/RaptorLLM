@@ -451,6 +451,7 @@ fn disk_kv_cache_restores_like_memory_hit() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let (mem_text, mem_cache_n) = {
         let mut a = NativeEngine::load(&model, opts.clone()).unwrap();
@@ -506,6 +507,7 @@ fn hybrid_prefix_reuse_matches_full_prefill() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let base = "The quick brown fox jumps over the lazy dog. ".repeat(40);
     let first = mk(base.clone() + "Count from one to ten:");
@@ -564,6 +566,7 @@ fn qwen4_follow_up_turn_resumes_like_plain_decoding() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let turn = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     let follow = |p1: &str, r1: &str| format!("{p1}{r1}<|im_end|>\n{}", turn("Now say that in French."));
@@ -682,6 +685,7 @@ fn prompt_lookup_matches_plain_decoding() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let mut eng = NativeEngine::load(&model, opts).unwrap();
     let with = eng.generate(&req, |_, _| true).unwrap();
@@ -741,6 +745,7 @@ fn draft_model_matches_plain_decoding() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let plain_greedy = eng.generate(&mk(0.0), |_, _| true).unwrap();
     eng.clear_kv();
@@ -833,6 +838,7 @@ fn qwen3_and_gemma3_basic_generation() {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                numbered_lookup_sources: Vec::new(),
             };
             let r = eng.generate(&mk(prompt.to_string(), 8), |_, _| true).unwrap();
             assert!(r.text.contains("Paris"), "{file} on {backend:?}: {:?}", r.text);
@@ -887,6 +893,7 @@ fn qwen3moe_slots_and_lookup_match_plain() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let chat = |q: &str| format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     let prompts = [
@@ -944,6 +951,7 @@ fn cpu_split_matches_vram() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     // Continuations without close calls, which the rounding of another kernel could tip over.
     let prompts = [
@@ -1039,6 +1047,7 @@ fn prompt_lookup_lossless_on_hybrid_repetitive_prompt() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let mut eng = NativeEngine::load(&model, opts).unwrap();
     eng.set_prompt_lookup(false);
@@ -1104,6 +1113,7 @@ fn qwen4_slot_mtp_matches_plain_and_streams() {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                numbered_lookup_sources: Vec::new(),
             };
             let mut slot = engine.open_slot(req).unwrap();
             let mut text = String::new();
@@ -1181,6 +1191,7 @@ fn qwen4_chunked_slot_matches_solo_generate() {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let opts = EngineOptions {
         backend: BackendKind::Vulkan,
@@ -1289,6 +1300,7 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
             logprobs: None,
             thinking: None,
             images: Vec::new(),
+            numbered_lookup_sources: Vec::new(),
         };
         let list: String = (1..=120).map(|i| format!("Item {i} costs {} coins.\n", i * 7 % 50 + 3)).collect();
         let cases = [
@@ -1432,6 +1444,7 @@ fn multi_slot_matches_solo(model: &str, prompts: &[String], max_ctx: usize, kv_p
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     let mut solo = NativeEngine::load(model, opts.clone()).unwrap();
     solo.set_prompt_lookup(false);
@@ -1543,6 +1556,7 @@ fn hybrid_multi_slot_throughput() {
                     logprobs: None,
                     thinking: None,
                     images: Vec::new(),
+                    numbered_lookup_sources: Vec::new(),
                 })
                 .unwrap()
             })

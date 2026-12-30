@@ -64,6 +64,7 @@ fn request(eng: &NativeEngine, row: &Value, args: &Args) -> Result<GenRequest> {
         logprobs: None,
         thinking: None,
         images: vec![],
+        numbered_lookup_sources: Vec::new(),
     })
 }
 

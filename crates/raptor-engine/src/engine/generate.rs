@@ -121,18 +121,9 @@ impl DecodeProgress {
 
 /// Prefer a long exact match, then a learned proposal with measured headroom.
 /// None leaves the native head or the ordinary prompt lookup in control.
-fn choose_span(
-    tokens: &[u32],
-    prompt_len: usize,
-    room: usize,
-    block_rows: usize,
-    predict: impl FnOnce(usize) -> Option<Vec<u32>>,
-    cap: usize,
-) -> Option<(Vec<u32>, bool)> {
-    if block_rows > 0 {
-        if let Some(span) = crate::lookup::block_draft(tokens, prompt_len, block_rows.min(room)) {
-            return Some((span.to_vec(), false));
-        }
+fn choose_span(copy: Option<&[u32]>, room: usize, predict: impl FnOnce(usize) -> Option<Vec<u32>>, cap: usize) -> Option<(Vec<u32>, bool)> {
+    if let Some(span) = copy {
+        return Some((span.to_vec(), false));
     }
     let n = cap.min(room.saturating_sub(1));
     predict(n).map(|draft| (draft, true))
@@ -903,6 +894,14 @@ impl NativeEngine {
         } else {
             0
         };
+        let mut numbered_sources: Vec<_> = if block_rows >= 64 && dropped == 0 {
+            req.numbered_lookup_sources
+                .iter()
+                .map(|text| self.tokenizer.encode(text, false, false))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut block_retry = 0;
         // Keep the existing sampler, grammar, external drafter and image contracts.
         // The recurrent checkpoint path can only return argmax rows.
@@ -1165,6 +1164,7 @@ impl NativeEngine {
                 logits_buf.copy_from_slice(self.exec.logits());
                 eval_len = shifted.len();
                 suffix = None;
+                numbered_sources.clear();
                 successors = None;
                 tokens = shifted;
                 continue 'gen;
@@ -1246,6 +1246,12 @@ impl NativeEngine {
             let mut span = if (mtp_now || use_lookup || constrained || constrained_drive) && (block_rows > 0 || drive_cap >= 2) {
                 let room = (req.max_tokens - gen_tokens.len()).min(self.max_ctx - tokens.len());
                 let rows = if gen_tokens.len() >= block_retry { block_rows } else { 0 };
+                let copy = crate::lookup::block_draft(&tokens, prompt_len, rows.min(room));
+                let numbered = if copy.is_none() && dropped == 0 {
+                    crate::lookup::numbered_block_draft(&numbered_sources, &gen_tokens, rows.min(room))
+                } else {
+                    None
+                };
                 let drive = self
                     .raptor
                     .as_ref()
@@ -1254,15 +1260,16 @@ impl NativeEngine {
                     if rows >= 64 && room >= 64 && !d.eligible.contains(&"lookup") {
                         d.eligible.push("lookup");
                     }
+                    if numbered.is_some() {
+                        d.eligible.push("numbered_lookup");
+                    }
                     if drive.is_some() && room > 1 {
                         d.eligible.push("drive");
                     }
                 }
                 choose_span(
-                    &tokens,
-                    prompt_len,
+                    copy.or(numbered),
                     room,
-                    rows,
                     |cap| {
                         let d = drive?;
                         let native = mtp_now.then_some((counts.native.accepted, counts.native.proposed));

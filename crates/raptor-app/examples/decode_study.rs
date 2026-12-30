@@ -76,6 +76,7 @@ fn main() -> Result<()> {
                 logprobs: None,
                 thinking: None,
                 images: vec![],
+                numbered_lookup_sources: Vec::new(),
             });
         }
         eng.clear_kv();

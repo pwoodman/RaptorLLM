@@ -16,6 +16,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
+#[path = "numbered_tool.rs"]
+mod numbered_tool;
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChatReq {
     pub(crate) model: String,
@@ -779,6 +782,11 @@ pub(crate) async fn chat_completions(
         logprobs,
         thinking: budget.map(|m| ThinkingCfg { max_tokens: m }),
         images,
+        numbered_lookup_sources: if std::env::var("RAPTOR_NUMBERED_LOOKUP").as_deref() == Ok("1") {
+            numbered_tool::sources(&req.messages)
+        } else {
+            Vec::new()
+        },
     };
     trace.params(&greq, st.max_ctx_of(&entry.id));
 
@@ -1191,6 +1199,7 @@ pub(crate) async fn completions(
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     trace.params(&greq, st.max_ctx_of(&entry.id));
     let id = format!("cmpl-{}", Uuid::new_v4());

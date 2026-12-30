@@ -20,19 +20,34 @@ pub(crate) fn block_rows() -> usize {
 /// Only speculate large blocks inside a passage already present in this request.
 /// A short, accidental n-gram is expensive when verification streams the MoE layers.
 pub(crate) fn block_draft(tokens: &[u32], prompt_len: usize, rows: usize) -> Option<&[u32]> {
-    const MATCH: usize = 16;
-    const MIN_ROWS: usize = 64;
     // Leave a short tail for chat delimiters, trailing whitespace and the final
     // sampling decision. Never extend a prompt match into the generated answer.
     let source_end = prompt_len.saturating_sub(16);
-    if rows < MIN_ROWS || source_end < MATCH + MIN_ROWS - 1 || tokens.len() < prompt_len + MATCH {
+    if rows < BLOCK_MIN_ROWS || source_end < BLOCK_MATCH + BLOCK_MIN_ROWS - 1 || tokens.len() < prompt_len + BLOCK_MATCH {
         return None;
     }
     let recent = &tokens[source_end.saturating_sub(32 * 1024)..source_end];
-    let suffix = &tokens[tokens.len() - MATCH..];
-    let start = recent.windows(MATCH).rposition(|s| s == suffix)?;
-    let tail = &recent[start + MATCH..];
-    (tail.len() >= MIN_ROWS - 1).then(|| &tail[..tail.len().min(rows - 1)])
+    let suffix = &tokens[tokens.len() - BLOCK_MATCH..];
+    block_from_source(recent, suffix, rows)
+}
+
+const BLOCK_MATCH: usize = 16;
+const BLOCK_MIN_ROWS: usize = 64;
+
+fn block_from_source<'a>(source: &'a [u32], suffix: &[u32], rows: usize) -> Option<&'a [u32]> {
+    let start = source.windows(BLOCK_MATCH).rposition(|s| s == suffix)?;
+    let tail = &source[start + BLOCK_MATCH..];
+    (tail.len() >= BLOCK_MIN_ROWS - 1).then(|| &tail[..tail.len().min(rows - 1)])
+}
+
+/// Search independent excerpts, most recent first, once the answer supplies a
+/// full anchor. The caller verifies the resulting tokens with the target.
+pub(crate) fn numbered_block_draft<'a>(sources: &'a [Vec<u32>], generated: &[u32], rows: usize) -> Option<&'a [u32]> {
+    if rows < BLOCK_MIN_ROWS || generated.len() < BLOCK_MATCH {
+        return None;
+    }
+    let suffix = &generated[generated.len() - BLOCK_MATCH..];
+    sources.iter().find_map(|source| block_from_source(source, suffix, rows))
 }
 
 /// Finds the most recent earlier occurrence of the longest suffix n-gram (6-gram, then 4-gram for precision on repetitive
@@ -411,6 +426,22 @@ mod tests {
         assert_eq!(block_draft(&tokens, 256, 256), Some(&tokens[16..240]));
         assert_eq!(block_draft(&tokens, 256, 0), None);
         assert_eq!(block_draft(&[1; 200], 160, 64), None);
+    }
+
+    #[test]
+    fn numbered_source_requires_a_complete_anchor_in_one_excerpt() {
+        let original: Vec<u32> = (10..240).collect();
+        let numbered: Vec<u32> = original
+            .chunks(8)
+            .flat_map(|line| [1, 2].into_iter().chain(line.iter().copied()))
+            .collect();
+        let excerpts = [numbered, original.clone()];
+        let generated = &original[..16];
+        assert_eq!(super::numbered_block_draft(&excerpts[..1], generated, 64), None);
+        assert_eq!(super::numbered_block_draft(&excerpts, generated, 64), Some(&original[16..79]));
+        assert_eq!(super::numbered_block_draft(&excerpts, &generated[..15], 64), None);
+        assert_eq!(super::numbered_block_draft(&excerpts, generated, 63), None);
+        assert_eq!(super::numbered_block_draft(&excerpts, &original[200..216], 64), None);
     }
 
     #[test]

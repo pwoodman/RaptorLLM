@@ -230,6 +230,7 @@ pub(crate) async fn anthropic_messages(
         logprobs: None,
         thinking: think_budget.map(|m| ThinkingCfg { max_tokens: m }),
         images,
+        numbered_lookup_sources: Vec::new(),
     };
     trace.params(&greq, st.max_ctx_of(&entry.id));
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());

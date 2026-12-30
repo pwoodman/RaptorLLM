@@ -275,6 +275,7 @@ pub(super) fn request() -> GenRequest {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     }
 }
 

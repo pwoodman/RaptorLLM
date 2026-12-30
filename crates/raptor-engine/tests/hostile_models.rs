@@ -245,6 +245,7 @@ fn run(bytes: &[u8], prompt: &str, backend: BackendKind) -> Result<usize, String
             logprobs: None,
             thinking: None,
             images: Vec::new(),
+            numbered_lookup_sources: Vec::new(),
         };
         e.generate(&req, |_, _| {
             n += 1;
@@ -444,6 +445,7 @@ fn lone_request(backend: BackendKind) -> (NativeEngine, GenRequest) {
         logprobs: None,
         thinking: None,
         images: Vec::new(),
+        numbered_lookup_sources: Vec::new(),
     };
     (e, req)
 }

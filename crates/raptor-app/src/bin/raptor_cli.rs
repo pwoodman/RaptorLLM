@@ -631,6 +631,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 logprobs: None,
                 thinking: None,
                 images: Vec::new(),
+                numbered_lookup_sources: Vec::new(),
             };
             let request_start = Instant::now();
             let res = trace.generate(&mut eng, &req, |_, piece| printer.push(piece))?;
@@ -805,6 +806,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     logprobs: None,
                     thinking: None,
                     images: Vec::new(),
+                    numbered_lookup_sources: Vec::new(),
                 },
                 |_, _| true,
             )?;
@@ -1079,6 +1081,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                             logprobs: None,
                             thinking: None,
                             images: Vec::new(),
+                            numbered_lookup_sources: Vec::new(),
                         },
                         |_, _| true,
                     )?;
@@ -1198,6 +1201,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         logprobs: None,
                         thinking: None,
                         images: Vec::new(),
+                        numbered_lookup_sources: Vec::new(),
                     },
                     |_, _| true,
                 )?;

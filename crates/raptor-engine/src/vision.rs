@@ -874,6 +874,7 @@ mod tests {
             logprobs: None,
             thinking: None,
             images: img.into_iter().cloned().collect(),
+            numbered_lookup_sources: Vec::new(),
         };
         let q = "Name the shape and its color, then say the same sentence again.";
         for backend in [BackendKind::Vulkan, BackendKind::Hip] {

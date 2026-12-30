@@ -779,6 +779,7 @@ mod tests {
             logprobs: None,
             thinking: None,
             images: vec![clip.clone()],
+            numbered_lookup_sources: Vec::new(),
         };
         let res = eng.generate(&req, |_, _| true).unwrap();
         eprintln!(

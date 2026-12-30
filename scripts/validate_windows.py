@@ -76,11 +76,11 @@ class LoopbackClient:
         self.url = url
         self.pid = pid
 
-    def open(self, path, data=None, timeout=480):
+    def open(self, path, data=None, timeout=480, headers=None):
         client = build_opener(ProxyHandler({}))
         payload = None if data is None else json.dumps(data).encode()
         return client.open(Request(self.url + path, data=payload,
-                                   headers={"Content-Type": "application/json"}), timeout=timeout)
+                                   headers={"Content-Type": "application/json"} | (headers or {})), timeout=timeout)
 
     def __call__(self, path, data=None, stream=False):
         with self.open(path, data) as res:
@@ -476,6 +476,28 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
             prompt_ms=data.get("timings", {}).get("prompt_ms"),
         )
 
+    def retrieval(text):
+        started = time.monotonic()
+        first = None
+        answer = []
+        usage = {}
+        timings = {}
+        body = payload(text, stream=True, stream_options={"include_usage": True})
+        with call.open(endpoint, body) as response:
+            for event in events(response):
+                usage = event.get("usage") or usage
+                timings = event.get("timings") or timings
+                for choice in event.get("choices", []):
+                    content = choice.get("delta", {}).get("content")
+                    if content:
+                        first = first or time.monotonic()
+                        answer.append(content)
+        if usage["prompt_tokens_details"]["dropped_tokens"]:
+            raise ValueError("Protected retrieval prompt was trimmed")
+        return dict(text="".join(answer).strip(), usage=usage, seconds=time.monotonic() - started,
+                    ttft_ms=(first - started) * 1000 if first is not None else None,
+                    prompt_ms=timings.get("prompt_ms"))
+
     def check(task, result, valid):
         if not valid and not task.startswith("tool_"):
             print(
@@ -635,7 +657,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
                 f"Remember the reference number {marker}. Ignore the filler that follows.\n"
                 + " blue" * (n - 512)
             )
-            r = chat(
+            r = retrieval(
                 prefix + f"\n{wording} only the reference number from the beginning."
             )
             valid = r["text"] == marker

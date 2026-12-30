@@ -338,6 +338,7 @@ fn vk_recycling_default_matches_plain_greedy() {
         logprobs: None,
         thinking: None,
         images: vec![],
+        numbered_lookup_sources: Vec::new(),
     };
     // [6,7,8] has no earlier match. Three distinct contexts supply evidence for 8.
     // Token 7 establishes the plain-step cost, then verification crosses a KV page.
@@ -413,6 +414,7 @@ fn vk_lookup_logprobs_match_plain_greedy_and_seeded() {
         logprobs: Some(4),
         thinking: None,
         images: vec![],
+        numbered_lookup_sources: Vec::new(),
     };
     let prompt: Vec<u32> = (5..26).chain(5..26).chain([5, 6]).collect();
     for temperature in [0.0, 0.1] {
@@ -485,6 +487,7 @@ fn vk_recycling_request_matrix() {
         logprobs: None,
         thinking: None,
         images: vec![],
+        numbered_lookup_sources: Vec::new(),
     };
     // Do not reset the cost gate between requests. Exercise carryover from wrong predictions.
     let mut verified = 0usize;
