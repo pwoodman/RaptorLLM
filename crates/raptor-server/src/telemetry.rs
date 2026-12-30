@@ -10,6 +10,7 @@ use axum::{
 pub use journal::directory as history_directory;
 use raptor_engine::{FinishReason, GenRequest, GenResult};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     io,
@@ -47,6 +48,10 @@ struct Row {
     prompt_ms: Option<f64>,
     decode_ms: Option<f64>,
     drafting: Option<Box<raptor_engine::engine::profile::DraftProfile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generated_token_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    numbered_lookup_verifications: Option<usize>,
     choices: Option<usize>,
     page_faults: Option<u64>,
     duration_ms: f64,
@@ -572,6 +577,14 @@ impl Trace {
             return;
         };
         let t = first.timings;
+        if results.len() == 1 && std::env::var("RAPTOR_BENCH_TOKEN_SHA256").as_deref() == Ok("1") {
+            let mut digest = Sha256::new();
+            for token in &first.tokens {
+                digest.update(token.to_le_bytes());
+            }
+            r.generated_token_sha256 = Some(format!("{:x}", digest.finalize()));
+            r.numbered_lookup_verifications = first.drafting.trace.as_ref().map(|trace| trace.numbered_lookup_verifications());
+        }
         let count = results.iter().map(|g| g.timings.predicted_n).sum::<usize>();
         let ms = results.iter().map(|g| g.timings.predicted_ms).sum::<f64>();
         r.prompt_tokens = Some(t.prompt_n);

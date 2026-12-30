@@ -1129,6 +1129,8 @@ impl NativeEngine {
     pub fn draft_memory(&self) -> profile::DraftMemory {
         let mut memory = self.exec.draft_memory();
         memory.mtp_loaded = self.has_mtp();
+        let lookup_rows = self.exec.lookup_block_rows();
+        memory.lookup_verify_rows = (lookup_rows > 0).then_some(lookup_rows);
         memory.drive_estimated_bytes = self.raptor.as_ref().map(|d| d.estimated_bytes);
         memory.model = self.draft.as_ref().map(|d| d.allocation());
         #[cfg(feature = "vulkan")]

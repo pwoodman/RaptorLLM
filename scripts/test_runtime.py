@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from . import bench_control as c
+from . import numbered_lookup as lookup
 from . import tune_runtime as t
 from . import validate_windows as verify
 
@@ -55,6 +56,33 @@ class GreedyDiagnostics(unittest.TestCase):
         self.assertEqual(verify.compare_logprobs(control, control)["classification"], "identical_greedy_token_bytes")
         self.assertEqual(verify.compare_logprobs(control, response([prefix]))["classification"], "completion_length_changed")
         self.assertEqual(verify.compare_logprobs(control, response([prefix], 101))["classification"], "prompt_token_count_changed")
+
+    def test_numbered_trial_requires_fresh_exact_output_and_token_evidence(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        messages, expected = lookup.numbered_copy()
+        self.assertEqual(messages[-2]["tool_calls"][0]["id"], messages[-1]["tool_call_id"])
+        self.assertTrue(messages[-1]["content"].splitlines()[1].startswith("1: def "))
+        body = dict(choices=[{"message": {"content": expected + "\n"}}], timings={},
+                    usage={"completion_tokens": 203, "prompt_tokens_details": {"cached_tokens": 0, "dropped_tokens": 0}})
+        trace = {"id": "fake", "generated_token_sha256": "a" * 64, "numbered_lookup_verifications": 3}
+
+        def response(*args, **kwargs):
+            self.assertEqual(kwargs["headers"], {"x-raptor-source": "chat"})
+            self.assertEqual(args[1]["messages"], messages)
+            stream = BytesIO(json.dumps(body).encode())
+            stream.headers = {"x-raptor-trace-id": "fake"}
+            return stream
+
+        with patch.object(lookup, "request_traces", return_value={"fake": trace}):
+            client = SimpleNamespace(open=response)
+            result = lookup.greedy(client, "synthetic", messages, expected)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["token_sha256"], "a" * 64)
+            self.assertEqual(result["number_verified"], 3)
+            body["usage"]["prompt_tokens_details"]["cached_tokens"] = 16
+            self.assertFalse(lookup.greedy(client, "synthetic", messages, expected)["passed"])
 
 
 class Calibration(unittest.TestCase):

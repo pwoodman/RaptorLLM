@@ -334,6 +334,8 @@ pub struct DraftMemory {
     pub mtp_device_bytes: Option<u64>,
     pub mtp_host_expert_bytes: Option<u64>,
     pub verify_device_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_verify_rows: Option<usize>,
     pub drive_estimated_bytes: Option<u64>,
     pub model: Option<super::Allocation>,
     pub dflash_device_bytes: Option<u64>,
@@ -379,6 +381,13 @@ pub struct Decision {
 
 impl DecodeTrace {
     const LIMIT: usize = 4096;
+
+    pub fn numbered_lookup_verifications(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|step| step.source == "lookup" && step.eligible.contains(&"numbered_lookup"))
+            .count()
+    }
 
     pub(super) fn begin(&mut self, start: Instant, context: usize, counts: super::DraftBreakdown) -> Option<&mut Decision> {
         if self.steps.len() == Self::LIMIT {

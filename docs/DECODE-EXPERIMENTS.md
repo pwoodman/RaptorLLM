@@ -34,7 +34,7 @@ On 30 December 2026, a Kaggle Tesla T4 test used 744 generated token IDs per fix
 
 The candidate keeps numbered tool excerpts out of the prompt's token and cache keys. For an ordinary greedy API request, `RAPTOR_NUMBERED_LOOKUP=1` allows up to four recent OpenCode Read results to supply proposals after a raw-source lookup miss. Both arms must use the same `RAPTOR_LOOKUP_BLOCK` verifier reservation. The trial only uses a sanitized excerpt after matching its tool call ID and checking that the displayed line range is contiguous. It needs 16 matching generated tokens and a long enough continuation in a single excerpt. The target verifies every proposal.
 
-Run the real-model trial after prefill recovery. The synthetic test counts calls in a toy verifier. RaptorLLM task latency, the overhead of source extraction and greedy output agreement on both approved models still need measurement.
+Run `python -B -m scripts.numbered_lookup --help` for the real-model trial after prefill recovery. It keeps the verifier shape and solo scheduler fixed, disables native MTP in both arms to isolate lookup, and runs ABBA for each approved model. It checks full numbered-copy output, a fresh prompt with no lookup source, and an executable file edit through OpenCode. Hashes of generated token IDs give exact parity for the two API prompts, and the report requires a numbered-source verification in both enabled arms. The synthetic test counts calls in a toy verifier. RaptorLLM task latency, extraction overhead and greedy output agreement on both approved models still need measurement.
 
 ### Matched active-session comparison
 

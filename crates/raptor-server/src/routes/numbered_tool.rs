@@ -21,7 +21,7 @@ fn excerpt(content: &str) -> Option<Arc<str>> {
     let mut numbered = body.lines();
     let mut source = String::with_capacity(body.len());
     for expected in first..=last {
-        let (number, text) = numbered.next()?.split_once(':')?;
+        let (number, text) = numbered.next()?.trim_end_matches('\r').split_once(':')?;
         if number.parse::<usize>().ok()? != expected {
             return None;
         }
@@ -80,6 +80,10 @@ mod tests {
         ];
         assert_eq!(sources(&messages)[0].as_ref(), "def price():\n    return \"1: source\"\n\n");
         assert_eq!(messages[1]["content"].as_str().unwrap().lines().count(), 4);
+        assert_eq!(
+            excerpt("Read file fixture.txt, lines 1-1\n1: ROBIN-483\r").unwrap().as_ref(),
+            "ROBIN-483\n"
+        );
     }
 
     #[test]

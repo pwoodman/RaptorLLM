@@ -57,8 +57,8 @@ def in_parallel(count, task):
     return results, (time.monotonic() - start) * 1000
 
 
-def attach_traces(client, rows):
-    pending = {row["trace_id"] for row in rows}
+def request_traces(client, trace_ids):
+    pending = set(trace_ids)
     if None in pending:
         raise RuntimeError("Missing server trace ID")
     until = time.monotonic() + 10
@@ -72,12 +72,18 @@ def attach_traces(client, rows):
             time.sleep(.1)
     if pending:
         raise RuntimeError("Incomplete queue and slot telemetry")
+    return traces
+
+
+def attach_traces(client, rows):
+    traces = request_traces(client, [row["trace_id"] for row in rows])
     for row in rows:
         trace = traces[row["trace_id"]]
         row["queue_ms"] = trace["queue_wait_ms"]
         row["active_slots"] = trace["active_slots"]
-        if row["queue_ms"] is None or row["active_slots"] is None:
-            raise RuntimeError("Missing queue or occupancy measurement")
+        row["token_sha256"] = trace.get("generated_token_sha256")
+        if row["queue_ms"] is None or row["active_slots"] is None or not row["token_sha256"]:
+            raise RuntimeError("Missing queue, occupancy or greedy token measurement")
 
 
 def placement(status, log):
@@ -94,7 +100,8 @@ def placement(status, log):
 
 def run_arm(args, model, env, occupancy, arm, index):
     log = args.out / f"{occupancy}-{index}-{arm}.log"
-    overrides = {"RAPTOR_MTP_DRAFTS": "3", "RAPTOR_HYBRID_SOLO": "0", "RAPTOR_SLOTS_MTP": str(int(arm != "plain"))}
+    overrides = {"RAPTOR_MTP_DRAFTS": "3", "RAPTOR_HYBRID_SOLO": "0", "RAPTOR_SLOTS_MTP": str(int(arm != "plain")),
+                 "RAPTOR_BENCH_TOKEN_SHA256": "1"}
     if arm == "yield":
         overrides["RAPTOR_DEPTH_YIELD"] = "1"
     bench_control.idle(args.idle_timeout)
@@ -162,8 +169,8 @@ def main():
             complete = all("placement" in row for row in block)
             comparable = complete and all(row["placement"] == block[0]["placement"] for row in block)
             agreement = complete and all(
-                [request["stdout_sha256"] for request in row["requests"]] ==
-                [request["stdout_sha256"] for request in block[0]["requests"]] for row in block)
+                [(request["token_sha256"], request["stdout_sha256"]) for request in row["requests"]] ==
+                [(request["token_sha256"], request["stdout_sha256"]) for request in block[0]["requests"]] for row in block)
             block_passed = comparable and agreement and all(row["passed"] for row in block)
             passed &= block_passed
             print(json.dumps(dict(occupancy=occupancy, comparable=comparable, greedy_agreement=agreement,

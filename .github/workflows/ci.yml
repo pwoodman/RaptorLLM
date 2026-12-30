@@ -107,7 +107,7 @@ jobs:
         run: |
           python3 ci/run_nextest.py --workspace --exclude raptor-vk --exclude raptor-server
           python3 ci/run_nextest.py --doc --workspace --exclude raptor-vk --exclude raptor-server
-          python3 ci/run_nextest.py -p raptor-server --lib -- folders:: loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with duplicate_catalog_entries routes::chats:: strict_context_preserves context_settings_are_exact drive:: telemetry:: legacy::
+          python3 ci/run_nextest.py -p raptor-server --lib -- folders:: loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with duplicate_catalog_entries routes::chats:: strict_context_preserves context_settings_are_exact drive:: telemetry:: legacy:: numbered_tool::
 
       - name: Server integration tests
         run: python3 ci/run_nextest.py --locked -p raptor-server --test model_folders --test sharing --test-threads=1
