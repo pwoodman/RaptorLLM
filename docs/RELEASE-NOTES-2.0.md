@@ -1,9 +1,22 @@
 # RaptorLLM 2.0.0 candidate notes
 
-This is a release candidate, not a published or verified release. Remote builds, native desktop and package checks, real-model and GPU tests, release inventory and review remain required before publication.
+RaptorLLM 2.0.0 is in release qualification. Release packages are available as build artifacts from the draft pull request.
 
-The candidate changes the product and package names to RaptorLLM and retains compatibility paths for earlier settings, routes and profile data. It includes native desktop, CLI and server changes, including chat, library and diagnostics work. Those changes still need the verification described above.
+The candidate changes the product and package names to RaptorLLM and retains compatibility paths for earlier settings, routes and profile data. The native application runs inference in process. The separate headless API and CLI ship in the same package.
 
 The product, engine and bundled Drive runtime share version 2.0.0. Drive packs retain their independent versions and format checks. A catalog entry requiring engine 2.0.0 or earlier passes the version threshold; one requiring a later version does not. Existing v1 packs remain supported subject to target, format and pack validation. No pack requirement or compatibility claim has been updated based on the version change alone.
 
-Experimental drafting features remain opt-in. Performance improvements and real-model behavior have not been established by the candidate checks completed so far.
+## Runtime and verification
+
+- Vulkan prefill checks cancellation between bounded GPU submissions while preserving the normal batching path for dense and GPU-executed Qwen4 prefill. The Windows package verified Stop and same-chat retry for both approved benchmark models on the RX 9060 XT.
+- The Windows package exercised native chat, CLI generation, API tool calls and real OpenCode Read and Edit operations. A separate 30-minute run completed 57 long prompts and 57 disconnect recoveries across repeated model switches. The server reported zero GPU bytes after each unload.
+- The Windows x64 installer passed a disposable install and rollback check. An interactive install created both Start menu shortcuts in an isolated profile. The launch shortcut pointed at the packaged executable, and its target opened the native window.
+- Render built the Linux DEB and Arch archives. Both packages launched the native window in Xvfb, and their copied checksums matched the build report. See [release build evidence](RELEASE.md#render-candidate-build).
+
+## Optional trials
+
+- Numbered OpenCode lookup retains the original tool messages in the prompt and verifies each proposal. The exact-copy fixture improved on both models, while edit times varied by model.
+- Qwen4 can prototype a restartable Vulkan text prefix with `RAPTOR_QWEN4_SNAPSHOT_DIR`. The Windows package restored 32,301 cached tokens in 0.82 seconds after model load and reproduced the fresh output.
+- The four-key Qwen4 sparse-attention trial reduced cold prefill time in the long retrieval fixtures. The tuner rejected it after a longer greedy completion changed tokens. The default uses eight keys.
+
+See [configuration](CONFIGURATION.md) for trial settings and the [Radeon experiment log](DECODE-EXPERIMENTS.md) for workloads, controls and qualification results. Both benchmark models passed the paired 5% recovery check when the GPU clocks were controlled. The normal-clock Muse tests showed two launch-to-launch throughput bands on both builds. The 2× product-wide throughput target still needs verification.

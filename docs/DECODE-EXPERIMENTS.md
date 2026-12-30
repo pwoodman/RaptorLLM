@@ -47,7 +47,24 @@ The post-soak replication used the verified Windows x64 package from tree `212b4
 | Muse audit | 564.85 → 549.90 | 23.20 → 23.20 | −0.13% / −5.04% | 0.00% / 0.00% |
 | Muse code | 477.50 → 431.60 | 23.50 → 23.45 | −0.08% / −19.10% | 0.00% / −0.43% |
 
-A separate three-block Muse replication used the same packaged binaries and produced 24 fresh, uncontended completions with exact output agreement. Audit prefill medians were 578.70 and 578.45 tok/s. Code prefill medians were 477.25 and 388.50 tok/s. Both binaries recorded audit samples near 550 and 579 tok/s and code samples near 388 and 478 tok/s. One of six audit prefill pairs missed the gate by 0.013 percentage points. Three of six code prefill pairs missed by 13.5 to 13.9 percentage points, with candidate changes of −18.5% to −18.9%. Another code pair favored the candidate by 23.5%. All 12 decode pairs cleared the recovery gate. The prefill variation remains unexplained, and the Muse release gate remains open.
+A separate three-block Muse replication used the same packaged binaries and produced 24 fresh, uncontended completions with exact output agreement. Audit prefill medians were 578.70 and 578.45 tok/s. Code prefill medians were 477.25 and 388.50 tok/s. Both binaries recorded audit samples near 550 and 579 tok/s and code samples near 388 and 478 tok/s. One of six audit prefill pairs missed the gate by 0.013 percentage points. Three of six code prefill pairs missed by 13.5 to 13.9 percentage points, with candidate changes of −18.5% to −18.9%. Another code pair favored the candidate by 23.5%. All 12 decode pairs cleared the recovery gate.
+
+#### Muse clock diagnosis
+
+Read-only AMD ADL telemetry sampled the prefill window during a separate three-block Muse code comparison of the v1.6.0 package and the `718f04c` Windows package. All 12 requests were fresh and their 96-token outputs matched. Both binaries produced samples in both clock regimes. At 95% or higher reported GPU activity, the six slower requests peaked between 1,813 and 1,873 MHz and delivered 384.7–388.4 input tok/s. The six faster requests reached 2,616–2,716 MHz and delivered 469.9–478.5 input tok/s. Reported memory clock was 2,502 MHz in both groups. The two normal-clock throughput bands followed the core clock on this card.
+
+The [AMD Radeon Developer Panel CLI](https://gpuopen.com/manuals/rdp_manual/radeon_developer_panel_cli/) then set the same card to its Stable mode for both binaries. One instrumented ABBA block per Muse workload held the approved weights, Q4 cache, context and generation length fixed. All output bytes matched. Prefill differed by at most 0.34% in either order, and decode differed by at most 0.47%. The diagnostic restored the card's original Normal mode when it finished.
+
+An independent run then used the existing `scripts/gpu_bench.py --require-recovery` check without sensor polling, with Stable mode set for the full comparison. Both approved models passed the 5% requirement for prefill and decode in both run orders. All 16 runs had zero prompt cache hits and recorded no contention. Each workload completed 96 output tokens with matching output hashes across binaries. Qwen used native MTP, 25 resident expert layers, 15 host-visible expert layers, 37 expert cache slots and 135,002,128 verifier bytes in both arms. The driver returned to Normal mode after the run.
+
+| Model and workload | Median input tok/s, v1.6 to candidate | Median output tok/s, v1.6 to candidate | Input change, AB / BA | Output change, AB / BA |
+| --- | ---: | ---: | ---: | ---: |
+| Muse audit | 396.95 → 396.60 | 21.00 → 21.00 | −0.05% / −0.13% | 0.00% / 0.00% |
+| Muse code | 389.85 → 390.25 | 21.70 → 21.70 | −0.15% / +0.36% | 0.00% / 0.00% |
+| Qwen audit | 1,700.40 → 1,700.70 | 69.35 → 69.35 | −0.35% / +0.39% | 0.00% / 0.00% |
+| Qwen code | 256.10 → 257.00 | 76.90 → 76.95 | +1.06% / −0.35% | 0.00% / +0.13% |
+
+The controlled result measures the runtime difference at matched clocks. The earlier Normal-mode tests retain their misses and document the launch-to-launch variation a fresh CLI process can see. A Normal-mode ABBA replay also loaded each Muse server and warmed it with an unrelated raw completion. The subsequent code prompts were fresh, and all four completed 96 tokens with identical output. Median prefill changed from 310.01 to 310.42 ms with both servers already resident. This is a separate diagnosis of the packaged API path.
 
 Run the benchmark once for each approved model with distinct output files and a shared local history. Use the v1.6.0 CLI for `$baseline`, the recovered package CLI for `$candidate` and the isolated first model file for `$model`. Add `--require-mtp` for Qwen.
 
