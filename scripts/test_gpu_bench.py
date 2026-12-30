@@ -75,6 +75,31 @@ class BenchTest(unittest.TestCase):
         with bench.control.reservation():
             pass
 
+    def test_raw_mode_saves_both_streams_in_run_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out, capture = root / "report.jsonl", root / "capture"
+            argv = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__,
+                    "--gpu", "RTX", "--raw", "--out", str(out), "--capture-dir", str(capture)]
+
+            def fake(cmd, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                self.assertIn("--raw", cmd)
+                self.assertNotIn("--no-think", cmd)
+                self.assertEqual(cmd[cmd.index("--prompt") + 1], bench.prompt("code"))
+                return subprocess.CompletedProcess(cmd, 0, b"reply", LOG.encode())
+
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake),
+                  patch("sys.stdout")):
+                self.assertEqual(bench.main(), 0)
+
+            self.assertTrue(json.loads(out.read_text(encoding="utf-8").splitlines()[0])["raw"])
+            for index, arm in enumerate("ABBA", start=1):
+                stem = f"{index:03d}-code-{arm}"
+                self.assertEqual((capture / f"{stem}.out").read_bytes(), b"reply")
+                self.assertEqual((capture / f"{stem}.log").read_bytes(), LOG.encode())
+
     def test_can_wait_for_reservation_without_stealing_it(self):
         lock = bench.control.reservation()
         lock.__enter__()

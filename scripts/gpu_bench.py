@@ -339,6 +339,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="GGUF or first shard")
     parser.add_argument("--gpu", required=True, help="Vulkan device name substring or index")
     parser.add_argument("--out", type=Path, required=True, help="New JSONL file")
+    parser.add_argument("--capture-dir", type=Path, help="New directory for local per-run stdout and stderr")
     parser.add_argument("--history", type=Path, help="Append results and check for repeats in this local JSONL log")
     parser.add_argument("--repeat-reason", type=str.strip, help="Reason for intentionally repeating a logged trial")
     parser.add_argument("--workloads", nargs="+", choices=list(WORKLOADS), default=["code"])
@@ -368,6 +369,7 @@ def main():
     parser.add_argument("--blocks", type=int, default=1, help="ABBA repetitions per workload")
     parser.add_argument("--candidate-cli", type=Path, help="Release binary for B, compared with --cli for A")
     parser.add_argument("--plain", action="store_true", help="Disable drafting and lookup on both binaries")
+    parser.add_argument("--raw", action="store_true", help="Send the same prompt text without a chat template")
     parser.add_argument("--min-decode-gain", type=float, metavar="PERCENT",
                         help="Require this output speed gain in every adjacent AB and BA pair")
     parser.add_argument("--require-double", action="store_true",
@@ -500,6 +502,8 @@ def main():
     paired = bool(args.candidate_cli or overrides)
     if args.plain:
         metadata.update(plain=True, backend="vk", temperature=0, thinking=False, kv="q8" if args.q8_kv else "auto")
+    if args.raw:
+        metadata["raw"] = True
     if not args.drive_pack and args.driver:
         metadata["driver"] = args.driver
     if gain is not None:
@@ -522,6 +526,8 @@ def main():
             print(json.dumps(row), file=f, flush=True)
 
         record(header)
+        if args.capture_dir:
+            args.capture_dir.mkdir(parents=True, exist_ok=False)
         summary["medians"] = []
         failures = summary["failures"] = []
         request_id = 0
@@ -536,7 +542,7 @@ def main():
                 prompt_args = ["--prompt-file", str(prompt_file)]
             for variant in ("ABBA" if paired else "AA") * args.blocks:
                 binary = candidate if variant == "B" else cli
-                cmd = binary + ["run", "--model", str(model), "--backend", "vk", "--no-think",
+                cmd = binary + ["run", "--model", str(model), "--backend", "vk", "--raw" if args.raw else "--no-think",
                              "--temp", "0", "--seed", "42", "--max-ctx", str(args.ctx),
                              "--max-tokens", str(args.tokens)] + prompt_args
                 if args.drive_pack and variant == "B":
@@ -545,6 +551,11 @@ def main():
                 start = time.monotonic()
                 proc = subprocess.run(cmd, capture_output=True, timeout=600,
                                       env=env | (overrides if variant == "B" else {}))
+                wall_s = round(time.monotonic() - start, 3)
+                if args.capture_dir:
+                    stem = f"{request_id + 1:03d}-{workload}-{variant}"
+                    (args.capture_dir / f"{stem}.out").write_bytes(proc.stdout)
+                    (args.capture_dir / f"{stem}.log").write_bytes(proc.stderr)
                 log = proc.stderr.decode(errors="replace")
                 try:
                     proc.check_returncode()
@@ -565,7 +576,7 @@ def main():
                            overlap="high" if workload in ("copy", "edit", "header") else "fresh",
                            variant=variant, request_id=request_id, order=len(rows), limit=args.tokens,
                            prompt_sha256=prompt_hash,
-                           wall_s=round(time.monotonic() - start, 3),
+                           wall_s=wall_s,
                            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
                 if sensors:
                     row["before"] = sensors

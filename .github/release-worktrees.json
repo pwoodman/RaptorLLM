@@ -9,6 +9,13 @@
         "AGENTS.md"
       ]
     },
+    "codex/blood-inference": {
+      "changes": "714224e90d4dc61550ae7dac95d5efac82134e8feb76df2c4f4911d17cb31712",
+      "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
+      "decision": "deferred",
+      "reason": "The benchmark's raw-prompt and local capture options are integrated. The standalone Blood and llama.cpp runner remains an experiment with a separate toolchain. Its CPU results use the Raptor reference backend and show output differences. Review a matched idle Vulkan comparison before including that runner in a release.",
+      "evidence": ["scripts/gpu_bench.py", "scripts/test_gpu_bench.py", "docs/GPU-TESTING.md"]
+    },
     "codex/blood-microtest": {
       "changes": "67579222d11705f43fea02cbd4a8047a6404f16e76dfff36bec8fcc053de3424",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
