@@ -42,3 +42,7 @@ This command only checks readiness. Creating a tag or publishing requires separa
 The version-tag workflow checks the main commit, review manifest and remote task branches before packaging. GitHub runners cannot see uncommitted files on a developer machine. Each CI executable carries the product version, source revision and role. The Rust packager rejects a mixed set or a browser binary. Locally built development executables identify their revision as `local`. Run `raptor-cli --version` to inspect the build.
 
 Check all three platform jobs, the Windows setup and ZIP, the Ubuntu and Arch packages and their checksums. Follow the [native desktop smoke procedure](DESKTOP.md) and the [model restrictions](../AGENTS.md). Confirm the actual Start menu target opens the Rust window, HTTP is optional and the API returns 404 for both retired browser routes. Record the tag, commit, checksums and any unverified hardware separately from historical benchmarks.
+
+### Render candidate build
+
+The [Render Workflow](../ci/render_build.py) builds the native Linux desktop, CLI, API and packaging tools from a supplied candidate revision. Register it with the build command `pip install -r ci/render-requirements.txt` and the start command `python ci/render_build.py`. Disable automatic deployment and start `linux_packages` with the exact Git commit expected in the registered version. The task returns package sizes, hashes, revision and build time. Release publication still uses the native Windows and Linux GitHub matrix.

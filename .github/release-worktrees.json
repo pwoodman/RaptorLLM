@@ -12,8 +12,8 @@
     "codex/ci-build-speed": {
       "changes": "37deb6f77063c990bd1442d3468d36085d47273bd523b7817f0019032743b539",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
-      "decision": "deferred",
-      "reason": "All five reviewed CI changes are incorporated in the candidate, adapted for the native project and isolation. Successful hosted native verification and integration into main remain pending.",
+      "decision": "integrated",
+      "reason": "The v2 candidate incorporates the five CI changes, with model-isolating nextest wrappers and target-specific Windows builds. The native matrix passed on the draft v2 baseline. Recheck the matrix on the final candidate.",
       "evidence": [
         ".github/workflows/audit.yml",
         ".github/workflows/ci.yml",
@@ -25,8 +25,8 @@
     "codex/model-lifecycle": {
       "changes": "7b53a87f963a2829cb5897d62e53ddc445a0f1219b5523d2184c797a17a173e8",
       "head": "c4afda37f936e5cdee65b69884ad36c78a7270e9",
-      "decision": "deferred",
-      "reason": "The candidate includes substantial lifecycle changes; complete semantic comparison and native Windows and real-model GPU verification remain pending.",
+      "decision": "integrated",
+      "reason": "The v2 candidate incorporates the model discovery, companion naming, admission, residency and switch changes under the renamed crates. It adds revision matching, busy replacement handling and companion deduplication. Recheck real-model Windows unload and switching on the final candidate.",
       "evidence": [
         "crates/raptor-server/src/state/admission.rs",
         "crates/raptor-app/src/desktop/switch.rs",
@@ -37,14 +37,14 @@
       "changes": "d7171409f0810b4d81b4a3d620be5f0c48338a8bdb64c540dbb17f283a177c03",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
       "decision": "deferred",
-      "reason": "Drive v2 release artifact, measured GPU Stop latency, constrained-generation parity and native acceptance remain unresolved and require explicit scope decisions.",
-      "evidence": []
+      "reason": "The untracked planning handoff calls for remaining performance and runtime evidence. The tracked feature map and experiment log record the implemented changes and outstanding gates. Keep the private planning file in its worktree.",
+      "evidence": ["docs/FEATURE-MAP.md", "docs/DECODE-EXPERIMENTS.md"]
     },
     "origin/codex/windows-gpu-ux-speed-review": {
       "head": "e99abd53cfd01eaf25165e0d2b35636713c6ca2e",
-      "decision": "deferred",
-      "reason": "The retired browser architecture must not be merged; residual backend, tuning and hardware outcomes require product review, and equivalent behavior is not claimed.",
-      "evidence": []
+      "decision": "superseded",
+      "reason": "The legacy branch's browser setup, updater, benchmarking, local model discovery and draft-head experimentation are represented by the v2 native desktop, Rust packaging, paired CLI tests and native drafting. Keep its historical GPU results as evidence for that build only.",
+      "evidence": ["docs/DESKTOP.md", "docs/FEATURE-MAP.md", "docs/DECODE-EXPERIMENTS.md"]
     }
   }
 }
