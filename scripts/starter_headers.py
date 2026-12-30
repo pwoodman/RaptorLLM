@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes the header copies in crates/ocak-server/src/starter/ (see starter.rs): metadata and tensor list of a tested GGUF
+"""Makes the header copies in crates/raptor-server/src/starter/ (see starter.rs): metadata and tensor list of a tested GGUF
 model without its tokenizer and weights, so the first-start picks can be checked against a PC without a download.
 
     scripts/starter_headers.py ~/models/Model-Q4_K_M.gguf [more parts or models]
@@ -51,7 +51,7 @@ def header(path):
     return b"GGUF" + struct.pack("<IQQ", version, n_tensors, kept) + kv + raw(at)
 
 
-out_dir = os.path.join(os.path.dirname(__file__), "../crates/ocak-server/src/starter")
+out_dir = os.path.join(os.path.dirname(__file__), "../crates/raptor-server/src/starter")
 os.makedirs(out_dir, exist_ok=True)
 models = {}
 for p in sys.argv[1:]:

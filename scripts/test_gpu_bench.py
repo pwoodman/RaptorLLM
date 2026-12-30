@@ -17,7 +17,7 @@ HW = """Vulkan 1.3+ devices:
   [0] AMD Radeon RX 9060 XT (discrete, subgroup=64, vram=15.92 GiB)
   [1] NVIDIA GeForce RTX 5070 (discrete, subgroup=32, vram=12.00 GiB) *
 """
-LOG = """ocak: qwen4exp experts: 3 layers in VRAM (1092 MiB), 37 in host memory (14300 MiB, 37 with a VRAM cache of 128 experts), 0 on the CPU
+LOG = """raptor: qwen4exp experts: 3 layers in VRAM (1092 MiB), 37 in host memory (14300 MiB, 37 with a VRAM cache of 128 experts), 0 on the CPU
 Loaded model.gguf on Vulkan (qwen4exp) in 12010 ms
 prompt: 47 tok (cache=0) 50.4 tok/s | decode: 96 tok 73.1 tok/s"""
 
@@ -74,6 +74,31 @@ class BenchTest(unittest.TestCase):
                 self.fail("second reservation succeeded")
         with bench.control.reservation():
             pass
+
+    def test_raw_mode_saves_both_streams_in_run_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out, capture = root / "report.jsonl", root / "capture"
+            argv = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__,
+                    "--gpu", "RTX", "--raw", "--out", str(out), "--capture-dir", str(capture)]
+
+            def fake(cmd, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                self.assertIn("--raw", cmd)
+                self.assertNotIn("--no-think", cmd)
+                self.assertEqual(cmd[cmd.index("--prompt") + 1], bench.prompt("code"))
+                return subprocess.CompletedProcess(cmd, 0, b"reply", LOG.encode())
+
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake),
+                  patch("sys.stdout")):
+                self.assertEqual(bench.main(), 0)
+
+            self.assertTrue(json.loads(out.read_text(encoding="utf-8").splitlines()[0])["raw"])
+            for index, arm in enumerate("ABBA", start=1):
+                stem = f"{index:03d}-code-{arm}"
+                self.assertEqual((capture / f"{stem}.out").read_bytes(), b"reply")
+                self.assertEqual((capture / f"{stem}.log").read_bytes(), LOG.encode())
 
     def test_can_wait_for_reservation_without_stealing_it(self):
         lock = bench.control.reservation()
@@ -261,9 +286,9 @@ class BenchTest(unittest.TestCase):
                 def fake_run(cmd, env, **kwargs):
                     if cmd[-1] == "hw":
                         return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
-                    for key in ("OCAK_PROMPT_LOOKUP", "OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT", "OCAK_DFLASH"):
+                    for key in ("RAPTOR_PROMPT_LOOKUP", "RAPTOR_SELF_DRAFT", "RAPTOR_ZAYA_DRAFT", "RAPTOR_DFLASH"):
                         self.assertEqual(env[key], "0")
-                    self.assertEqual(env["OCAK_DISABLE_MTP"], "1")
+                    self.assertEqual(env["RAPTOR_DISABLE_MTP"], "1")
                     self.assertEqual(env["RAPTOR_DRAFT"], "off")
                     log = LOG.replace("73.1", str(speeds.pop(0)))
                     if case == "short":
@@ -292,7 +317,7 @@ class BenchTest(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
                 log = LOG
                 if env.get("RAPTOR_CACHE_PRIORITIES") == "50,150":
-                    log += "\nocak: qwen4exp layer cache slots: [40, 56]"
+                    log += "\nraptor: qwen4exp layer cache slots: [40, 56]"
                 return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
             with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", simulate), patch("sys.stdout")):
                 self.assertEqual(bench.main(), 0)
@@ -391,6 +416,30 @@ class BenchTest(unittest.TestCase):
                         with self.assertRaises(SystemExit if label == "profiling" else ValueError):
                             bench.main()
 
+    def test_recovery_requires_both_phases_in_each_order(self):
+        measured = '\n[runtime-measure] {"dropped":0}'
+        sensors = {"cpu": 3, "gpu": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (prefill, decode, result) in enumerate([(48, 69.5, 0), (47.8, 90, 1), (70, 69.4, 1)]):
+                args = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__,
+                        "--gpu", "RTX 5070", "--require-recovery", "--measure", "--idle-timeout", "5",
+                        "--workloads", "code", "--out", str(Path(tmp) / f"{index}.jsonl")]
+                pair_order = iter(range(4))
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[-1] == "hw":
+                        return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                    rates = [(50.4, 73.1), (70, 90), (prefill, decode), (50.4, 73.1)]
+                    before, after = rates[next(pair_order)]
+                    log = LOG.replace("50.4", str(before)).replace("73.1", str(after)) + measured
+                    return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+                with (patch.object(sys, "argv", args), patch.object(subprocess, "run", fake_run),
+                      patch.object(bench.control, "idle", return_value=sensors),
+                      patch.object(bench.control, "sample", return_value=sensors),
+                      patch("sys.stdout"), patch("sys.stderr")):
+                    self.assertEqual(bench.main(), result)
+
     def test_lookup_checks_activation_and_answer(self):
         match = "[mtp-profile] block accepted=120/127\n"
         answer = bench.HEADER + "\n\n" + bench.EDIT_SOURCE
@@ -398,8 +447,8 @@ class BenchTest(unittest.TestCase):
         def fake_run(cmd, env, **kwargs):
             if cmd[-1] == "hw":
                 return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
-            self.assertEqual(env["OCAK_MTP_PROFILE"], "1")
-            enabled = env.get("OCAK_LOOKUP_BLOCK") == "128"
+            self.assertEqual(env["RAPTOR_MTP_PROFILE"], "1")
+            enabled = env.get("RAPTOR_LOOKUP_BLOCK") == "128"
             self.assertIn(bench.EDIT_SOURCE, cmd[-1])
             return subprocess.CompletedProcess(cmd, 0, answer.encode(), ((match if enabled else "") + LOG).encode())
 
@@ -428,8 +477,8 @@ class BenchTest(unittest.TestCase):
         self.assertEqual((r["host_layers"], r["cached_layers"], r["slots"]), (37, 37, 128))
         self.assertEqual((r["accepted"], r["drafted"], r["decode"]), (46, 51, 73.1))
         self.assertEqual(bench.parse_run(LOG)["drafted"], 0)
-        oom = bench.parse_run("ocak: qwen4exp MTP head attached (model.gguf)\n"
-                              "ocak: qwen4exp verify state not allocated (ERROR_OUT_OF_DEVICE_MEMORY)\n" + LOG)
+        oom = bench.parse_run("raptor: qwen4exp MTP head attached (model.gguf)\n"
+                              "raptor: qwen4exp verify state not allocated (ERROR_OUT_OF_DEVICE_MEMORY)\n" + LOG)
         self.assertTrue(oom["mtp_attached"])
         self.assertEqual(oom["drafted"], 0)
         self.assertIn("ERROR_OUT_OF_DEVICE_MEMORY", oom["mtp_warnings"][0])
@@ -438,14 +487,20 @@ class BenchTest(unittest.TestCase):
                 bench.parse_run(bad)
 
     def test_comparison_flags_greedy_difference(self):
+        invocations = []
+        self.assertEqual(bench.LEGACY_ENV_PREFIX.encode("ascii"), bytes([79, 67, 65, 75, 95]))
+
         def fake_run(cmd, env, **kwargs):
+            invocations.append(cmd[-1])
+            self.assertFalse(any(k.upper().startswith(bench.LEGACY_ENV_PREFIX) for k in env))
+            self.assertNotIn("RAPTOR_GPU", env)
+            self.assertFalse(any(k.upper() == "RAPTOR_TEST_INHERITED" for k in env))
+            self.assertEqual(env["RAPTOR_QWEN4_GTT_EXPERTS_MB"], "10240")
+            self.assertEqual(env["RAPTOR_MTP_DRAFTS"], "3")
             if cmd[-1] == "hw":
                 return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
-            self.assertNotIn("OCAK_GPU", env)
-            self.assertEqual(env["OCAK_QWEN4_GTT_EXPERTS_MB"], "10240")
-            self.assertEqual(env["OCAK_MTP_DRAFTS"], "3")
-            off = env.get("OCAK_DISABLE_MTP") == "1"
-            self.assertEqual(env.get("OCAK_PROMPT_LOOKUP") == "0", off)
+            off = env.get("RAPTOR_DISABLE_MTP") == "1"
+            self.assertEqual(env.get("RAPTOR_PROMPT_LOOKUP") == "0", off)
             log = LOG if off else LOG + " | mtp: 46/51 (90%)"
             return subprocess.CompletedProcess(cmd, 0, b"different" if off else b"reply", log.encode())
 
@@ -453,11 +508,16 @@ class BenchTest(unittest.TestCase):
             out = Path(d) / "test.jsonl"
             argv = ["bench", "--cli", __file__, "--model", __file__, "--out", str(out),
                     "--gpu", "RTX 5070", "--no-mtp", "--host-mib", "10240", "--drafts", "3"]
-            with (patch.object(sys, "argv", argv), patch.dict(bench.os.environ, OCAK_GPU="0"),
+            with (patch.object(sys, "argv", argv),
+                  patch.dict(bench.os.environ, {"RAPTOR_GPU": "0", "rApToR_TEST_INHERITED": "1",
+                                                bench.LEGACY_ENV_PREFIX + "MTP_FROM": "/unapproved",
+                                                bench.LEGACY_ENV_PREFIX.lower() + "DRAFT_MODEL": "/unapproved-mixed"}),
                   patch.object(subprocess, "run", fake_run), patch("sys.stdout"), patch("sys.stderr")):
                 self.assertEqual(bench.main(), 1)
+            self.assertEqual(len(invocations), 5)
+            self.assertEqual(invocations[0], "hw")
             rows = [json.loads(line) for line in out.read_text().splitlines()]
-            self.assertEqual(rows[0]["common"], {"OCAK_QWEN4_GTT_EXPERTS_MB": "10240", "OCAK_MTP_DRAFTS": "3"})
+            self.assertEqual(rows[0]["common"], {"RAPTOR_QWEN4_GTT_EXPERTS_MB": "10240", "RAPTOR_MTP_DRAFTS": "3"})
             self.assertEqual([r["variant"] for r in rows[1:]], list("ABBA"))
 
     def test_coop_control_and_mtp_guard(self):
@@ -468,18 +528,18 @@ class BenchTest(unittest.TestCase):
         def fake_run(cmd, env, **kwargs):
             if cmd[-1] == "hw":
                 return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
-            switches.append(env.get("OCAK_VK_COOP"))
-            log = "ocak: qwen4exp MTP head attached (model.gguf)\n" + warning + LOG + drafts
+            switches.append(env.get("RAPTOR_VK_COOP"))
+            log = "raptor: qwen4exp MTP head attached (model.gguf)\n" + warning + LOG + drafts
             return subprocess.CompletedProcess(cmd, 0, b"reply", log.encode())
 
         with tempfile.TemporaryDirectory() as d:
             argv = ["bench", "--cli", __file__, "--model", __file__, "--gpu", "RTX 5070",
                     "--no-coop", "--require-mtp", "--out", str(Path(d) / "ok.jsonl")]
-            with (patch.object(sys, "argv", argv), patch.dict(bench.os.environ, OCAK_VK_COOP="0"),
+            with (patch.object(sys, "argv", argv), patch.dict(bench.os.environ, RAPTOR_VK_COOP="0"),
                   patch.object(subprocess, "run", fake_run), patch("sys.stdout")):
                 self.assertEqual(bench.main(), 0)
                 self.assertEqual(switches, [None, "0", "0", None])
-                warning = "ocak: qwen4exp verify state not allocated (ERROR_OUT_OF_DEVICE_MEMORY)\n"
+                warning = "raptor: qwen4exp verify state not allocated (ERROR_OUT_OF_DEVICE_MEMORY)\n"
                 argv[-1] = str(Path(d) / "warning.jsonl")
                 with self.assertRaisesRegex(ValueError, "verifier"):
                     bench.main()

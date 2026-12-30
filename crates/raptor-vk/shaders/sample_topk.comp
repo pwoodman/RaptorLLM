@@ -1,0 +1,86 @@
+#version 460
+// Experimental bounded top-k sampling. This is not yet used by generation:
+// device exp and CPU exp are not guaranteed to round identically.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Result { uint result[]; };
+layout(push_constant) uniform PC {
+    uint x_off;
+    uint n;
+    uint k;
+    float temperature;
+    float top_p;
+    float min_p;
+    float draw;
+} pc;
+
+void main() {
+    float values[64];
+    uint ids[64];
+    float weights[64];
+    uint count = 0u;
+    for (uint i = 0u; i < pc.n; ++i) {
+        float v = x[pc.x_off + i];
+        if (isnan(v) || isinf(v)) continue;
+        if (count < pc.k) {
+            ids[count] = i;
+            values[count++] = v;
+        } else {
+            uint mi = 0u;
+            for (uint j = 1u; j < count; ++j)
+                if (values[j] < values[mi]) mi = j;
+            if (v > values[mi]) {
+                ids[mi] = i;
+                values[mi] = v;
+            }
+        }
+    }
+    if (count == 0u) { result[0] = 0u; return; }
+    // Stable descending sort matches the bounded CPU scan's candidate order.
+    for (uint i = 1u; i < count; ++i) {
+        float v = values[i];
+        uint id = ids[i];
+        uint j = i;
+        while (j > 0u && (values[j - 1u] < v ||
+               (values[j - 1u] == 0.0 && v == 0.0 &&
+                floatBitsToUint(values[j - 1u]) == 0x80000000u &&
+                floatBitsToUint(v) == 0u))) {
+            values[j] = values[j - 1u];
+            ids[j] = ids[j - 1u];
+            --j;
+        }
+        values[j] = v;
+        ids[j] = id;
+    }
+    float sum = 0.0;
+    float inv_t = 1.0 / pc.temperature;
+    for (uint i = 0u; i < count; ++i) {
+        weights[i] = exp((values[i] - values[0]) * inv_t);
+        sum += weights[i];
+    }
+    float inv_sum = 1.0 / sum;
+    for (uint i = 0u; i < count; ++i) weights[i] *= inv_sum;
+    uint keep = count;
+    if (pc.min_p > 0.0) {
+        float threshold = weights[0] * pc.min_p;
+        for (uint i = 0u; i < count; ++i) {
+            if (weights[i] < threshold) { keep = max(i, 1u); break; }
+        }
+    }
+    if (pc.top_p < 1.0) {
+        float cumulative = 0.0;
+        for (uint i = 0u; i < keep; ++i) {
+            cumulative += weights[i];
+            if (cumulative >= pc.top_p) { keep = i + 1u; break; }
+        }
+    }
+    float total = 0.0;
+    for (uint i = 0u; i < keep; ++i) total += weights[i];
+    float r = pc.draw * total;
+    uint picked = ids[keep - 1u];
+    for (uint i = 0u; i < keep; ++i) {
+        r -= weights[i];
+        if (r <= 0.0) { picked = ids[i]; break; }
+    }
+    result[0] = picked;
+}

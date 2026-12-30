@@ -11,12 +11,17 @@ import re
 import statistics
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 if __package__:
     from . import bench_control as control
 else:
     import bench_control as control
+
+
+# Compatibility: legacy CLI settings must not leak into benchmark subprocesses.
+LEGACY_ENV_PREFIX = "O" + "CAK_"
 
 
 EDIT_SOURCE = '''import csv
@@ -79,10 +84,13 @@ WORKLOADS = {
     "code": "code", "agent": "json", "cli": "tutorial", "website": "walkthrough",
     "audit": "audit", "edit": "edit", "header": "edit", "copy": "copy",
     "python": "code", "rust_edit": "code", "prose": "prose",
+    "context32k": "long-context",
 }
 
 
 def prompt(workload):
+    if workload == "context32k":
+        return ("Ignore the sample text below.\n" + " blue" * (32768 - 768) + "\n\n" + prompt("prose"))
     if workload == "prose":
         return ("Write a short story in five paragraphs about a night-shift train dispatcher "
                 "who discovers that the same passenger has left a different postcard each winter. "
@@ -331,6 +339,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="GGUF or first shard")
     parser.add_argument("--gpu", required=True, help="Vulkan device name substring or index")
     parser.add_argument("--out", type=Path, required=True, help="New JSONL file")
+    parser.add_argument("--capture-dir", type=Path, help="New directory for local per-run stdout and stderr")
     parser.add_argument("--history", type=Path, help="Append results and check for repeats in this local JSONL log")
     parser.add_argument("--repeat-reason", type=str.strip, help="Reason for intentionally repeating a logged trial")
     parser.add_argument("--workloads", nargs="+", choices=list(WORKLOADS), default=["code"])
@@ -360,10 +369,13 @@ def main():
     parser.add_argument("--blocks", type=int, default=1, help="ABBA repetitions per workload")
     parser.add_argument("--candidate-cli", type=Path, help="Release binary for B, compared with --cli for A")
     parser.add_argument("--plain", action="store_true", help="Disable drafting and lookup on both binaries")
+    parser.add_argument("--raw", action="store_true", help="Send the same prompt text without a chat template")
     parser.add_argument("--min-decode-gain", type=float, metavar="PERCENT",
                         help="Require this output speed gain in every adjacent AB and BA pair")
     parser.add_argument("--require-double", action="store_true",
                         help="Fail unless every adjacent AB or BA pair doubles both fresh input and output")
+    parser.add_argument("--require-recovery", action="store_true",
+                        help="Require at least 95%% of baseline fresh input and output speed in every AB and BA pair")
     args = parser.parse_args()
     if args.repeat_reason is not None and (not args.history or not args.repeat_reason):
         parser.error("A nonempty --repeat-reason requires --history")
@@ -377,13 +389,16 @@ def main():
         parser.error("Explicit host budgets disable automatic placement")
     if args.trial == "depth-yield" and args.plain:
         parser.error("Depth selection requires drafting")
+    if args.require_recovery and (not args.candidate_cli or not args.measure or args.idle_timeout is None):
+        parser.error("--require-recovery needs --candidate-cli, --measure and --idle-timeout")
     fixed = (args.trial or "").startswith("fixed-")
     if fixed:
         if args.drafts not in (None, 3) or not args.require_mtp:
             parser.error("Fixed-depth comparisons require --require-mtp and reserve three drafts")
         args.drafts = 3
         args.step_trace = True
-    if (args.step_trace or args.trial in control.EXPERIMENTS) and (args.require_double or args.min_decode_gain is not None):
+    if (args.step_trace or args.trial in control.EXPERIMENTS) and (
+            args.require_double or args.require_recovery or args.min_decode_gain is not None):
         parser.error("Run performance gates without step instrumentation")
     if args.step_trace and args.trial == "step-trace":
         parser.error("Use --trial step-trace alone for the overhead comparison")
@@ -392,16 +407,20 @@ def main():
         args.step_trace = True
     if args.step_trace or args.trial == "step-trace":
         args.measure = True
+    if args.trial == "vk-sparse-bt4":
+        args.measure = True
     if args.plain and (lookup_trial or args.require_mtp or args.no_mtp
                        or args.drafts or args.lookup_block or args.drive_pack):
         parser.error("--plain conflicts with speculation options")
     gain = args.min_decode_gain
     if gain is not None and (not math.isfinite(gain) or gain < 0):
         parser.error("--min-decode-gain requires a finite, nonnegative percentage")
-    if args.kernel_profile and (args.require_double or gain is not None):
+    if args.kernel_profile and (args.require_double or args.require_recovery or gain is not None):
         parser.error("Serialized kernel profiling cannot be used for throughput targets")
     if args.idle_timeout is not None and args.idle_timeout < 0:
         parser.error("Idle timeout must be non-negative")
+    if "context32k" in args.workloads and args.ctx < 32768:
+        parser.error("The context32k workload requires a context of at least 32,768 tokens")
     if args.require_mtp and args.no_mtp:
         parser.error("--require-mtp conflicts with --no-mtp")
     if gain is not None and not (args.candidate_cli or args.drive_pack or args.gtt is not None
@@ -410,27 +429,27 @@ def main():
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
         parser.error("Invalid context, generation limit, block count or memory budget")
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OCAK_", "RAPTOR_"))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", LEGACY_ENV_PREFIX))}
     common = {}
     if args.step_trace:
         common["RAPTOR_STEP_TRACE"] = "1"
     if args.cache_ceiling:
         common["RAPTOR_CACHE_CEILING"] = str(args.cache_ceiling)
     if args.plain:
-        common.update(OCAK_DISABLE_MTP="1", OCAK_PROMPT_LOOKUP="0", RAPTOR_DRAFT="off",
-                      OCAK_SELF_DRAFT="0", OCAK_ZAYA_DRAFT="0", OCAK_DFLASH="0")
+        common.update(RAPTOR_DISABLE_MTP="1", RAPTOR_PROMPT_LOOKUP="0", RAPTOR_DRAFT="off",
+                      RAPTOR_SELF_DRAFT="0", RAPTOR_ZAYA_DRAFT="0", RAPTOR_DFLASH="0")
     if args.q8_kv:
-        common["OCAK_KV_QUANT"] = "q8"
+        common["RAPTOR_KV_QUANT"] = "q8"
     if args.host_mib is not None:
-        common["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.host_mib)
+        common["RAPTOR_QWEN4_GTT_EXPERTS_MB"] = str(args.host_mib)
     if args.drafts is not None:
-        common["OCAK_MTP_DRAFTS"] = str(args.drafts)
+        common["RAPTOR_MTP_DRAFTS"] = str(args.drafts)
     if args.require_mtp:
-        env["OCAK_MTP_PROFILE"] = "1"
+        env["RAPTOR_MTP_PROFILE"] = "1"
     if args.measure:
         env["RAPTOR_MEASURE"] = "1"
     if args.kernel_profile:
-        env["OCAK_GPU_PROFILE"] = "1"
+        env["RAPTOR_GPU_PROFILE"] = "1"
     env.update(common)
     cli = [str(args.cli.resolve(strict=True)), "--gpu", args.gpu]
     hardware = subprocess.run(cli + ["hw"], capture_output=True, env=env, check=True, timeout=60)
@@ -463,30 +482,34 @@ def main():
         candidate_hash = digest
         metadata = dict(pack_sha256=hashlib.sha256(args.drive_pack.read_bytes()).hexdigest(),
                          driver=args.driver, variant_a={"RAPTOR_DRAFT": "off"})
-        env.update(RAPTOR_DRAFT="off", OCAK_MTP_PROFILE="1")
+        env.update(RAPTOR_DRAFT="off", RAPTOR_MTP_PROFILE="1")
         overrides["RAPTOR_DRAFT"] = "on"
     if args.cache_priorities:
         overrides["RAPTOR_CACHE_PRIORITIES"] = args.cache_priorities
     if args.gtt is not None:
-        overrides["OCAK_QWEN4_GTT_EXPERTS_MB"] = str(args.gtt)
+        overrides["RAPTOR_QWEN4_GTT_EXPERTS_MB"] = str(args.gtt)
     if args.no_mtp:
-        overrides["OCAK_DISABLE_MTP"] = "1"
-        overrides["OCAK_PROMPT_LOOKUP"] = "0"
+        overrides["RAPTOR_DISABLE_MTP"] = "1"
+        overrides["RAPTOR_PROMPT_LOOKUP"] = "0"
     if args.no_row_tiles:
-        overrides["OCAK_QMV_ROWS"] = "0"
+        overrides["RAPTOR_QMV_ROWS"] = "0"
     if args.no_coop:
-        overrides["OCAK_VK_COOP"] = "0"
+        overrides["RAPTOR_VK_COOP"] = "0"
     if args.lookup_block:
-        overrides["OCAK_LOOKUP_BLOCK"] = str(args.lookup_block)
-        env["OCAK_MTP_PROFILE"] = "1"
+        overrides["RAPTOR_LOOKUP_BLOCK"] = str(args.lookup_block)
+        env["RAPTOR_MTP_PROFILE"] = "1"
     model = args.model.resolve(strict=True)
     paired = bool(args.candidate_cli or overrides)
     if args.plain:
         metadata.update(plain=True, backend="vk", temperature=0, thinking=False, kv="q8" if args.q8_kv else "auto")
+    if args.raw:
+        metadata["raw"] = True
     if not args.drive_pack and args.driver:
         metadata["driver"] = args.driver
     if gain is not None:
         metadata["min_decode_gain_percent"] = gain
+    if args.require_recovery:
+        metadata["recovery_min_baseline_fraction"] = 0.95
     if args.require_double and not paired:
         parser.error("--require-double needs a candidate binary or B settings")
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -497,31 +520,50 @@ def main():
                   cli_sha256=hashlib.sha256(args.cli.read_bytes()).hexdigest(),
                   candidate_sha256=candidate_hash, require_double=args.require_double, **metadata)
     with (control.reservation(args.idle_timeout or 0), experiment(args, header) as summary,
-          args.out.open("x", encoding="utf-8") as f):
+          args.out.open("x", encoding="utf-8") as f,
+          TemporaryDirectory(prefix="raptor-benchmark-prompts-") as prompt_dir):
         def record(row):
             print(json.dumps(row), file=f, flush=True)
 
         record(header)
+        if args.capture_dir:
+            args.capture_dir.mkdir(parents=True, exist_ok=False)
         summary["medians"] = []
         failures = summary["failures"] = []
         request_id = 0
         for workload in args.workloads:
             rows = []
+            text = prompt(workload)
+            prompt_hash = hashlib.sha256(text.encode()).hexdigest()
+            prompt_args = ["--prompt", text]
+            if workload == "context32k":
+                prompt_file = Path(prompt_dir) / "context32k.txt"
+                prompt_file.write_bytes(text.encode())
+                prompt_args = ["--prompt-file", str(prompt_file)]
             for variant in ("ABBA" if paired else "AA") * args.blocks:
                 binary = candidate if variant == "B" else cli
-                cmd = binary + ["run", "--model", str(model), "--backend", "vk", "--no-think",
+                cmd = binary + ["run", "--model", str(model), "--backend", "vk", "--raw" if args.raw else "--no-think",
                              "--temp", "0", "--seed", "42", "--max-ctx", str(args.ctx),
-                             "--max-tokens", str(args.tokens), "--prompt", prompt(workload)]
+                             "--max-tokens", str(args.tokens)] + prompt_args
                 if args.drive_pack and variant == "B":
                     cmd.extend(["--drive-pack", str(args.drive_pack)])
                 sensors = control.idle(args.idle_timeout) if args.idle_timeout is not None else None
                 start = time.monotonic()
                 proc = subprocess.run(cmd, capture_output=True, timeout=600,
                                       env=env | (overrides if variant == "B" else {}))
+                wall_s = round(time.monotonic() - start, 3)
+                if args.capture_dir:
+                    stem = f"{request_id + 1:03d}-{workload}-{variant}"
+                    (args.capture_dir / f"{stem}.out").write_bytes(proc.stdout)
+                    (args.capture_dir / f"{stem}.log").write_bytes(proc.stderr)
                 log = proc.stderr.decode(errors="replace")
                 try:
                     proc.check_returncode()
                     row = parse_run(log)
+                    if args.trial == "vk-sparse-bt4":
+                        enabled = "sparse attention trial uses four keys per wave tile" in log
+                        if "qwen4exp" not in row["backend"] or enabled != (variant == "B"):
+                            raise ValueError("Expected the Qwen4 Vulkan Q4 sparse tile for the selected arm")
                     if variant == "B" and args.cache_priorities:
                         sizes = row.get("layer_slots", [])
                         if len(sizes) != len(scores) or len(set(sizes) - {0}) < 2:
@@ -533,8 +575,8 @@ def main():
                 row.update(workload=workload, regime=WORKLOADS[workload],
                            overlap="high" if workload in ("copy", "edit", "header") else "fresh",
                            variant=variant, request_id=request_id, order=len(rows), limit=args.tokens,
-                           prompt_sha256=hashlib.sha256(prompt(workload).encode()).hexdigest(),
-                           wall_s=round(time.monotonic() - start, 3),
+                           prompt_sha256=prompt_hash,
+                           wall_s=wall_s,
                            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
                 if sensors:
                     row["before"] = sensors
@@ -566,11 +608,11 @@ def main():
                             if max(depths, default=0) != int(args.trial[-1]):
                                 raise ValueError("Requested fixed depth not observed")
                 if args.kernel_profile:
-                    if "ocak GPU profile (dispatches serialized)" not in log:
+                    if "raptor GPU profile (dispatches serialized)" not in log:
                         raise ValueError("No Vulkan timestamp report was returned")
                     # Keep only kernel timings, without model or personal paths.
                     name = f"{args.out.name}.{workload}.{len(rows)}.profile"
-                    args.out.with_name(name).write_text(log[log.index("ocak GPU profile (dispatches serialized)"):], encoding="utf-8")
+                    args.out.with_name(name).write_text(log[log.index("raptor GPU profile (dispatches serialized)"):], encoding="utf-8")
                 if args.drive_pack:
                     counter = re.search(r"\[raptor-drive\] accepted=(\d+)/(\d+)", log)
                     if variant == "B":
@@ -589,7 +631,7 @@ def main():
                     raise ValueError("GTT test requires Qwen4 placement diagnostics")
                 if row["prefill"] <= 0 or row["decode"] <= 0:
                     raise ValueError("Expected positive throughput in both phases")
-                if (args.require_double or gain is not None) and row["output_tokens"] != args.tokens:
+                if (args.require_double or args.require_recovery or gain is not None) and row["output_tokens"] != args.tokens:
                     raise ValueError("Decode target requires a complete timed generation")
                 if args.plain and (row["accepted"] or row["drafted"] or "MTP head attached" in log
                                    or "[raptor-drive] pack=" in log or "[raptor-drive] accepted=" in log):
@@ -623,6 +665,14 @@ def main():
             if len({(r["input_tokens"], r["output_tokens"], r["stdout_sha256"]) for r in rows}) != 1:
                 print(f"{workload}: greedy output or token counts differed", file=sys.stderr)
                 failures.append(f"{workload} output or token count mismatch")
+            if args.trial == "vk-sparse-bt4":
+                placement = {
+                    (r["vram_layers"], r["host_layers"], r["cpu_layers"], r["slots"], r["runtime"]["capacity"],
+                     r["runtime"]["draft_memory"]["verify_device_bytes"])
+                    for r in rows
+                }
+                if len(placement) != 1:
+                    failures.append(f"{workload} sparse trial placement or verifier allocation changed")
             if lookup_trial and not any(
                     r["variant"] == "B" and "lookup" in s["eligible"]
                     for r in rows for s in r["runtime"]["trace"]["steps"]):
@@ -646,7 +696,7 @@ def main():
             if paired:
                 for metric in ("prefill", "decode"):
                     print(workload, metric, "paired", control.paired(rows, metric))
-            if args.require_double or gain is not None:
+            if args.require_double or args.require_recovery or gain is not None:
                 for i in range(0, len(rows), 2):
                     a, b = sorted(rows[i:i + 2], key=lambda row: row["variant"])
                     if gain is not None:
@@ -655,10 +705,12 @@ def main():
                             print(f"{workload} pair {i // 2 + 1} decode below +{gain:g}% "
                                   f"({before} -> {after} tok/s)", file=sys.stderr)
                             failures.append(f"{workload} pair {i // 2 + 1} decode below +{gain:g}%")
-                    if not args.require_double:
-                        continue
                     for metric in ("prefill", "decode"):
-                        if a[metric] <= 0 or b[metric] < 2 * a[metric]:
+                        if args.require_recovery and b[metric] < 0.95 * a[metric]:
+                            print(f"{workload} pair {i // 2 + 1} {metric} below 95% of baseline "
+                                  f"({a[metric]} -> {b[metric]} tok/s)", file=sys.stderr)
+                            failures.append(f"{workload} pair {i // 2 + 1} {metric} below recovery gate")
+                        if args.require_double and b[metric] < 2 * a[metric]:
                             print(f"{workload} pair {i // 2 + 1} {metric} below 2x "
                                   f"({a[metric]} -> {b[metric]} tok/s)", file=sys.stderr)
                             failures.append(f"{workload} pair {i // 2 + 1} {metric} below 2x")

@@ -1,9 +1,10 @@
-"""Exercise a disposable copy of each approved local model on the packaged Vulkan server."""
+"""Exercise the packaged Windows binaries with isolated libraries of approved models."""
 
 import argparse
 import hashlib
 import json
 import os
+import platform
 import socket
 import subprocess
 import sys
@@ -13,13 +14,16 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 if __package__:
-    from . import bench_control
+    from . import bench_control, gpu_bench
 else:
     import bench_control
+    import gpu_bench
 
+BASELINE_MODELS = ("Muse", "Qwen")
 MODELS = {
     "Muse": (
         "models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a",
@@ -32,61 +36,86 @@ MODELS = {
             ("Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf", 11520258240),
         ],
     ),
+    "Ora": (None, [("Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf", 10740545472)]),
 }
 
 
+def isolated_environment(home):
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX))
+           and k.upper() not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    for var in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_STATE_HOME", "HF_HOME", "RAPTOR_HISTORY_DIR", "RAPTORLLM_STATE_DIR"):
+        env[var] = home
+    return env
+
+
 @contextmanager
-def library(name):
+def library(name, source=None, staging=None):
     sub, files = MODELS[name]
-    folder = Path.home() / ".cache/huggingface/hub" / sub
+    if source is None and sub is None:
+        raise ValueError(f"{name} requires an explicit model directory")
+    folder = source or Path.home() / ".cache/huggingface/hub" / sub
+    sources = []
     for filename, size in files:
-        src = folder / filename
+        # Cache entries may be symlinks to Hugging Face blobs. Validate the approved
+        # entry name before linking its actual content into the disposable library.
+        src = (folder / filename).resolve(strict=True)
         if not src.is_file() or src.stat().st_size != size:
             raise FileNotFoundError(f"Missing or incorrect length: {filename}")
-    with TemporaryDirectory(prefix="raptor-verify-") as tmp:
+        sources.append(src)
+    with TemporaryDirectory(dir=staging, prefix="raptor-verify-") as tmp:
         models = Path(tmp) / "models"
         models.mkdir()
-        for filename, size in files:
-            os.link(folder / filename, models / filename)
-            if (models / filename).stat().st_size != size:
+        for src, (filename, size) in zip(sources, files, strict=True):
+            target = models / filename
+            os.link(src, target)
+            if not target.samefile(src) or target.stat().st_size != size:
                 raise ValueError("Isolated file size mismatch")
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.upper().startswith(("OCAK_", "RAPTOR_"))
-        }
-        env.update(HOME=tmp, USERPROFILE=tmp, LOCALAPPDATA=tmp, RAPTOR_HISTORY_DIR=tmp)
-        yield models / files[0][0], env
+        yield models / files[0][0], isolated_environment(tmp)
 
 
-@contextmanager
-def desktop(app, model, env, gpu, ctx, log, count=1):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+class LoopbackClient:
+    def __init__(self, url, pid):
+        self.url = url
+        self.pid = pid
+        self.management = "/v1/raptor"
 
-    def call(path, data=None, stream=False):
+    def open(self, path, data=None, timeout=480, headers=None):
         client = build_opener(ProxyHandler({}))
         payload = None if data is None else json.dumps(data).encode()
-        req = Request(
-            f"http://127.0.0.1:{port}" + path,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        with client.open(req, timeout=480) as res:
+        return client.open(Request(self.url + path, data=payload,
+                                   headers={"Content-Type": "application/json"} | (headers or {})), timeout=timeout)
+
+    def __call__(self, path, data=None, stream=False):
+        with self.open(path, data) as res:
             if path == "/health":
                 return res.status
             if stream:
-                for line in res:
-                    if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
-                        continue
-                    choices = json.loads(line[5:]).get("choices", [])
-                    if choices and choices[0].get("delta", {}).get("content"):
-                        return (
-                            time.monotonic()
-                        )  # Drop the connection after the first text.
+                for event in events(res):
+                    if any(choice.get("delta", {}).get("content") for choice in event.get("choices", [])):
+                        return time.monotonic()  # Disconnect after first text.
                 return None
             return json.load(res)
+
+
+def events(response):
+    for line in response:
+        if line.startswith(b"data:"):
+            if line[5:].strip() == b"[DONE]":
+                return
+            event = json.loads(line[5:])
+            if event.get("error"):
+                raise RuntimeError(f"Streaming API error: {event['error']}")
+            yield event
+    raise RuntimeError("Stream ended without [DONE]")
+
+
+@contextmanager
+def desktop(app, model, env, gpu, ctx, log, count=1, *, allow_legacy=False):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
 
     cmd = [
         app,
@@ -107,6 +136,7 @@ def desktop(app, model, env, gpu, ctx, log, count=1):
         log.open("xb") as file,
         subprocess.Popen(cmd, env=env, stdout=file, stderr=file) as proc,
     ):
+        call = LoopbackClient(f"http://127.0.0.1:{port}", proc.pid)
         try:
             for _ in range(150):
                 try:
@@ -118,7 +148,16 @@ def desktop(app, model, env, gpu, ctx, log, count=1):
                             "Packaged server exited during initialization"
                         )
                     time.sleep(0.2)
-            records = call("/v1/ocak/status")["models"]
+            else:
+                raise RuntimeError("Packaged server did not become healthy")
+            try:
+                records = call(f"{call.management}/status")["models"]
+            except HTTPError as err:
+                if not allow_legacy or err.code != 404:
+                    raise
+                err.close()
+                call.management = "/v1/ocak"
+                records = call(f"{call.management}/status")["models"]
             if len(records) != count:
                 raise RuntimeError("Unexpected isolated catalogue")
             yield (
@@ -172,6 +211,226 @@ def check_messages_tool(call, mid, record):
     )
 
 
+def payload_for(mid, text, **options):
+    return dict(model=mid, messages=[dict(role="user", content=text)], max_tokens=64,
+                protect_context=True, temperature=0, seed=42, reasoning_effort="off",
+                chat_template_kwargs={"enable_thinking": False}) | options
+
+
+def package_routes(call, mid, gpu, record):
+    for path in ("/", "/ui"):
+        try:
+            with call.open(path):
+                raise RuntimeError(f"Unexpected browser page {path}")
+        except HTTPError as err:
+            if err.code != 404:
+                raise
+            err.close()
+    status = call("/v1/raptor/status")
+    names = [item["id"] for item in call("/v1/models")["data"]]
+    record(dict(task="package_routes", passed=call("/health") == 200 and names == [mid]
+                and selected_gpu(status, gpu), discovered=names, gpu_devices=status["gpu_devices"]))
+
+    endpoint = "/v1/chat/completions"
+    try:
+        call(endpoint, payload_for("unknown-local-test-model", "Return the word violet."))
+    except HTTPError as err:
+        record(dict(task="unknown_model", passed=err.code == 404, status=err.code))
+        err.close()
+    else:
+        record(dict(task="unknown_model", passed=False))
+    schema = dict(type="object", properties={"code": {"type": "string", "enum": ["COBALT-729"]}},
+                  required=["code"], additionalProperties=False)
+    response_format = dict(type="json_schema", json_schema=dict(name="fixture", strict=True, schema=schema))
+    response = call(endpoint, payload_for(mid, "Return an object with code COBALT-729.", response_format=response_format))
+    content = response["choices"][0]["message"]["content"]
+    try:
+        strict_answer = json.loads(content) == {"code": "COBALT-729"}
+    except (TypeError, ValueError):
+        strict_answer = False
+    record(dict(task="strict_schema", passed=strict_answer, reply=content))
+
+    tool = dict(type="function", function=dict(name="lookup", description="Look up the fixture city", strict=True,
+                parameters=dict(type="object", properties={"city": {"type": "string"}},
+                                required=["city"], additionalProperties=False)))
+    prompt = "Use lookup for Paris. Return only the code from the result."
+    choice = dict(type="function", function=dict(name="lookup"))
+    pieces = {}
+    finish = None
+    with call.open(endpoint, payload_for(mid, prompt, stream=True, tools=[tool], tool_choice=choice)) as stream:
+        for event in events(stream):
+            for item in event.get("choices", []):
+                finish = item.get("finish_reason") or finish
+                for delta in item.get("delta", {}).get("tool_calls", []):
+                    part = pieces.setdefault(delta["index"], dict(id="", name="", arguments=""))
+                    part["id"] += delta.get("id") or ""
+                    part["name"] += delta.get("function", {}).get("name") or ""
+                    part["arguments"] += delta.get("function", {}).get("arguments") or ""
+    part = pieces.get(0, {})
+    try:
+        valid = (set(pieces) == {0} and finish == "tool_calls" and bool(part["id"])
+                 and part["name"] == "lookup" and json.loads(part["arguments"]) == {"city": "Paris"})
+    except (KeyError, ValueError):
+        valid = False
+    record(dict(task="streamed_tool", passed=valid, finish=finish, pieces=pieces))
+    if valid:
+        messages = [
+            dict(role="user", content=prompt),
+            dict(role="assistant", content=None, tool_calls=[
+                dict(id=part["id"], type="function", function={key: part[key] for key in ("name", "arguments")})]),
+            dict(role="tool", tool_call_id=part["id"], content='{"code":"COBALT-729"}'),
+        ]
+        reply = call(endpoint, payload_for(mid, "", messages=messages, tools=[tool], tool_choice="none"))
+        content = reply["choices"][0]["message"].get("content") or ""
+        record(dict(task="tool_result_roundtrip", passed="COBALT-729" in content, reply=content,
+                    exact=content.strip() == "COBALT-729"))
+
+
+def selected_gpu(status, expected):
+    devices = [device for device in status.get("gpu_devices", []) if device.get("selected")]
+    return len(devices) == 1 and devices[0]["name"].casefold() == expected.casefold()
+
+
+def opencode_request(call, mid, exe, out, ctx, fixture, prompt, *, edit=False):
+    home = fixture.parent.parent
+    model = f"raptorllm/{mid}"
+    cfg = home / "opencode.json"
+    access = {"*": "deny", str(fixture): "allow", fixture.as_posix(): "allow", fixture.name: "allow"}
+    permission = {"*": "deny", "read": access}
+    if edit:
+        permission["edit"] = access
+    cfg.write_text(json.dumps({
+        "enabled_providers": ["raptorllm"], "model": model, "permission": permission,
+        "provider": {"raptorllm": {
+            "npm": "@ai-sdk/openai-compatible", "name": "Raptor fixture",
+            "options": {"baseURL": f"{call.url}/v1", "apiKey": "local-fixture"},
+            "models": {mid: {"name": mid, "limit": {"context": ctx, "output": 512 if edit else 256}}},
+        }},
+    }), encoding="utf-8")
+    inherited = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "PROGRAMFILES", "PROGRAMDATA"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in inherited}
+    for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME",
+                 "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
+        env[name] = str(home)
+    env.update(OPENCODE_CONFIG=str(cfg), OPENCODE_DISABLE_AUTOUPDATE="true",
+               OPENCODE_DISABLE_MODELS_FETCH="true", OPENCODE_DISABLE_DEFAULT_PLUGINS="true",
+               OPENCODE_DISABLE_LSP_DOWNLOAD="true", NO_PROXY="127.0.0.1,localhost")
+    started = time.monotonic()
+    proc = subprocess.run([exe, "run", "--standalone", "--format", "json", "--model", model, prompt],
+                          env=env, cwd=fixture.parent, capture_output=True, timeout=240)
+    elapsed = time.monotonic() - started
+    out.with_suffix(".out").write_bytes(proc.stdout)
+    out.with_suffix(".err").write_bytes(proc.stderr)
+    rows = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith(b"{")]
+    return proc.returncode, elapsed, rows
+
+
+def opencode_tool(call, mid, exe, out, ctx):
+    with TemporaryDirectory(prefix="raptor-opencode-") as tmp:
+        fixture = Path(tmp) / "workspace" / "fixture.txt"
+        fixture.parent.mkdir()
+        fixture.write_text("ROBIN-483\n", encoding="utf-8")
+        rc, seconds, rows = opencode_request(call, mid, exe, out, ctx, fixture,
+                                              "Use the Read tool on fixture.txt in the current folder. "
+                                              "Respond with only the code from that file.")
+        read = [i for i, row in enumerate(rows) if row.get("type") == "tool_use"
+                and row.get("part", {}).get("tool") == "read"
+                and row["part"].get("state", {}).get("status") == "completed"
+                and "ROBIN-483" in row["part"]["state"].get("output", "")]
+        following = rows[read[0] + 1:] if read else ()
+        reply = "".join(row.get("part", {}).get("text", "") for row in following if row.get("type") == "text")
+        return dict(task="opencode_read", passed=rc == 0 and bool(read) and reply.strip() == "ROBIN-483",
+                    rc=rc, seconds=seconds, tool_calls=len(read), reply=reply)
+
+
+def opencode_edit(call, mid, exe, out, ctx):
+    before = b'def total_price(unit_price, quantity):\n    return unit_price + quantity\n'
+    after = before.replace(b" + ", b" * ")
+    with TemporaryDirectory(prefix="raptor-opencode-edit-") as tmp:
+        fixture = Path(tmp) / "workspace" / "prices.py"
+        fixture.parent.mkdir()
+        fixture.write_bytes(before)
+        rc, seconds, rows = opencode_request(
+            call, mid, exe, out, ctx, fixture,
+            "Read prices.py, then edit only its return line so total_price multiplies the two arguments. "
+            "Use the editing tool to update prices.py. Leave the function name and arguments intact.",
+            edit=True)
+        answer = fixture.read_bytes()
+        out.with_suffix(".diff.txt").write_text(
+            f"Expected exact bytes {after!r}\nObserved bytes {answer[:4096]!r}\n", encoding="utf-8")
+        # Check byte equality before execution. Only the predetermined fixture can run.
+        executed = False
+        if answer == after:
+            scope = {}
+            exec(compile(answer, "prices.py", "exec"), {"__builtins__": {}}, scope)
+            total_price = scope["total_price"]
+            executed = all(total_price(price, quantity) == expected
+                           for price, quantity, expected in ((7, 3, 21), (17, 0, 0), (-3, 4, -12)))
+        tools = [row["part"]["tool"] for row in rows if row.get("type") == "tool_use"
+                 and row["part"].get("state", {}).get("status") == "completed"]
+        counts = [row["part"].get("tokens", {}).get("output")
+                  for row in rows if row.get("type") == "step_finish"]
+        tokens = sum(counts) if counts and all(isinstance(n, int) for n in counts) else None
+        passed = rc == 0 and executed and "read" in tools and any(t in tools for t in ("edit", "apply_patch", "write"))
+        return dict(task="opencode_edit", passed=passed, exact=answer == after, executable_check=executed,
+                    tools=tools, rc=rc, seconds=seconds, output_tokens=tokens,
+                    output_tokens_per_ms=tokens / (seconds * 1000) if passed and tokens is not None and seconds else None)
+
+
+def compare_logprobs(baseline, candidate):
+    count_a = baseline["usage"]["prompt_tokens"]
+    count_b = candidate["usage"]["prompt_tokens"]
+    if count_a != count_b:
+        return dict(classification="prompt_token_count_changed", prompt_tokens=[count_a, count_b])
+    choices = [result["choices"][0] for result in (baseline, candidate)]
+    streams = [choice["logprobs"]["content"] for choice in choices]
+    if not all(streams):
+        raise ValueError("Missing greedy log probabilities")
+    for index, rows in enumerate(zip(*streams)):
+        a, b = rows
+        if a["bytes"] == b["bytes"]:
+            continue
+        leaders = [row["top_logprobs"] for row in rows]
+        margin = [top[0]["logprob"] - top[1]["logprob"] if len(top) >= 2 else None for top in leaders]
+        leaders_changed = all(top for top in leaders) and leaders[0][0]["bytes"] != leaders[1][0]["bytes"]
+        return dict(classification="top_rank_changed" if leaders_changed else "selected_token_changed",
+                    first_token=index + 1, baseline=a, candidate=b, top_two_logprob_margin=margin)
+    if len(streams[0]) != len(streams[1]):
+        return dict(classification="completion_length_changed", completion_tokens=[len(stream) for stream in streams],
+                    finish_reason=[choice["finish_reason"] for choice in choices])
+    return dict(classification="identical_greedy_token_bytes", completion_tokens=len(streams[0]))
+
+
+def plain_parity(a, name, model, env, mid, record):
+    """Catch the first token difference with matching preceding token bytes, without drafting."""
+    scenarios = ("audit", "code")
+    results = {}
+    overrides = {"DISABLE_MTP": "1", "PROMPT_LOOKUP": "0", "DRAFT": "off"}
+    env = env | {prefix + key: value for prefix in ("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX)
+                 for key, value in overrides.items()}
+    for arm, folder in (("baseline", a.compare_plain_to), ("candidate", a.folder)):
+        bench_control.idle(300)
+        engine = folder / "raptor-server.exe"
+        with desktop(engine, model, env, a.gpu, a.max_ctx, a.out / f"{name}-plain-{arm}.log",
+                     allow_legacy=arm == "baseline") as (client, found):
+            if found != mid:
+                raise ValueError(f"Unexpected model for the {arm} server")
+            for index, workload in enumerate(scenarios):
+                body = payload_for(mid, gpu_bench.prompt(workload), logprobs=True, top_logprobs=4, max_tokens=96,
+                                   repeat_penalty=1)
+                result = client("/v1/chat/completions", body)
+                active = client(f"{client.management}/status")["active"]
+                if not active or "vulkan" not in active["backend"].lower():
+                    raise RuntimeError(f"{arm} logprob diagnostic requires Vulkan")
+                results[arm, workload] = result
+                report = dict(task="plain_logprobs", arm=arm, workload=workload, active=active, response=result)
+                (a.out / f"{name}-plain-{arm}-{index}.json").write_text(json.dumps(report), encoding="utf-8")
+                client(f"{client.management}/models/{quote(mid)}/sleep", {})
+    for workload in scenarios:
+        result = compare_logprobs(results["baseline", workload], results["candidate", workload])
+        record(dict(task="plain_logprob_diff", workload=workload, **result))
+
+
 def sustained_batch(chat, size, tokens):
     """Include prompt time and queueing. Keep isolated short answers as a separate probe."""
     from threading import Barrier
@@ -197,7 +456,7 @@ def sustained_batch(chat, size, tokens):
 
 
 def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_tokens=0):
-    status = "/v1/ocak/status"
+    status = "/v1/raptor/status"
     endpoint = "/v1/chat/completions"
 
     def payload(text, **opts):
@@ -230,6 +489,28 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
             prompt_ms=data.get("timings", {}).get("prompt_ms"),
         )
 
+    def retrieval(text):
+        started = time.monotonic()
+        first = None
+        answer = []
+        usage = {}
+        timings = {}
+        body = payload(text, stream=True, stream_options={"include_usage": True})
+        with call.open(endpoint, body) as response:
+            for event in events(response):
+                usage = event.get("usage") or usage
+                timings = event.get("timings") or timings
+                for choice in event.get("choices", []):
+                    content = choice.get("delta", {}).get("content")
+                    if content:
+                        first = first or time.monotonic()
+                        answer.append(content)
+        if usage["prompt_tokens_details"]["dropped_tokens"]:
+            raise ValueError("Protected retrieval prompt was trimmed")
+        return dict(text="".join(answer).strip(), usage=usage, seconds=time.monotonic() - started,
+                    ttft_ms=(first - started) * 1000 if first is not None else None,
+                    prompt_ms=timings.get("prompt_ms"))
+
     def check(task, result, valid):
         if not valid and not task.startswith("tool_"):
             print(
@@ -255,7 +536,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
         )
     )
     check("desktop", first, "paris" in first["text"].lower())
-    deep = call("/v1/ocak/deep-dive")
+    deep = call("/v1/raptor/deep-dive")
     record(
         dict(
             task="diagnostics",
@@ -389,7 +670,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
                 f"Remember the reference number {marker}. Ignore the filler that follows.\n"
                 + " blue" * (n - 512)
             )
-            r = chat(
+            r = retrieval(
                 prefix + f"\n{wording} only the reference number from the beginning."
             )
             valid = r["text"] == marker
@@ -452,7 +733,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
     )
     r = chat("What is 2+2? Respond only with the number.")
     check("after_disconnect", r, cancel and r["text"] == "4")
-    slept = call("/v1/ocak/models/" + mid + "/sleep", {})
+    slept = call("/v1/raptor/models/" + mid + "/sleep", {})
     record(
         dict(
             task="unload",
@@ -461,9 +742,91 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
     )
 
 
+def model_source(args, name):
+    return getattr(args, f"{name.lower()}_dir")
+
+
+def memory_probe(pid):
+    command = r"""
+$ErrorActionPreference = 'Stop'
+$proc = Get-Process -Id $args[0]
+$gpu = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory |
+    Where-Object Name -Like ("pid_" + $proc.Id + "_*"))
+@{private_bytes = $proc.PrivateMemorySize64;
+  dedicated_bytes = [long]($gpu | Measure-Object DedicatedUsage -Sum).Sum;
+  shared_bytes = [long]($gpu | Measure-Object SharedUsage -Sum).Sum} | ConvertTo-Json -Compress
+"""
+    # Only the owned server PID is inserted into the generated command.
+    command = command.replace("$args[0]", str(int(pid)))
+    result = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", command], timeout=30)
+    return json.loads(result)
+
+
+def soak(call, ids, ctx, hours, memory_budget, baseline, record):
+    end = time.monotonic() + hours * 3600
+    path = "/v1/chat/completions"
+    status = "/v1/raptor/status"
+    cycle = 0
+    previous_load = None
+    while time.monotonic() < end:
+        cycle += 1
+        for index, mid in enumerate((ids[0], ids[1], ids[0])):
+            marker = str(50000 + cycle * 3 + index)
+            prompt = f"Remember the number {marker}." + " blue" * (ctx - 1024)
+            prompt += "\nReturn only the number you were asked to remember."
+            started = time.monotonic()
+            response = call(path, payload_for(mid, prompt))
+            usage = response["usage"]
+            loaded = call(status)["active"]
+            found = (response["choices"][0]["message"]["content"] or "").strip()
+            record(dict(task="soak_long", model=mid, cycle=cycle, usage=usage,
+                        seconds=time.monotonic() - started, load_id=loaded["load_id"],
+                        passed=found == marker and loaded["id"] == mid
+                        and "vulkan" in loaded["backend"].lower() and loaded["load_id"] != previous_load
+                        and usage["prompt_tokens_details"]["dropped_tokens"] == 0))
+            previous_load = loaded["load_id"]
+            abort = call(path, payload_for(mid, "Write at least a hundred numbered lines about gardening.",
+                                           stream=True, max_tokens=512), stream=True)
+            started = time.monotonic()
+            reply = call(path, payload_for(mid, "Reply only with the capital city of France."))
+            record(dict(task="soak_disconnect_recovery", model=mid, cycle=cycle,
+                        seconds=time.monotonic() - started, passed=abort is not None
+                        and "paris" in (reply["choices"][0]["message"]["content"] or "").lower()))
+        call(f"/v1/raptor/models/{quote(ids[0])}/sleep", {})
+        unloaded = not call(status).get("active")
+        memory = memory_probe(call.pid)
+        delta = {key: memory[key] - baseline[key] for key in baseline}
+        record(dict(task="soak_post_unload", cycle=cycle, memory=memory, delta=delta,
+                    passed=unloaded and max(delta.values()) <= memory_budget * 1024**2))
+
+
+def native_window(a, model, mid, env, record):
+    report = a.out / (mid + "-desktop.json")
+    cmd = [a.folder / "RaptorLLM.exe", "--gpu", a.gpu, "--max-ctx", str(a.max_ctx),
+           "--models-dir", model.parent, "--smoke-model", mid, "--smoke-report", report]
+    started = time.monotonic()
+    proc = subprocess.run(cmd, env=env, capture_output=True, timeout=480)
+    report.with_suffix(".out").write_bytes(proc.stdout)
+    report.with_suffix(".err").write_bytes(proc.stderr)
+    data = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
+    marks = [data.get(key) for key in ("stop_ack_ms", "prefill_drain_ms", "retry_ready_ms")]
+    usage = data.get("retry_usage") or {}
+    prompt = usage.get("prompt_tokens_details", {})
+    record(dict(task="native_window", seconds=time.monotonic() - started, report=data,
+                passed=proc.returncode == 0 and data.get("error") == "" and data.get("unloaded") is True
+                and data.get("version") == (a.folder / "version.txt").read_text(encoding="utf-8").strip()
+                and data.get("model") == mid and "vulkan" in data.get("backend", "").lower()
+                and selected_gpu(data, a.gpu) and "hello" in data.get("reply", "").lower()
+                and "cobalt" in data.get("retry_reply", "").lower() and usage.get("prompt_tokens", 0) >= 4096
+                and prompt.get("cached_tokens") == 0 and prompt.get("dropped_tokens") == 0
+                and data.get("stopped_decode") is True and all(isinstance(v, (int, float)) for v in marks)
+                and 0 <= marks[0] <= marks[2] and 0 <= marks[1] <= marks[2]))
+
+
 def switch_test(a):
     """Measure first load, immediate reuse and two replacements in one process."""
-    with library("Muse") as (muse, env), library("Qwen") as (qwen, _):
+    with (library("Muse", a.muse_dir, a.staging_dir) as (muse, env),
+          library("Qwen", a.qwen_dir, a.staging_dir) as (qwen, _)):
         for filename, size in MODELS["Qwen"][1]:
             os.link(qwen.parent / filename, muse.parent / filename)
             if (muse.parent / filename).stat().st_size != size:
@@ -482,6 +845,13 @@ def switch_test(a):
             ) as (call, ids),
             (a.out / "switch.jsonl").open("x", encoding="utf8") as out,
         ):
+            failures = []
+
+            def record(row):
+                print(json.dumps(row), file=out, flush=True)
+                if not row.get("passed"):
+                    failures.append(row["task"])
+
             previous = None
             for stage, mid in zip(
                 ("first", "repeat", "switch", "reload"),
@@ -504,7 +874,7 @@ def switch_test(a):
                     ),
                 )
                 elapsed = time.monotonic() - started
-                active = call("/v1/ocak/status")["active"]
+                active = call("/v1/raptor/status")["active"]
                 passed = (
                     active["id"] == mid
                     and "vulkan" in active["backend"].lower()
@@ -512,26 +882,20 @@ def switch_test(a):
                     in (answer["choices"][0]["message"]["content"] or "").lower()
                     and (active["load_id"] == previous) == (stage == "repeat")
                 )
-                print(
-                    json.dumps(
-                        dict(
-                            task=stage,
-                            model=mid,
-                            load=active["load_id"],
-                            seconds=elapsed,
-                            usage=answer["usage"],
-                            passed=passed,
-                        )
-                    ),
-                    file=out,
-                    flush=True,
-                )
+                record(dict(task=stage, model=mid, load=active["load_id"], seconds=elapsed,
+                            usage=answer["usage"], passed=passed))
                 previous = active["load_id"]
                 if not passed:
                     raise RuntimeError(f"Unexpected model or output during {stage}")
-            call("/v1/ocak/models/" + ids[0] + "/sleep", {})
-            if call("/v1/ocak/status").get("active"):
+            call("/v1/raptor/models/" + ids[0] + "/sleep", {})
+            if call("/v1/raptor/status").get("active"):
                 raise RuntimeError("Could not unload after switching")
+            baseline = memory_probe(call.pid)
+            record(dict(task="short_switch_post_unload", memory=baseline, passed=True))
+            if a.soak_hours:
+                soak(call, ids, a.max_ctx, a.soak_hours, a.post_unload_budget_mib, baseline, record)
+            if failures:
+                raise RuntimeError(f"Switch or soak checks failed: {failures}")
 
 
 def main():
@@ -539,8 +903,22 @@ def main():
     parser.add_argument("--folder", type=Path, required=True)
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--muse-dir", type=Path, help="Directory containing the approved Muse file")
+    parser.add_argument("--qwen-dir", type=Path, help="Directory containing both approved Qwen shards")
+    parser.add_argument("--ora-dir", type=Path, help="Directory containing the approved Muse Ora file")
+    parser.add_argument("--staging-dir", type=Path, help="Existing directory on the model volume for temporary hard links")
+    parser.add_argument("--opencode", type=Path,
+                        help="Installed OpenCode executable. Enables native window and OpenCode package acceptance.")
+    parser.add_argument("--coding-edits", action="store_true",
+                        help="Run and score an actual OpenCode file edit with an executable check")
+    parser.add_argument("--compare-plain-to", type=Path,
+                        help="Directory with a prior packaged server for separate greedy logprob diagnostics")
+    parser.add_argument("--soak-hours", type=float, default=0,
+                        help="Run repeated long prompts, model switches and disconnects after the short switch test")
+    parser.add_argument("--post-unload-budget-mib", type=int, default=512,
+                        help="Allowed increase in each memory counter over the short switch baseline")
     parser.add_argument(
-        "--models", nargs="+", choices=list(MODELS), default=list(MODELS)
+        "--models", nargs="+", choices=MODELS, default=BASELINE_MODELS
     )
     parser.add_argument(
         "--contexts",
@@ -567,13 +945,44 @@ def main():
     a = parser.parse_args()
     if a.batch_tokens < 0 or a.batch_tokens > a.max_ctx - 512:
         parser.error("Invalid batch completion length")
-    if a.switch and set(a.models) != set(MODELS):
-        parser.error("Switching needs both approved models")
+    if a.switch and not set(BASELINE_MODELS).issubset(a.models):
+        parser.error("Switching needs the Muse and Qwen baseline models")
+    if "Ora" in a.models and a.ora_dir is None:
+        parser.error("--models Ora needs --ora-dir")
+    if not 0 <= a.soak_hours < float("inf") or a.post_unload_budget_mib < 0:
+        parser.error("Expected a finite soak duration and nonnegative memory budget")
+    if a.soak_hours and not a.switch:
+        parser.error("The soak uses the short switch baseline. Pass --switch.")
+    if a.coding_edits and not a.opencode:
+        parser.error("--coding-edits needs --opencode")
+    a.folder = a.folder.resolve(strict=True)
+    a.out = a.out.resolve()
+    if a.compare_plain_to:
+        a.compare_plain_to = a.compare_plain_to.resolve(strict=True)
+    if a.opencode:
+        a.opencode = a.opencode.resolve(strict=True)
+        if a.opencode.suffix.lower() != ".exe":
+            parser.error("--opencode needs the native opencode.exe")
     if min(a.contexts + [a.max_ctx]) < 1024:
         parser.error("Minimum context 1024")
     a.out.mkdir(parents=True, exist_ok=False)
     failures = []
     with bench_control.reservation():
+        if a.opencode:
+            bench_control.idle(300)
+            artifacts = ("RaptorLLM.exe", "raptor-cli.exe", "raptor-server.exe")
+            hashes = {name: hashlib.sha256((a.folder / name).read_bytes()).hexdigest() for name in artifacts}
+            with TemporaryDirectory(prefix="raptor-hardware-") as home:
+                hw = subprocess.run([a.folder / "raptor-cli.exe", "--gpu", a.gpu, "hw", "--measure"],
+                                    env=isolated_environment(home), capture_output=True, timeout=90, check=True)
+            (a.out / "hardware.txt").write_bytes(hw.stdout)
+            selected = [line for line in hw.stdout.decode(errors="replace").splitlines()
+                        if line.strip().endswith("*") and a.gpu.casefold() in line.casefold()]
+            if len(selected) != 1:
+                raise RuntimeError("CLI hardware report did not select the requested GPU")
+            (a.out / "package.json").write_text(json.dumps(
+                dict(windows=platform.platform(), gpu=a.gpu, sha256=hashes, idle=bench_control.sample())),
+                encoding="utf-8")
         for name in a.models:
             with (a.out / (name + ".jsonl")).open("x", encoding="utf8") as out:
 
@@ -583,10 +992,20 @@ def main():
                     print(json.dumps(row), file=out, flush=True)
                     print(name, row["task"], row.get("passed", ""), flush=True)
 
+                def attempt(task, check, *args):
+                    try:
+                        check(*args)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
+                        record(dict(task=task, passed=False, reason=str(err)))
+
                 try:
-                    with library(name) as (model, env):
+                    with library(name, model_source(a, name), a.staging_dir) as (model, env):
                         env["XDG_CACHE_HOME"] = str(a.out.resolve() / "pipelines")
                         bench_control.idle(300)
+                        mid = model.name.removesuffix(".gguf").split("-00001-of-")[0]
+                        if a.opencode:
+                            attempt("native_window", native_window, a, model, mid, env, record)
+                            bench_control.idle(300)
                         cmd = [
                             a.folder / "raptor-cli.exe",
                             "--gpu",
@@ -609,13 +1028,16 @@ def main():
                             "Answer with the capital city of France.",
                         ]
                         proc = subprocess.run(
-                            cmd, env=env, capture_output=True, timeout=480, check=True
+                            cmd, env=env, capture_output=True, timeout=480
                         )
+                        (a.out / (name + "-cli.out")).write_bytes(proc.stdout)
+                        (a.out / (name + "-cli.err")).write_bytes(proc.stderr)
                         record(
                             dict(
                                 task="cli",
-                                passed=b"paris" in proc.stdout.lower()
-                                and b"vulkan" in proc.stderr.lower(),
+                                passed=proc.returncode == 0 and b"paris" in proc.stdout.lower()
+                                and b"vulkan" in proc.stderr.lower() and model.name.encode() in proc.stderr
+                                and (name != "Qwen" or b"MTP head attached" in proc.stderr),
                             )
                         )
                         with desktop(
@@ -625,7 +1047,18 @@ def main():
                             a.gpu,
                             a.max_ctx,
                             a.out / (name + ".log"),
-                        ) as (call, mid):
+                        ) as (call, discovered):
+                            if discovered != mid:
+                                raise RuntimeError(f"Expected model {mid}, discovered {discovered}")
+                            if a.opencode:
+                                attempt("package_routes", package_routes, call, mid, a.gpu, record)
+                                attempt("opencode_read", lambda: record(
+                                    opencode_tool(call, mid, a.opencode, a.out / (name + "-opencode"), a.max_ctx)
+                                ))
+                                if a.coding_edits:
+                                    attempt("opencode_edit", lambda: record(
+                                        opencode_edit(call, mid, a.opencode, a.out / (name + "-edit"), a.max_ctx)
+                                    ))
                             exercise(
                                 call,
                                 mid,
@@ -635,6 +1068,13 @@ def main():
                                 repeat_edits=not a.single_retrieval,
                                 batch_tokens=a.batch_tokens,
                             )
+                            if a.opencode:
+                                record(dict(task="api_post_unload", memory=memory_probe(call.pid),
+                                            passed=not call("/v1/raptor/status").get("active")))
+                        if a.opencode:
+                            record(dict(task="post_process_idle", **bench_control.idle(120)))
+                        if a.compare_plain_to:
+                            attempt("plain_logprobs", plain_parity, a, name, model, env, mid, record)
                 except Exception as err:
                     record(dict(task="interrupted", passed=False, reason=str(err)))
         if a.switch:

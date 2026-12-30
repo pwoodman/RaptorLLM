@@ -7,7 +7,7 @@ warm-up run) at commit `09c09ab` (Vulkan) and `09ed683` (HIP). Exceptions: rows 
 earlier on 2026-12-24, ZAYA1.5 and Nemotron-Labs-Diffusion on 2026-12-25. Command:
 
 ```bash
-ocak bench --prompt-tokens 512 --decode-tokens 64 [--backend hip]
+raptor bench --prompt-tokens 512 --decode-tokens 64 [--backend hip]
 ```
 
 *Prefill* is a 512-token prompt; *decode* is 64 tokens generated right after it (so attention
@@ -68,11 +68,11 @@ differences under ~5% as run-to-run clock/thermal noise.
 | NemoChonk-Nano-95B-A7B IQ2_S (experts in VRAM + host + CPU) | `nemochonk` (MoE) | 26.81 GiB | 165 | 40 | |
 
 Qwen4-35B-A3B `UD-IQ4_XS` reaches up to **531k tokens** of Q8 KV context on this 12 GB card (raw
-indexer keys in GTT, `OCAK_QWEN4_RAW_GTT=1` by default); after an 11k-token prompt it decodes at
-about 58 tok/s, and at 131k context (`OCAK_QWEN4_GROW=0`) at ~70 tok/s. Its decode speed varies most between runs
+indexer keys in GTT, `RAPTOR_QWEN4_RAW_GTT=1` by default); after an 11k-token prompt it decodes at
+about 58 tok/s, and at 131k context (`RAPTOR_QWEN4_GROW=0`) at ~70 tok/s. Its decode speed varies most between runs
 (78-107 tok/s in the same test, every MTP draft accepted) and is lower on text that is harder to predict.
 
-Speech to text (`ocak asr`, model already loaded, greedy, 2026-12-25; an English audiobook chapter):
+Speech to text (`raptor asr`, model already loaded, greedy, 2026-12-25; an English audiobook chapter):
 
 | Model | 17 s clip | 5 minutes | 20 minutes |
 | :--- | ---: | ---: | ---: |
@@ -91,7 +91,7 @@ On the 20 minutes, Parakeet, both Cohere models, Whisper turbo and Qwen3-ASR all
 needs about 10 s per 30 s window, and Parakeet 33 s and Cohere Transcribe 2.0 63 s (nano 17 s) for the 5 minutes.
 
 DiffusionGemma 26B-A4B Q4_K_M (experts in VRAM + host) writes 256 tokens at a time, so it has no row above. Six short
-prompts with two seeds each (`ocak run --no-think`, 2026-12-25): 10 tokens per step and 32 tok/s on average, 16 to 58 per
+prompts with two seeds each (`raptor run --no-think`, 2026-12-25): 10 tokens per step and 32 tok/s on average, 16 to 58 per
 block; a step takes 290 to 340 ms, 450 ms after an 11,400-token prompt, which was read at 566 tok/s.
 
 ## HIP (`--backend hip`)
@@ -137,7 +137,7 @@ longer prompts) is in [COMPARISON.md](COMPARISON.md). Below is an earlier run ag
 `d1e573195` (September), same machine and session, Vulkan backend with flash attention
 (`llama-bench -ngl 99 -fa on`; prefill `-p 512`, decode `-n 64 -d 512`):
 
-| Model | Prefill: Ocak / llama.cpp | Decode: Ocak / llama.cpp |
+| Model | Prefill: RaptorLLM / llama.cpp | Decode: RaptorLLM / llama.cpp |
 | :--- | ---: | ---: |
 | MiniCPM5-2B Q4_K_M | 2780 / 3379 (−18%) | 160 / 168 (−5%) |
 | LFM2.5-2.6B Q4_K_M | 2615 / 2932 (−11%) | 163 / 161 (+1%) |
@@ -145,21 +145,26 @@ longer prompts) is in [COMPARISON.md](COMPARISON.md). Below is an earlier run ag
 | Qwopus3.5-9B Q4_K_M | 1033 / 944 (+9%) | 60 / 57 (+5%) |
 | Qwen3.8-27B UD-IQ2_S | 306 / 243 (+26%) | 36.3 / 28.6 (+27%) |
 
-Ocak is ahead on the Qwen3.5-family hybrid models (their recurrent layers and MTP are native),
+RaptorLLM is ahead on the Qwen3.5-family hybrid models (their recurrent layers and MTP are native),
 level on small-model decode, and behind on small dense models' prefill, where llama.cpp's Q4_K
 matmul is faster ([PERFORMANCE.md](PERFORMANCE.md) has the per-kernel comparison). On an idle GPU
-Ocak's MiniCPM5 prefill measured 3194 tok/s (−5%). llama.cpp cannot load the Xing GGUFs used
+RaptorLLM's MiniCPM5 prefill measured 3194 tok/s (−5%). llama.cpp cannot load the Xing GGUFs used
 here (they lack the MTP tensors its loader expects) and does not support Inkling.
 
 ## Reproducing
 
+The commands below are historical and may select unapproved models. Do not run them
+for development or testing; `ci/gpu_check.sh --bench` is disabled. For a separately
+approved isolated comparison using explicit approved files, see
+`ci/compare_llamacpp.sh` and [DEVELOPMENT.md](DEVELOPMENT.md).
+
 ```bash
-ocak bench --prompt-tokens 512 --decode-tokens 64            # all models in ~/models
-ocak bench --filter Qwen3.5 --prompt-tokens 512 --decode-tokens 64
+raptor bench --prompt-tokens 512 --decode-tokens 64            # all models in ~/models
+raptor bench --filter Qwen3.5 --prompt-tokens 512 --decode-tokens 64
 ci/gpu_check.sh --bench                                      # compare with ci/bench-baseline*.md
 ```
 
 The first model of a run starts on a cold GPU clock and can read lower; benchmark one model at a
 time (`--filter`) or repeat. Close other GPU users. For long contexts use
-`ocak run --raw --max-ctx 8192 --prompt-file long.txt`, since `ocak bench` uses a 2048-token
+`raptor run --raw --max-ctx 8192 --prompt-file long.txt`, since `raptor bench` uses a 2048-token
 context.

@@ -14,11 +14,11 @@ def verify(port, model):
         with urllib.request.urlopen(req, timeout=240) as response:
             return json.load(response)
 
-    initial = next(m for m in request("ocak/status")["models"] if m["id"] == model)
+    initial = next(m for m in request("raptor/status")["models"] if m["id"] == model)
     if initial["engine"] != "native-vulkan":
         raise ValueError("This check needs a native model")
     try:
-        request("ocak/context", {"model": model, "context": 4096})
+        request("raptor/context", {"model": model, "context": 4096})
         for effort in ("high", "off"):
             body = {
                 "model": model,
@@ -29,10 +29,10 @@ def verify(port, model):
             }
             if effort != "off":
                 body["reasoning_max_tokens"] = 8
-            before = request("ocak/chat/estimate", body)
+            before = request("raptor/chat/estimate", body)
             print(model, effort, "estimated", before, flush=True)
             result = request("chat/completions", body)
-            after = request("ocak/chat/estimate", body)
+            after = request("raptor/chat/estimate", body)
             usage = result["usage"]
             message = result["choices"][0]["message"]
             print(
@@ -52,12 +52,12 @@ def verify(port, model):
             raise AssertionError("Oversized prompt was accepted")
         except urllib.error.HTTPError as error:
             assert error.code == 400 and "prompt uses" in json.load(error)["error"]["message"]
-        changed = request("ocak/context", {"model": model,"context": 8192})
+        changed = request("raptor/context", {"model": model,"context": 8192})
         assert changed["unloaded"]
-        assert not request("ocak/status").get("active")
+        assert not request("raptor/status").get("active")
         print("Overflow rejected and active model unloaded on context change", flush=True)
     finally:
-        request("ocak/context", {"model": model, "context": initial.get("context_override") or 0})
+        request("raptor/context", {"model": model, "context": initial.get("context_override") or 0})
 
 
 if __name__ == "__main__":

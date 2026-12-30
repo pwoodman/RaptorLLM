@@ -32,7 +32,7 @@ Commit the review and run `python scripts/release_guard.py` from a clean checkou
 Once the PR is merged, fetch again. From the exact commit at `origin/main`, run the following final check with the intended tag.
 
 ```sh
-python scripts/release_guard.py --tag v1.6.0
+python scripts/release_guard.py --tag v2.0.0
 ```
 
 This command only checks readiness. Creating a tag or publishing requires separate authorization. Use the version in [drive/version.txt](../drive/version.txt). Do not reuse an existing release number or replace a published asset. A squash merge can leave a task tip outside the ancestry of main. Confirm the squash contains the reviewed work before recording that tip or retiring the branch.
@@ -42,3 +42,16 @@ This command only checks readiness. Creating a tag or publishing requires separa
 The version-tag workflow checks the main commit, review manifest and remote task branches before packaging. GitHub runners cannot see uncommitted files on a developer machine. Each CI executable carries the product version, source revision and role. The Rust packager rejects a mixed set or a browser binary. Locally built development executables identify their revision as `local`. Run `raptor-cli --version` to inspect the build.
 
 Check all three platform jobs, the Windows setup and ZIP, the Ubuntu and Arch packages and their checksums. Follow the [native desktop smoke procedure](DESKTOP.md) and the [model restrictions](../AGENTS.md). Confirm the actual Start menu target opens the Rust window, HTTP is optional and the API returns 404 for both retired browser routes. Record the tag, commit, checksums and any unverified hardware separately from historical benchmarks.
+
+### Render candidate build
+
+The [Render Workflow](../ci/render_build.py) builds the native Linux desktop, CLI, API and packaging tools from a supplied candidate revision. Register it with the build command `pip install -r ci/render-requirements.txt` and the start command `python ci/render_build.py`. Disable automatic deployment and start `linux_packages` with the exact Git commit expected in the registered version. The task returns package sizes, hashes, revision and build time. Release publication still uses the native Windows and Linux GitHub matrix.
+
+The full Rust build exceeded the Workflow's temporary storage on the 2.0 candidate. A Render Sandbox with 8 CPUs, 16 GB RAM and about 39 GB free compiled the exact `d9740ee` source and passed native Xvfb window checks for the DEB and Arch archive. To keep packages from a Sandbox build, check out the exact commit, install the Linux build and smoke dependencies from the native package workflow, install `ci/render-requirements.txt` in a virtual environment, and run `python ci/render_build.py --revision "$revision" --packages "$PWD/packages"`. Copy the packages and verify the reported hashes before stopping the Sandbox.
+
+The same procedure built candidate `718f04c` in 189.4 seconds. The DEB and Arch archives contained matching desktop, CLI and server binaries. Both archives launched the native window in Xvfb, and their copied SHA-256 checksums matched the Render build reports.
+
+| Render 2.0.0 candidate package | SHA-256 |
+| --- | --- |
+| `raptorllm_2.0.0-1_amd64.deb` | `a0bfba2e01c01fd9149b37ac99eb959cb2a2ae7eec9c1b165315587e830f49fb` |
+| `raptorllm-2.0.0-1-x86_64.pkg.tar.gz` | `043b26edcb2efa23531d0f59c9b0e516ac887f1a58feb1bede5188e3aa3be5fe` |

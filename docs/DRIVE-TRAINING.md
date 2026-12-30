@@ -7,7 +7,7 @@ This local experiment uses the target GGUF to produce its own training and devel
 Start in the repository root on Windows with Vulkan, the shader compiler on PATH and an idle GPU. Use a fresh worktree-local output directory. Build the desktop, CLI and server together using the [native build guide](DESKTOP.md). The additional build target is the training example.
 
 ```powershell
-cargo build --locked --release -p ocak-cli --example drive_train
+cargo build --locked --release -p raptor-app --example drive_train
 python scripts/drive_training.py --out target/domain-study --models $muse $qwen --gpu "AMD Radeon RX 9060 XT" --driver $driver --tokens 96 --require-goal
 ```
 
@@ -38,7 +38,7 @@ Use `--tasks FILE` with a UTF-8 JSON array. Use only original or authorized text
 
 ## What the engine learns
 
-The [trainer](../crates/ocak-engine/src/raptor/domains.rs) combines the training partition with original embedded templates. It indexes suffixes of 2 to 16 tokens in dialect, domain and shared tables. Within a family, variants vote only for their common prefix. An uncertain continuation cuts the draft short. A candidate must keep support for the entire prefix at every depth. The conservative table requires eight tokens of context for a one-family match. The broader table can also try a single token from a shorter context within a domain or dialect. Each domain has its own budget of 5,600 rules, plus 1,600 shared rules. A 24,000-rule budget favors supported prefixes. The file limit is 4 MiB.
+The [trainer](../crates/raptor-engine/src/raptor/domains.rs) combines the training partition with original embedded templates. It indexes suffixes of 2 to 16 tokens in dialect, domain and shared tables. Within a family, variants vote only for their common prefix. An uncertain continuation cuts the draft short. A candidate must keep support for the entire prefix at every depth. The conservative table requires eight tokens of context for a one-family match. The broader table can also try a single token from a shorter context within a domain or dialect. Each domain has its own budget of 5,600 rules, plus 1,600 shared rules. A 24,000-rule budget favors supported prefixes. The file limit is 4 MiB.
 
 Development replay compares one to five proposed tokens per inferred domain. It counts misses at the first token, charges three points per rejected token and requires at least 75% of the five-token baseline's accepted tokens and reach. The trainer compares both tables for each domain, applies the retention check to the broader option and prefers it on a tie with no proposals. The selected tables and limits are frozen before the Rust runner opens the test file. Labels from the test set never choose a route. Replay estimates do not include all effects of live verification, grammar constraints or backoff.
 
@@ -51,4 +51,4 @@ Runtime routing uses prompt cues, unambiguous key/value hints, tool signatures, 
 - Each test prompt runs with Drive off, the original automatic pack and the frozen candidate in rotating order and with fresh KV. Token acceptance is accepted divided by proposed. Mean acceptance weights each reached prompt equally. Reach and accepted/output keep abstention visible. No proposals means undefined acceptance.
 - Each model/domain needs at least 100 proposals, 20% reach, 90% token and mean acceptance, 75% of the control's accepted volume and hits, no output divergence and no failed outcome checks. A sustained result additionally needs 100 independent test families and one-sided 95% bootstrap lower bounds of 90% for both rates. Bootstrap samples whole families, including all their turns. Report task correctness and coverage of outcome checks separately. No speedup follows from these scores.
 
-For an isolated CLI or desktop experiment, set `RAPTOR_DRIVE_DIR` in the launching process to the absolute path of the run's `candidates` directory. Each file is named for its target fingerprint. Keep the desktop preference on Automatic. Explicit saved choices have precedence. Restart without that environment variable to return to the standard automatic pack. These v2 files require the updated runtime. The v1 catalog and its [release process](DRAFTER-RELEASES.md) are unchanged.
+For an isolated CLI or desktop experiment, set `RAPTOR_DRIVE_DIR` in the launching process to the absolute path of the run's `candidates` directory. Each file is named for its target fingerprint. Keep the desktop preference on Automatic. Explicit saved choices have precedence. Restart without that environment variable to return to the standard automatic pack. These v2 files require a runtime with v2 support. The [release process](DRAFTER-RELEASES.md) accepts both formats, but an actual release still needs a validated pack and measurements.

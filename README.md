@@ -1,6 +1,6 @@
 # RaptorLLM Engine
 
-RaptorLLM is a native Rust desktop app for finding GGUF models and running them locally. The app opens its own window, with no browser, WebView, JavaScript runtime or local HTTP port required. The engine is based on [Ocak](https://github.com/Mechres/ocak/tree/176fa0f7a40ecdead6f1e33d6331fc3718ef5edc) under the [MIT license](LICENSE).
+RaptorLLM is a native Rust desktop app for finding GGUF models and running them locally. The app opens its own window, with no browser, WebView, JavaScript runtime or local HTTP port required. See [credits](CREDITS.md) and the [MIT license](LICENSE).
 
 ## Choose a package
 

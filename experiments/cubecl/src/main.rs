@@ -1,6 +1,6 @@
 //! Standalone synthetic Q4_K comparison. No application dependency or model loader.
 use cubecl::prelude::*;
-use ocak_vk::{VkContext, WType};
+use raptor_vk::{VkContext, WType};
 use std::time::Instant;
 
 // Each unit computes one output. Scales in this fixture are positive normal

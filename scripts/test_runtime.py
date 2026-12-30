@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from . import bench_control as c
+from . import numbered_lookup as lookup
 from . import tune_runtime as t
 from . import validate_windows as verify
 
@@ -32,6 +33,56 @@ def comparison():
         )
         for v in "ABBA" * 3
     ]
+
+
+class GreedyDiagnostics(unittest.TestCase):
+    def test_compare_reports_the_first_rank_change_after_a_shared_prefix(self):
+        def step(token, alternative):
+            best = dict(bytes=[token], logprob=-0.6)
+            other = dict(bytes=[alternative], logprob=-0.8)
+            return best | {"top_logprobs": [best, other]}
+
+        def response(tokens, prompt=100):
+            return dict(usage={"prompt_tokens": prompt},
+                        choices=[dict(logprobs={"content": tokens}, finish_reason="length")])
+
+        prefix = step(7, 8)
+        control = response([prefix, step(9, 10)])
+        candidate = response([prefix, step(10, 9)])
+        diff = verify.compare_logprobs(control, candidate)
+        self.assertEqual(diff["classification"], "top_rank_changed")
+        self.assertEqual(diff["first_token"], 2)
+        self.assertAlmostEqual(diff["top_two_logprob_margin"][0], 0.2)
+        self.assertEqual(verify.compare_logprobs(control, control)["classification"], "identical_greedy_token_bytes")
+        self.assertEqual(verify.compare_logprobs(control, response([prefix]))["classification"], "completion_length_changed")
+        self.assertEqual(verify.compare_logprobs(control, response([prefix], 101))["classification"], "prompt_token_count_changed")
+
+    def test_numbered_trial_requires_fresh_exact_output_and_token_evidence(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        messages, expected = lookup.numbered_copy()
+        self.assertEqual(messages[-2]["tool_calls"][0]["id"], messages[-1]["tool_call_id"])
+        self.assertTrue(messages[-1]["content"].splitlines()[1].startswith("1: def "))
+        body = dict(choices=[{"message": {"content": expected + "\n"}}], timings={},
+                    usage={"completion_tokens": 203, "prompt_tokens_details": {"cached_tokens": 0, "dropped_tokens": 0}})
+        trace = {"id": "fake", "generated_token_sha256": "a" * 64, "numbered_lookup_verifications": 3}
+
+        def response(*args, **kwargs):
+            self.assertEqual(kwargs["headers"], {"x-raptor-source": "chat"})
+            self.assertEqual(args[1]["messages"], messages)
+            stream = BytesIO(json.dumps(body).encode())
+            stream.headers = {"x-raptor-trace-id": "fake"}
+            return stream
+
+        with patch.object(lookup, "request_traces", return_value={"fake": trace}):
+            client = SimpleNamespace(open=response)
+            result = lookup.greedy(client, "synthetic", messages, expected)
+            self.assertTrue(result["passed"])
+            self.assertEqual(result["token_sha256"], "a" * 64)
+            self.assertEqual(result["number_verified"], 3)
+            body["usage"]["prompt_tokens_details"]["cached_tokens"] = 16
+            self.assertFalse(lookup.greedy(client, "synthetic", messages, expected)["passed"])
 
 
 class Calibration(unittest.TestCase):
@@ -64,6 +115,35 @@ class Calibration(unittest.TestCase):
                 t.options(profile, dict(key, driver="two"))
             self.assertFalse(any("KV_QUANT" in k for k in c.TRIALS[name]))
         self.assertEqual(t.options(dict(identity=key, winner=None), key), {})
+
+    def test_sparse_attention_profile_requires_long_prefill(self):
+        name = "vk-sparse-bt4"
+        for ctx, objective in ((16384, "prefill"), (32768, "decode"), (32768, "prefill")):
+            key = {"gpu": "gpu-a", "ctx": ctx}
+            profile = dict(identity=key, winner=name, scores={name: 0.18}, objective=objective)
+            if ctx == 32768 and objective == "prefill":
+                self.assertEqual(t.options(profile, key), {"RAPTOR_VK_SPARSE_BT4": "1"})
+            else:
+                with self.assertRaises(ValueError):
+                    t.options(profile, key)
+
+    def test_sparse_calibration_uses_the_long_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = [
+                "tune_runtime.py", "--cli", "cli", "--model", "model", "--gpu", "gpu",
+                "--driver", "driver", "--directory", str(Path(tmp) / "trial"), "--require-mtp",
+                "--ctx", "32768", "--objective", "prefill", "--trials", "vk-sparse-bt4",
+            ]
+            with (
+                patch.object(t.sys, "argv", args),
+                patch.object(t, "identity", return_value={"gpu": "gpu", "ctx": 32768}),
+                patch.object(t.subprocess, "run", return_value=t.subprocess.CompletedProcess([], 1)) as run,
+                patch("sys.stdout"),
+            ):
+                self.assertEqual(t.main(), 2)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--workloads") + 1:cmd.index("--trial")], ["context32k"])
+            self.assertIn("--require-mtp", cmd)
 
     def test_screen_only_rejects_and_never_promotes(self):
         rows = comparison()
@@ -166,7 +246,7 @@ class Calibration(unittest.TestCase):
             "winner": "depth-2",
             "scores": {"depth-2": 0.08},
         }
-        self.assertEqual(t.options(profile, key), {"OCAK_MTP_DRAFTS": "2"})
+        self.assertEqual(t.options(profile, key), {"RAPTOR_MTP_DRAFTS": "2"})
         with self.assertRaises(ValueError):
             t.options(profile | {"scores": {}}, key)
         for field in key:
@@ -200,7 +280,7 @@ class IsolatedLibrary(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp,
             patch.object(Path, "home", return_value=Path(tmp)),
             patch.dict(verify.MODELS, {"synthetic": fixture}),
-            patch.dict(os.environ, {"RAPTOR_DRAFT": "on", "OCAK_GPU": "wrong"}),
+            patch.dict(os.environ, {"RAPTOR_DRAFT": "on", "RAPTOR_GPU": "wrong"}),
         ):
             folder = Path(tmp) / ".cache/huggingface/hub" / fixture[0]
             folder.mkdir(parents=True)
@@ -219,7 +299,7 @@ class IsolatedLibrary(unittest.TestCase):
                     sorted(p.name for p in model.parent.iterdir()),
                     ["first.gguf", "second.gguf"],
                 )
-                self.assertNotIn("OCAK_GPU", env)
+                self.assertNotIn("RAPTOR_GPU", env)
                 self.assertNotIn("RAPTOR_DRAFT", env)
                 self.assertEqual(Path(env["USERPROFILE"]), model.parent.parent)
             self.assertFalse(model.exists())

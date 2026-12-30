@@ -12,6 +12,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
 
 jobs:
   check-and-test:
@@ -22,7 +25,7 @@ jobs:
       - name: Install Vulkan headers & glslc shader compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y glslc libvulkan-dev
+          sudo apt-get install -y glslc libvulkan-dev clang lld
 
       - name: Install Rust toolchain
         # Pinned to the toolchain used for local development: floating `stable` pulls in
@@ -32,10 +35,25 @@ jobs:
           toolchain: 1.97.0
           components: clippy, rustfmt
 
+      - name: Use lld
+        run: |
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: linux-check-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: nextest@0.9.154
+          fallback: none
+
       - name: Offline performance and publication tests
-        run: python3 -m unittest scripts.test_gpu_bench scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study scripts.test_expert_replay scripts.test_release_guard
+        run: python3 -m unittest ci.test_nextest_policy ci.test_gpu_check ci.test_windows_pe scripts.test_gpu_bench scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study scripts.test_expert_replay scripts.test_release_guard
       - name: Check the release inventory and tracked evidence
         run: python3 -B scripts/release_guard.py
+      - name: Naming policy
+        run: bash ci/naming_gate.sh
       - name: Formatting
         run: cargo fmt --all -- --check
 
@@ -43,30 +61,56 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -A clippy::too_many_arguments -A clippy::needless_range_loop -A clippy::type_complexity -D warnings
 
       - name: Warnings without GPU features
-        run: RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features
+        run: RUSTFLAGS="-D warnings -C link-arg=-fuse-ld=lld" cargo check --workspace --no-default-features
 
       - name: Engine without GPU features
         # On its own: in the workspace check above the server and the CLI turn the GPU features back on.
-        run: cargo check -p ocak-engine --no-default-features
+        run: cargo check -p raptor-engine --no-default-features
+
+      - name: Engine with HIP only
+        run: cargo check --locked -p raptor-engine --no-default-features --features hip
 
       - name: Synthetic CPU inference without GPU features
-        run: cargo test --locked -p ocak-engine --no-default-features --test cpu_synth -- --test-threads=1
+        run: python3 ci/run_nextest.py --locked -p raptor-engine --no-default-features --test cpu_synth --test-threads=1
 
       - name: Third-party licence list (release packages)
         run: cargo run --locked -p raptor-package --bin raptor-notices -- "$RUNNER_TEMP/licenses.txt"
 
       - name: Shader limits (shared memory and workgroup size, no GPU needed)
-        run: cargo test -p ocak-vk --lib -- shader_limits
+        run: python3 ci/run_nextest.py -p raptor-vk --lib -- shader_limits
+
+      - name: Synthetic GPU selection without hardware
+        run: |
+          set -eu
+          for name in \
+            selected_inventory_and_budget_follow_device \
+            missing_capacity_is_an_estimate_not_zero_or_previous_card \
+            unknown_capacity_never_plans_eviction_or_sharing \
+            cpu_and_bridge_admission_remains_distinct_from_gpu_sharing \
+            empty_inventory_rejects_only_explicit_vulkan_selection \
+            device_switch_discards_old_sample; do
+            echo "Testing state::gpu_selection_tests::$name"
+            python3 ci/run_nextest.py --locked -p raptor-server --lib --no-tests=fail --test-threads=1 -E "test(=state::gpu_selection_tests::$name)"
+          done
+          for name in \
+            kv_layout_defaults_and_overrides \
+            select_default_prefers_discrete_amd \
+            select_by_index_and_substring \
+            select_rejects_bad_index_or_name; do
+            echo "Testing context::device_select_tests::$name"
+            python3 ci/run_nextest.py --locked -p raptor-vk --lib --no-tests=fail --test-threads=1 -E "test(=context::device_select_tests::$name)"
+          done
 
       - name: Unit tests (CPU / non-GPU crates)
-        # ocak-vk needs a GPU; ocak-server's end-to-end tests need models (both run on the GPU
+        # raptor-vk needs a GPU; raptor-server's end-to-end tests need models (both run on the GPU
         # runner after every push), but its pure unit tests run here.
         run: |
-          cargo test --workspace --exclude ocak-vk --exclude ocak-server
-          cargo test -p ocak-server --lib -- folders:: loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with duplicate_catalog_entries routes::chats:: strict_context_preserves context_settings_are_exact drive:: telemetry::
+          python3 ci/run_nextest.py --workspace --exclude raptor-vk --exclude raptor-server
+          python3 ci/run_nextest.py --doc --workspace --exclude raptor-vk --exclude raptor-server
+          python3 ci/run_nextest.py -p raptor-server --lib -- folders:: loopback reasoning:: tools:: vision:: documents:: hf:: starter:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with duplicate_catalog_entries routes::chats:: strict_context_preserves context_settings_are_exact drive:: telemetry:: legacy:: numbered_tool::
 
       - name: Server integration tests
-        run: cargo test --locked -p ocak-server --test model_folders --test sharing -- --test-threads=1
+        run: python3 ci/run_nextest.py --locked -p raptor-server --test model_folders --test sharing --test-threads=1
 
   native-packages:
     uses: ./.github/workflows/packages.yml

@@ -8,8 +8,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: Ocak version
-      description: Output of `ocak --version` (or the release tag), plus the commit hash if built from source.
+      label: RaptorLLM version
+      description: Output of `raptor --version` (or the release tag), plus the commit hash if built from source.
     validations:
       required: true
   - type: input
@@ -22,15 +22,15 @@ body:
   - type: textarea
     id: hw
     attributes:
-      label: "`ocak hw --measure` output"
+      label: "`raptor hw --measure` output"
       render: text
     validations:
       required: true
   - type: textarea
     id: bench
     attributes:
-      label: "`ocak bench` output"
-      description: "e.g. `ocak bench --models-dir <dir> --filter <model> --prompt-tokens 512 --decode-tokens 64`. Add `--prompt-tokens 16384` too if long context is the problem."
+      label: "`raptor bench` output"
+      description: "e.g. `raptor bench --models-dir <dir> --filter <model> --prompt-tokens 512 --decode-tokens 64`. Add `--prompt-tokens 16384` too if long context is the problem."
       render: text
     validations:
       required: true
@@ -38,7 +38,7 @@ body:
     id: placement
     attributes:
       label: Load log (MoE models)
-      description: "The `ocak:` lines printed at load, e.g. `ocak: qwen4exp experts: N layers in VRAM ..., M in host memory ..., K on the CPU`. They show where the experts ended up."
+      description: "The `raptor:` lines printed at load, e.g. `raptor: qwen4exp experts: N layers in VRAM ..., M in host memory ..., K on the CPU`. They show where the experts ended up."
       render: text
   - type: textarea
     id: compare
@@ -49,4 +49,4 @@ body:
     id: setup
     attributes:
       label: Context size and settings
-      description: Context length, `OCAK_*` variables, KV cache type, and whether MTP / prompt lookup was on.
+      description: Context length, `RAPTOR_*` variables, KV cache type, and whether MTP / prompt lookup was on.

@@ -1,133 +1,64 @@
 {
-  "version": "1.6.0",
+  "version": "2.0.0",
   "review": {
-    "codex/model-lifecycle": {
-      "changes": "7b53a87f963a2829cb5897d62e53ddc445a0f1219b5523d2184c797a17a173e8",
-      "head": "c4afda37f936e5cdee65b69884ad36c78a7270e9",
-      "decision": "integrated",
-      "reason": "Included all 18 lifecycle inputs: model components, idle settings, multi-model admission and desktop switch choices.",
-      "evidence": [
-        "crates/ocak-server/src/state/admission.rs",
-        "crates/ocak-cli/src/desktop/switch.rs",
-        "crates/ocak-cli/src/desktop/library.rs"
-      ]
-    },
     "codex/agent-guidance": {
       "head": "ed41e6c97dd50c65d4ba32d4883620c92b83ffb6",
       "decision": "superseded",
-      "reason": "The approved files and review rules now live in AGENTS.md.",
+      "reason": "Current guidance preserves approved-model and GPU-serialization rules and replaces obsolete browser-specific instructions with the native desktop policy.",
       "evidence": [
         "AGENTS.md"
       ]
     },
-    "codex/expert-replay": {
-      "changes": "d9faad555a1393de23cd30450d5e876b8e8b26916f281845ffc79deacac78167",
-      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
-      "decision": "integrated",
-      "reason": "Replay, cache diagnostics and opt-in controls. Preserve target routing.",
-      "evidence": [
-        "docs/EXPERT-REPLAY.md",
-        "scripts/expert_replay.py",
-        "crates/ocak-engine/src/draft_gate.rs"
-      ]
+    "codex/blood-inference": {
+      "changes": "25eec4f23f9a56e58205cc6e7f5e9f1c3d970a4843b2d0a1e3b88669f2236def",
+      "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
+      "decision": "deferred",
+      "reason": "The benchmark's raw-prompt and local capture options and the comparison results are integrated. The standalone Blood and llama.cpp runner remains an experiment with a separate toolchain. The Vulkan results show cross-runtime output differences and different Qwen overflow placement.",
+      "evidence": ["scripts/gpu_bench.py", "scripts/test_gpu_bench.py", "docs/GPU-TESTING.md", "docs/DECODE-EXPERIMENTS.md"]
     },
-    "codex/feature-map": {
-      "changes": "009d1a1ee6de839c156dfa97e4dabf45d4d76bac2ab47e9cc3f41c3597312ca7",
-      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
+    "codex/blood-microtest": {
+      "changes": "67579222d11705f43fea02cbd4a8047a6404f16e76dfff36bec8fcc053de3424",
+      "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
+      "decision": "deferred",
+      "reason": "The standalone Blood experiment checks the fixed 24-byte GGUF prefix against the Rust reader. It has its own toolchain and synthetic fixtures. The v2 package builds and tests the Rust reader directly.",
+      "evidence": ["crates/raptor-gguf/src/gguf.rs", "docs/FEATURE-MAP.md"]
+    },
+    "codex/ci-build-speed": {
+      "changes": "37deb6f77063c990bd1442d3468d36085d47273bd523b7817f0019032743b539",
+      "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
       "decision": "integrated",
-      "reason": "Reconciled the task index with the native interface.",
+      "reason": "The v2 candidate incorporates the five CI changes, with model-isolating nextest wrappers and target-specific Windows builds. The native matrix passed on the draft v2 baseline. Recheck the matrix on the final candidate.",
       "evidence": [
+        ".github/workflows/audit.yml",
+        ".github/workflows/ci.yml",
+        ".github/workflows/packages.yml",
+        "docs/DESKTOP.md",
         "docs/FEATURE-MAP.md"
       ]
     },
-    "codex/kernel-lab": {
-      "changes": "7375cbc9f2f1bea8d3dc1d359da948c44535a710e08da4e73af493b111d6a887",
-      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
+    "codex/model-lifecycle": {
+      "changes": "7b53a87f963a2829cb5897d62e53ddc445a0f1219b5523d2184c797a17a173e8",
+      "head": "c4afda37f936e5cdee65b69884ad36c78a7270e9",
       "decision": "integrated",
-      "reason": "Opt-in kernels, isolated CubeCL lab, experiments and timing evidence.",
+      "reason": "The v2 candidate incorporates the model discovery, companion naming, admission, residency and switch changes under the renamed crates. It adds revision matching, busy replacement handling and companion deduplication. Recheck real-model Windows unload and switching on the final candidate.",
       "evidence": [
-        "docs/KERNEL-TRIALS.md",
-        "docs/KERNEL-TRIALS-RX9060XT.csv",
-        "experiments/cubecl/Cargo.toml",
-        "crates/ocak-vk/shaders/qmv_q8.comp"
+        "crates/raptor-server/src/state/admission.rs",
+        "crates/raptor-app/src/desktop/switch.rs",
+        "crates/raptor-app/src/desktop/library.rs"
       ]
     },
-    "codex/model-workflow-ui": {
-      "changes": "2092f46c544637e4301b107dd9cc781624c8fd2039c267c3bbdfafa851497c88",
-      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
-      "decision": "superseded",
-      "reason": "The native sidebar, download-to-chat handoff and Drive controls replace the legacy browser changes.",
-      "evidence": [
-        "crates/ocak-cli/src/desktop/ui.rs",
-        "crates/ocak-cli/src/desktop/library.rs",
-        "ci/smoke_windows.py"
-      ]
-    },
-    "codex/native-desktop": {
-      "changes": "9c00fbf8b9431e8fbd0353efd670bceb08d29e1b90447f2e59836e2ca1126855",
-      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
-      "decision": "integrated",
-      "reason": "Native window, CLI, standalone API, updater, packaging and regression tests.",
-      "evidence": [
-        "crates/ocak-cli/src/desktop/main.rs",
-        "crates/raptor-package/src/main.rs",
-        "ci/smoke_windows.py"
-      ]
-    },
-    "codex/velociraptor-ui": {
-      "changes": "b8374483efaee4904f5af2d9edfee6849e0a20c2ee7e19e92687245d9458487e",
-      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
-      "decision": "integrated",
-      "reason": "Ported the branding, navigation and performance UI to egui. Retired the browser implementation.",
-      "evidence": [
-        "packaging/RaptorLLM.ico",
-        "crates/ocak-cli/src/desktop/ui.rs",
-        "crates/ocak-cli/src/desktop/runs.rs"
-      ]
+    "droid/identify-high-value": {
+      "changes": "d7171409f0810b4d81b4a3d620be5f0c48338a8bdb64c540dbb17f283a177c03",
+      "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
+      "decision": "deferred",
+      "reason": "The untracked planning handoff calls for remaining performance and runtime evidence. The tracked feature map and experiment log record the implemented changes and outstanding gates. Keep the private planning file in its worktree.",
+      "evidence": ["docs/FEATURE-MAP.md", "docs/DECODE-EXPERIMENTS.md"]
     },
     "origin/codex/windows-gpu-ux-speed-review": {
       "head": "e99abd53cfd01eaf25165e0d2b35636713c6ca2e",
       "decision": "superseded",
-      "reason": "Legacy 0.2.1 codebase. This release uses the current engine, speculation and native packaging.",
-      "evidence": []
-    },
-    "raptor": {
-      "changes": "7e8e27f95567f73faa848a6c932a6640df283d09033d9411176169f66a3361fe",
-      "head": "176fa0f7a40ecdead6f1e33d6331fc3718ef5edc",
-      "decision": "superseded",
-      "reason": "Reviewed 180 legacy paths. The current engine, pack catalog and history implementation already cover that work.",
-      "evidence": [
-        "crates/ocak-server/src/telemetry/journal.rs",
-        "drive/catalog.json"
-      ]
-    },
-    "codex/decode-roadmap": {
-      "head": "f09d0e098b7ff806dd41328112094ff54c9888d6",
-      "decision": "integrated",
-      "reason": "Verified single-token recycling, lookup search, native trace comparison and benchmark history.",
-      "evidence": [
-        "crates/ocak-engine/src/lookup.rs",
-        "docs/DECODE-EXPERIMENTS.md",
-        "crates/ocak-cli/src/desktop/runs.rs"
-      ]
-    },
-    "origin/codex/decode-roadmap": {
-      "head": "f09d0e098b7ff806dd41328112094ff54c9888d6",
-      "decision": "integrated",
-      "reason": "Verified single-token recycling, lookup search, native trace comparison and benchmark history.",
-      "evidence": [
-        "crates/ocak-engine/src/lookup.rs",
-        "docs/DECODE-EXPERIMENTS.md",
-        "crates/ocak-cli/src/desktop/runs.rs"
-      ]
-    },
-    "codex/integrate-recovered": {
-      "head": "66b9c7b73d65ae63a2a19987d1666cbb443d5a33",
-      "decision": "integrated",
-      "reason": "Clean v1.3.0 base shared with main.",
-      "evidence": [
-        "drive/version.txt"
-      ]
+      "reason": "The legacy branch's browser setup, updater, benchmarking, local model discovery and draft-head experimentation are represented by the v2 native desktop, Rust packaging, paired CLI tests and native drafting. Keep its historical GPU results as evidence for that build only.",
+      "evidence": ["docs/DESKTOP.md", "docs/FEATURE-MAP.md", "docs/DECODE-EXPERIMENTS.md"]
     }
   }
 }

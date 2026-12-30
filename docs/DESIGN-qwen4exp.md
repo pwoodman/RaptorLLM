@@ -2,12 +2,12 @@
 
 Status: Vulkan executor (`qwen4_vk.rs`) and CPU reference executor (`qwen4_exec.rs`). Model: Qwen4-35B-A3B (40 layers,
 2048 wide, 256 experts with 8 routed + 1 shared, 3B active). The GGUF comes from `ggml-org/Qwen4-35B-A3B-GGUF`
-(`ocak pull ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf`, 33.5 GiB; the machine needs the disk and
+(`raptor pull ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf`, 33.5 GiB; the machine needs the disk and
 RAM or swap for the memory-mapped file, the 160M-row n-gram table is only touched sparsely).
 Smaller files run faster on a 12 GB card: Unsloth's `unsloth/Qwen4-35B-A3B-GGUF` `UD-IQ4_XS/` (29.8 GiB, recommended) and
 `UD-IQ3_XXS/` (26.8 GiB, for 8 GB cards) are two-part GGUFs that load from their first part, with no change to the
-executor (measurements in [COMPARISON.md](COMPARISON.md)). Unsloth's files carry their own MTP head (the `blk.40.*` tensors), which ocak
-uses first; a separate head is only looked up (`OCAK_MTP_FROM`, else `mtp-<first part's file name>` next to the model) when the file has none.
+executor (measurements in [COMPARISON.md](COMPARISON.md)). Unsloth's files carry their own MTP head (the `blk.40.*` tensors), which raptor
+uses first; a separate head is only looked up (`RAPTOR_MTP_FROM`, else `mtp-<first part's file name>` next to the model) when the file has none.
 
 ## Architecture (transcribed from llama.cpp `src/models/qwen4exp.cpp`)
 
@@ -89,8 +89,8 @@ Vulkan encoder faults (fixed, root-caused with `RADV_DEBUG=hang` and per-block /
   driver's job timeout and the GPU was reset mid-flight. Images above 2,048 patches submit block by block.
 The Vulkan encoder now matches the CPU one (worst relative error 1.5-1.7% at 2,880 and 6,912 patches; a 2,592-token image
 encodes in about 5 s). Diagnostics: ignored tests `vulkan_encoder_matches_cpu_across_sizes` and
-`vulkan_encoder_is_deterministic` in `vision.rs` (`OCAK_MMPROJ`, `OCAK_SIZES`, `OCAK_BLOCKS_LIST`, `OCAK_ENC_BLOCKS`) and the
-`vk_vision_*` tests in `ocak-vk`.
+`vulkan_encoder_is_deterministic` in `vision.rs` (`RAPTOR_MMPROJ`, `RAPTOR_SIZES`, `RAPTOR_BLOCKS_LIST`, `RAPTOR_ENC_BLOCKS`) and the
+`vk_vision_*` tests in `raptor-vk`.
 
 ## Sparse attention (indexer)
 
@@ -106,7 +106,7 @@ kernel. The raw and pooled key caches are kept current in every chunk so a conte
 
 ## Limits
 
-- Prefill on Vulkan is batched (1024-token chunks; host-resident expert layers are copied into VRAM staging once per chunk and run through the grouped matmuls); the CPU executor is token by token (about 3 tok/s). The staging copies are about 45% of a 2K-token prefill when they run in line (each chunk moves all ~14 GiB of host experts over PCIe), so with a second compute queue they run on it, two layers ahead, into two alternating staging sets (`OCAK_QWEN4_STAGE_OVERLAP`): a submission boundary before each host layer's grouped matmuls waits for its copy (timeline semaphores), and the copy into a set waits for the matmuls two host layers back. The copy is a strided shader on 3 workgroups: at full PCIe rate the host reads slowed the main kernels as much as the overlap saved. RX 6700 XT, UD-IQ4_XS: 2K/8K/16K-token prefill 653/740/762 -> 841/990/1050 tok/s, output bit-identical.
+- Prefill on Vulkan is batched (1024-token chunks; host-resident expert layers are copied into VRAM staging once per chunk and run through the grouped matmuls); the CPU executor is token by token (about 3 tok/s). The staging copies are about 45% of a 2K-token prefill when they run in line (each chunk moves all ~14 GiB of host experts over PCIe), so with a second compute queue they run on it, two layers ahead, into two alternating staging sets (`RAPTOR_QWEN4_STAGE_OVERLAP`): a submission boundary before each host layer's grouped matmuls waits for its copy (timeline semaphores), and the copy into a set waits for the matmuls two host layers back. The copy is a strided shader on 3 workgroups: at full PCIe rate the host reads slowed the main kernels as much as the overlap saved. RX 6700 XT, UD-IQ4_XS: 2K/8K/16K-token prefill 653/740/762 -> 841/990/1050 tok/s, output bit-identical.
 
 - HIP falls back to Vulkan.
 - Sparse attention (indexer) is implemented on both executors; see the next section.
@@ -126,7 +126,7 @@ each slot owns one, and `slot_state_save` / `slot_state_load` exchange buffer ha
 
 - A slot's prompt is evaluated through the working set as before; saving hands that set to the slot, and the fresh
   set the slot was allocated with becomes the working one. The request already running when slots start keeps the
-  solo caches; the others start at `OCAK_QWEN4_SLOT_CAP0` (2048) tokens, about 100 MiB each, and grow in doublings
+  solo caches; the others start at `RAPTOR_QWEN4_SLOT_CAP0` (2048) tokens, about 100 MiB each, and grow in doublings
   as that sequence needs, without re-planning the experts (other sequences hold VRAM the plan does not know about),
   in GTT when VRAM is full. Shrinking waits until no slot holds a sequence.
 - A multi-slot step records the layers once for all rows: projections, hyper-connection mixes, router, shared
@@ -141,20 +141,20 @@ each slot owns one, and `slot_state_save` / `slot_state_load` exchange buffer ha
 
 On the 12 GB RX 6700 XT (UD-IQ4_XS, 5 expert layers in VRAM), a decode step of 1 / 2 / 4 / 8 sequences takes 12.1 /
 15.2 / 21.7 / 44 ms in the executor: 82 / 132 / 184 / 181 tok/s aggregate. Through the server (four 200-token chats,
-prompt evaluation and sampling included), with the default `OCAK_HYBRID_SOLO`: 93-100 tok/s aggregate when they
+prompt evaluation and sampling included), with the default `RAPTOR_HYBRID_SOLO`: 93-100 tok/s aggregate when they
 arrive together, against 68 when they run one after another on the single-request path with MTP (before this, that
-was also what concurrent requests got: they queued). With `OCAK_HYBRID_SOLO=0`: 104 tok/s together, 62 one after
+was also what concurrent requests got: they queued). With `RAPTOR_HYBRID_SOLO=0`: 104 tok/s together, 62 one after
 another, i.e. a lone request on slots was about 10% slower than solo here (measured before slots could draft). With long prompts the gain shrinks to what
 the decode share is worth: four 9.5k-token prompts took 56 s together and 58 s one after another (prompt evaluation
 is most of it), and the caches of the later requests went to GTT once VRAM was down to 256 MiB free.
 
-A lone text request on a slot drafts with the native MTP head (`OCAK_SLOTS_MTP`): with `OCAK_HYBRID_SOLO=0`, counting
+A lone text request on a slot drafts with the native MTP head (`RAPTOR_SLOTS_MTP`): with `RAPTOR_HYBRID_SOLO=0`, counting
 went from 65 to 100 tok/s, a story stayed at 65 (few drafts accepted), and four chats together were unchanged. Drafting
 stops for the rest of a request once another one is batched with it.
 
-Limits: the slot path has no prompt lookup, so a lone request still runs solo by default (see `OCAK_HYBRID_SOLO`).
-With `OCAK_QWEN4_SLOT_PREFIX=1`, a finished slot's evaluated history and sequence state join the shared host/GTT
-parked LRU (`OCAK_PARK_SEQS`). A sampled but unevaluated final token is excluded. Saving temporarily swaps in the
+Limits: the slot path has no prompt lookup, so a lone request still runs solo by default (see `RAPTOR_HYBRID_SOLO`).
+With `RAPTOR_QWEN4_SLOT_PREFIX=1`, a finished slot's evaluated history and sequence state join the shared host/GTT
+parked LRU (`RAPTOR_PARK_SEQS`). A sampled but unevaluated final token is excluded. Saving temporarily swaps in the
 slot, then restores the working set even if copying fails. A later slot can consume the entry only if its prompt
 strictly extends that entire history, not just a common system prefix. A new copy can temporarily use one extra
 snapshot while the previous LRU victim is retained until copying succeeds. Requests are still admitted against
@@ -167,15 +167,15 @@ one that arrives while slots run waits for them to finish.
 The CPU executor multiplies f32 activations by dequantized weights; llama.cpp and the Vulkan int8 matvecs quantize the
 activations to Q8 first. On flat distributions this shifts log-probabilities by 0.05-0.4 nat (MoE routing amplifies it), so
 greedy text can differ at near-ties ("The capital of France is Paris. The capital of" -> France on the CPU, Germany on
-llama.cpp and Vulkan). Not a bug: Vulkan with `OCAK_QMV_INT8=0` (and `OCAK_QWEN4_NOBATCH=1`) reproduces the CPU
-log-probabilities to within 0.03. `OCAK_QWEN4_TOP=1` prints the top log-probabilities (both executors) and the final hidden
-state; `OCAK_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
+llama.cpp and Vulkan). Not a bug: Vulkan with `RAPTOR_QMV_INT8=0` (and `RAPTOR_QWEN4_NOBATCH=1`) reproduces the CPU
+log-probabilities to within 0.03. `RAPTOR_QWEN4_TOP=1` prints the top log-probabilities (both executors) and the final hidden
+state; `RAPTOR_QWEN4_LAYERS=N` stops both after N layers to compare hidden states.
 
 ## Speculative decoding
 
 MTP is not byte-lossless on Qwen4: the verify step is a batched forward, which agrees with the one-token decode kernels only to
 within kernel noise, so greedy text with MTP on can leave the MTP-off text at a near-tie (checked 2026-12-07 with
-`OCAK_QMV_INT8=0` and the expert placement pinned: MTP off is byte-identical run to run; MTP on differed in 3 of 4 requests, a
+`RAPTOR_QMV_INT8=0` and the expert placement pinned: MTP off is byte-identical run to run; MTP on differed in 3 of 4 requests, a
 poem and two image descriptions diverging after 80-170 characters, both readings coherent). Image requests behave like text
 ones. `ci/mtp_lossless.sh` covers only the Qwen3.5-family RVN head, where verify and decode share kernels.
 
@@ -187,7 +187,7 @@ ones. `ci/mtp_lossless.sh` covers only the Qwen3.5-family RVN head, where verify
   `verify_matches_sequential_and_rolls_back` checks that a verify chunk equals the plain batched forward and that a rollback
   leaves the exact state of a shorter batch. With this, prompt-lookup drafting (on by default) works for Qwen4: 74 vs 59
   tok/s on a repetitive list, output identical to plain greedy decoding.
-- **MTP head** (`mtp-<model>.gguf` next to the model; on by default, `OCAK_QWEN4_MTP=0` or `OCAK_DISABLE_MTP` turns it off): one extra full-attention block with its own KV
+- **MTP head** (`mtp-<model>.gguf` next to the model; on by default, `RAPTOR_QWEN4_MTP=0` or `RAPTOR_DISABLE_MTP` turns it off): one extra full-attention block with its own KV
   and indexer caches, fed by `eh_proj([enorm(e); hnorm(h_s)])` per stream; its experts are in host memory with a 48-slot
   cache. `h` is the main model's residual before the head mixer. The draft is the argmax of the head's own logits; chained
   drafts reuse the previous block output. The engine side is the existing MTP loop (the executor provides
@@ -195,7 +195,7 @@ ones. `ci/mtp_lossless.sh` covers only the Qwen3.5-family RVN head, where verify
 - **Cost model and result.** The model is bound by routed-expert reads: every extra verified token brings its own 8
   experts and, with only ~40-55 cached experts per layer, more cache misses (a 2-token verify spends ~9 ms in
   `moe_cache_fill` against ~2 ms for a plain step). A 2-token verify costs about 1.5-1.7x a decode step, a 3-token one about
-  2.5x, so one draft per step is the default (`OCAK_MTP_DRAFTS`). What made one draft pay: the wide BF16 matvec for the
+  2.5x, so one draft per step is the default (`RAPTOR_MTP_DRAFTS`). What made one draft pay: the wide BF16 matvec for the
   hyper-connection `down` for 2-4 tokens (`qmv_bf16_wg` with `batch`, 3.4 ms -> ~1 ms per verify) and integer-dot expert
   matvecs. Measured greedy / sampled (tok/s, mean of five chat prompts): 56.2 -> 60.1 / 57.6 -> 60.3, counting 66 -> 90,
   repeated list 60 -> 74, worst prose about -3%. Offline simulation of the routing traces: unique-expert grouping across

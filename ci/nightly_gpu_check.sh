@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Nightly wrapper around ci/gpu_check.sh for a systemd user timer (see packaging/systemd/).
 # Skips the run, instead of disturbing you or producing meaningless numbers, when the GPU is in use
-# (busy, or more than OCAK_NIGHTLY_MAX_VRAM_MB of VRAM taken) or when another ocak / llama process is
-# running. The full log goes to ~/.local/state/ocak/gpu-check-YYYY-MM-DD.log; a failure raises a
+# (busy, or more than RAPTOR_NIGHTLY_MAX_VRAM_MB of VRAM taken) or when another raptor / llama process is
+# running. The full log goes to ~/.local/state/raptor/gpu-check-YYYY-MM-DD.log; a failure raises a
 # desktop notification (notify-send, if installed) and a non-zero exit status the unit records.
 set -uo pipefail
 cd "$(dirname "$0")/.."
-STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ocak"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/raptor"
 mkdir -p "$STATE"
 LOG="$STATE/gpu-check-$(date +%F).log"
-MAX_VRAM_MB="${OCAK_NIGHTLY_MAX_VRAM_MB:-3000}"
-MAX_BUSY="${OCAK_NIGHTLY_MAX_BUSY:-10}"
+MAX_VRAM_MB="${RAPTOR_NIGHTLY_MAX_VRAM_MB:-3000}"
+MAX_BUSY="${RAPTOR_NIGHTLY_MAX_BUSY:-10}"
 
 skip() { echo "$(date -Is) skipped: $*" | tee -a "$STATE/nightly.log"; exit 0; }
 
@@ -21,12 +21,13 @@ for card in /sys/class/drm/card*/device; do
   [ "$busy" -gt "$MAX_BUSY" ] && skip "GPU ${busy}% busy"
   [ "$used" -gt "$MAX_VRAM_MB" ] && skip "${used} MiB VRAM in use (limit $MAX_VRAM_MB)"
 done
-pgrep -x 'ocakd|ocak|llama-server|llama-bench' >/dev/null && skip "another ocak / llama process is running"
+pgrep -x 'raptor-server|raptor-cli|RaptorLLM|raptor|llama-server|llama-bench' >/dev/null && skip "another raptor / llama process is running"
 
+[ "$#" -gt 0 ] || set -- --synthetic
 if ci/gpu_check.sh "$@" >"$LOG" 2>&1; then
   echo "$(date -Is) ok ($LOG)" >>"$STATE/nightly.log"
 else
   echo "$(date -Is) FAILED ($LOG)" >>"$STATE/nightly.log"
-  command -v notify-send >/dev/null && notify-send -u critical "ocak nightly GPU check failed" "$(tail -n 3 "$LOG" | tr '\n' ' ')"
+  command -v notify-send >/dev/null && notify-send -u critical "raptor nightly GPU check failed" "$(tail -n 3 "$LOG" | tr '\n' ' ')"
   exit 1
 fi

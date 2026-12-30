@@ -6,6 +6,10 @@ See [single-request output speed on the RX 9060 XT](DECODE-RX9060XT.md) for the 
 
 This suite measures native Vulkan inference on one GPU at a time. Run it on the Radeon RX 9000 series first, then on GeForce RTX 40 and 50 series cards. Each result describes a specific card, driver, model file and machine. A fit estimate or a GPU name in a test fixture cannot establish throughput.
 
+For a matched comparison of raw completions, pass `--raw` to `scripts/gpu_bench.py`. The report and local history identify raw prompt runs separately from chat runs. Pass `--capture-dir` with a new local directory to retain each run's answer and runtime diagnostics. Keep captures outside Git.
+
+The source-based `python -m ci.gpu_check --synthetic --gpu "<Vulkan index or name>" --vendor amd` helper builds and runs one exact Vulkan router test; use `--vendor nvidia` for NVIDIA. It requires a single passing test and checks the vendor, device type and index from the context that performed the dispatch. A name must match exactly one eligible device, and a numeric selector must match an index even when the CLI might interpret it as a model-name substring. Device ordinals can change between processes, so independently verify the physical device. This selected-device path is model-free and does not run the workspace or HIP suites; `--gpu` cannot be combined with `--model` or `--backend hip`. Without `--gpu` or `--vendor`, the broader legacy checks still use automatic device selection. Neither path proves desktop, real-model inference or full vendor compatibility. Run only where builds and GPU work are authorized. The nightly wrapper's idle check is not a safe NVIDIA gate when utilization or memory telemetry is unavailable.
+
 ## RDNA 4 retest on the Radeon RX 9060 XT, 26 December 2026
 
 [Individual requests and answer digests](GPU-RX9060XT-RDNA4-20261226.csv) use the same GGUF snapshots, driver and 16,384-token window as the baseline below. Release CLI SHA-256 `c3060d561c3904c106c3ad60361816030468c35d183221d242219c98970b5963`. Each comparison used two runs per setting in ABBA order, 96 generated tokens per request and no prompt cache hits. Reported rates exclude loading. A test build ran in the background during the Qwen4 comparison and the first Qwen4 load took 85.65 seconds. Use these small samples to identify large changes. Startup and small decode differences need more measurements.
@@ -37,7 +41,7 @@ All three completed without verifier warnings and produced the same 96-token ans
 
 ### Dense prompt processing
 
-The new build selects narrower integer-dot tiles by default for Windows RX 9000 GPUs. On eligible hardware the six cooperative pipelines take over dense int8 batches of 32 tokens and above with 32-value activation scales. A and B below use the same executable. B sets `OCAK_VK_COOP=0`. Only that comparison isolates the cooperative path. The historical build used the wider tiles and different floating-point contraction rules.
+The new build selects narrower integer-dot tiles by default for Windows RX 9000 GPUs. On eligible hardware the six cooperative pipelines take over dense int8 batches of 32 tokens and above with 32-value activation scales. A and B below use the same executable. B sets `RAPTOR_VK_COOP=0`. Only that comparison isolates the cooperative path. The historical build used the wider tiles and different floating-point contraction rules.
 
 | Muse Glimmer prompt | Previous build tok/s | B, integer dot tok/s | A, cooperative tok/s | A / B | A, prompt time | A, decode tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -88,18 +92,18 @@ Increasing the host budget moved three more layers from VRAM to host backing. Bo
 
 MTP accepted 46 of 51 draft tokens in each coding run. It increased decode throughput by 27.6% over disabling speculation, with identical visible text. Median model load rose from 9.93 to 11.67 seconds. For a single 96-token reply the startup cost outweighed the generation saving. These measurements do not include a persistent-server comparison.
 
-**The 10,240 MiB override reproduced the original allocation failure.** It put 15 expert layers fully in VRAM and 25 in host memory with 122 slots per layer. Both B runs lost drafting and produced the same answer as each other, diverging from both A runs in the methodology paragraph. A diagnostic repeat with `OCAK_MTP_PROFILE=1` confirmed that the MTP head attached, then allocation of verification state failed with `ERROR_OUT_OF_DEVICE_MEMORY`. Generation continued without speculative verification. The default retest accepted 44 of 54 drafts and recovered the original answer. The changed placement and loss of drafting confound this comparison. It does not isolate the cause of the text difference. The first A process in this block also had a slow 27.77 s load.
+**The 10,240 MiB override reproduced the original allocation failure.** It put 15 expert layers fully in VRAM and 25 in host memory with 122 slots per layer. Both B runs lost drafting and produced the same answer as each other, diverging from both A runs in the methodology paragraph. A diagnostic repeat with `RAPTOR_MTP_PROFILE=1` confirmed that the MTP head attached, then allocation of verification state failed with `ERROR_OUT_OF_DEVICE_MEMORY`. Generation continued without speculative verification. The default retest accepted 44 of 54 drafts and recovered the original answer. The changed placement and loss of drafting confound this comparison. It does not isolate the cause of the text difference. The first A process in this block also had a slow 27.77 s load.
 
 ### Vulkan correctness
 
-The release `ocak-vk` suite had 46 passing, 2 failing and 16 ignored tests. Both failures repeated with identical first mismatches when filtered to `matches_single_bitwise`.
+The release `raptor-vk` suite had 46 passing, 2 failing and 16 ignored tests. Both failures repeated with identical first mismatches when filtered to `matches_single_bitwise`.
 
 | Test | First failing Q4_K case | Batched | Single token |
 | --- | --- | ---: | ---: |
 | `vk_matvec_batch_matches_single_bitwise` | 3 tokens, output 0 | âˆ’57.111862 | âˆ’57.111866 |
 | `vk_row_tiled_matvec_matches_single_bitwise` | 2 tokens, output 6 | âˆ’293.6097 | âˆ’293.60965 |
 
-The normal dispatch test passed with `OCAK_QMV_ROWS=0`. The [dedicated kernel test](../crates/ocak-vk/src/tests.rs#L556) forces row tiling on explicitly. Disabling automatic dispatch only bypasses the affected kernel. The original bitwise assertions are unchanged in the retest.
+The normal dispatch test passed with `RAPTOR_QMV_ROWS=0`. The [dedicated kernel test](../crates/raptor-vk/src/tests.rs#L556) forces row tiling on explicitly. Disabling automatic dispatch only bypasses the affected kernel. The original bitwise assertions are unchanged in the retest.
 
 In a separate code comparison the default generated 69.0 and 73.7 tok/s and the bypass generated 72.7 and 74.6 tok/s. All four answers matched. Prefill varied from 27.0 to 51.9 tok/s, so this sample cannot establish a performance advantage for either path. These runs used the previous runtime defaults.
 
@@ -138,11 +142,11 @@ To reproduce the inputs, use the first 3,100 characters of this build's UTF-8 RE
 $text = [IO.File]::ReadAllText("$PWD/README.md").Replace("`r`n", "`n")
 [IO.File]::WriteAllText("$PWD/target/tq-probe.txt", $text.Substring(0, 3100))
 foreach ($mode in 'q8', 'tq3', 'tq3v2') {
-    $env:OCAK_KV_QUANT = $mode
+    $env:RAPTOR_KV_QUANT = $mode
     target/release/raptor-cli.exe assess $qwen --ctx 16384 --vram 15 --json
     target/release/raptor-cli.exe kv-probe --model $qwen --max-ctx 1024 --prompt-file target/tq-probe.txt --out "target/tq-$mode.bin"
 }
-Remove-Item Env:OCAK_KV_QUANT
+Remove-Item Env:RAPTOR_KV_QUANT
 ```
 
 ### Memory bandwidth
@@ -151,17 +155,17 @@ The CLI hardware test used 256 MiB transfers and reported the best of five. Host
 
 ### Coverage limits
 
-No RTX 40 or 50 series device was available. The CLI reported no match for either selector. As a separate planner check, `assess --ctx 16384 --vram N --json` kept the requested window on both GGUFs at 8, 12, 16, 24 and 32 GiB of simulated free VRAM. Muse estimated 19 and 3 host layers at 8 and 12 GiB respectively, then zero at 16 GiB and above. Qwen4 reported `fits_experts_streamed` throughout. That classification is architecture-based in the [fit estimator](../crates/ocak-engine/src/fit.rs). Only the execution logs establish actual expert placement.
+No RTX 40 or 50 series device was available. The CLI reported no match for either selector. As a separate planner check, `assess --ctx 16384 --vram N --json` kept the requested window on both GGUFs at 8, 12, 16, 24 and 32 GiB of simulated free VRAM. Muse estimated 19 and 3 host layers at 8 and 12 GiB respectively, then zero at 16 GiB and above. Qwen4 reported `fits_experts_streamed` throughout. That classification is architecture-based in the [fit estimator](../crates/raptor-engine/src/fit.rs). Only the execution logs establish actual expert placement.
 
 ## Reproduce the kernel checks
 
 Build with a recent glslangValidator or glslc that supports `GL_KHR_cooperative_matrix`. The build warns and keeps ordinary integer dot products if the extension probe fails. Use a fresh shell with the default 32-value activation scales.
 
 ```powershell
-$env:OCAK_GPU = 'RX 9060 XT'
-cargo test --locked --release -p ocak-vk --lib -- --test-threads=1
-cargo test --locked --release -p ocak-vk --lib vk_coop_prefill_bench -- --ignored --nocapture --test-threads=1
-cargo test --locked --release -p ocak-engine --lib expert_slots_respect_live_budget_after_verification
+$env:RAPTOR_GPU = 'RX 9060 XT'
+cargo test --locked --release -p raptor-vk --lib -- --test-threads=1
+cargo test --locked --release -p raptor-vk --lib vk_coop_prefill_bench -- --ignored --nocapture --test-threads=1
+cargo test --locked --release -p raptor-engine --lib expert_slots_respect_live_budget_after_verification
 ```
 
 The ordinary suite runs the two `matches_single_bitwise` checks. Its cooperative comparison runs when the kernels are available. The explicit benchmark requires a cooperative pipeline. Check for all six formats in the output. Each kernel gets a correctness run followed by two timed groups of five dispatches per variant in ABBA order. Times include activation quantization, command recording, submission and synchronization. The weights and activations are already on the device.
@@ -171,7 +175,7 @@ The ordinary suite runs the two `matches_single_bitwise` checks. Its cooperative
 Use Python 3.10 or newer and the release CLI. In PowerShell, start in the repository root. Set `$qwen` to the first local Qwen4 shard and `$muse` to the local Muse GGUF. Both must be complete downloads. The commands use the Vulkan backend on Windows.
 
 ```powershell
-cargo build --release --locked -p ocak-cli --bin raptor-cli
+cargo build --release --locked -p raptor-app --bin raptor-cli
 python scripts/test_gpu_bench.py
 $gpu = 'RX 9060 XT'
 $run = "target/gpu-qa/$(Get-Date -Format yyyyMMdd-HHmmss)"
@@ -188,11 +192,11 @@ foreach ($n in 1, 2, 3) {
 python scripts/gpu_bench.py --gpu $gpu --model $qwen --out "$run/row-tiles.jsonl" --no-row-tiles --workloads code
 ```
 
-For another machine, choose its actual GPU name from `raptor-cli hw`. Use the same GGUF revisions. Check free memory before applying explicit host budgets. Start with the baseline alone on smaller machines by omitting both `--gtt` and `--no-mtp`. For a kernel correctness check in a fresh PowerShell session, set `$env:OCAK_GPU` to the selected GPU and run `cargo test --locked --release -p ocak-vk --lib -- --test-threads=1`.
+For another machine, choose its actual GPU name from `raptor-cli hw`. Use the same GGUF revisions. Check free memory before applying explicit host budgets. Start with the baseline alone on smaller machines by omitting both `--gtt` and `--no-mtp`. For a kernel correctness check in a fresh PowerShell session, set `$env:RAPTOR_GPU` to the selected GPU and run `cargo test --locked --release -p raptor-vk --lib -- --test-threads=1`.
 
 ## Reading the results
 
-* The benchmark starts a fresh CLI process for each request. It clears inherited `OCAK_*` settings only in the child process. The existing server stays untouched. Avoid concurrent inference and record other desktop activity.
+* The benchmark starts a fresh CLI process for each request. It clears inherited `RAPTOR_*` settings only in the child process. The existing server stays untouched. Avoid concurrent inference and record other desktop activity.
 * Both variants use engine defaults plus any shared settings from `--host-mib` and `--drafts`. B applies the requested `--gtt` budget in MiB, disables MTP and prompt lookup, disables row tiling, or disables cooperative matrices. The order is A, B, B, A per workload. Without a variant it runs A twice. Use `--blocks 3` or more for tuning decisions and run a warm-up separately to populate the driver cache. The reduced-budget check uses `--require-mtp` to reject a missing Qwen4 head, allocation warnings or zero drafted tokens.
 * The code prompt requests a Rust queue tutorial. The audit prompt contains 100 generated production records. Chat templates can change prompt counts across models. The default window is 16,384 tokens. Generation uses temperature zero, seed 42, thinking off and a 96-token cap.
 * JSONL contains a hardware and build header followed by individual measurements. Load time comes from the engine. Prefill and decode rates exclude load. Wall time includes startup, generation and process shutdown. A fresh process can still benefit from OS file and shader caches.

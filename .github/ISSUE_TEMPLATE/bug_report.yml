@@ -45,11 +45,11 @@ body:
     id: command
     attributes:
       label: Command and settings
-      description: The RaptorLLM desktop steps or `raptor-cli` / `raptor-server` command line and any `OCAK_*` environment variables you set.
+      description: The RaptorLLM desktop steps or `raptor-cli` / `raptor-server` command line and any `RAPTOR_*` environment variables you set.
       render: shell
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: The `ocak:` lines printed while loading (placement, KV capacity) and any error or panic message.
+      description: The `raptor:` lines printed while loading (placement, KV capacity) and any error or panic message.
       render: text

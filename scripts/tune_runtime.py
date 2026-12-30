@@ -19,8 +19,8 @@ else:
     import gpu_bench
 
 
-def identity(cli, model, gpu, driver, ctx):
-    hw = subprocess.check_output([cli, "--gpu", gpu, "hw"], timeout=45).decode(
+def identity(cli, model, gpu, driver, ctx, env):
+    hw = subprocess.check_output([cli, "--gpu", gpu, "hw"], timeout=45, env=env).decode(
         errors="replace"
     )
     device = gpu_bench.selected_gpu(hw)
@@ -130,6 +130,8 @@ def options(profile, current):
         return {}
     if trial not in bench_control.TRIALS or trial in ("q8", "mixed"):
         raise ValueError("Unsupported runtime setting")
+    if trial == "vk-sparse-bt4" and (profile.get("objective") != "prefill" or current.get("ctx", 0) < 32768):
+        raise ValueError("Sparse attention requires a long-context prefill profile")
     score = profile.get("scores", {}).get(trial)
     if (
         not isinstance(score, (float, int))
@@ -162,19 +164,24 @@ def main():
         choices=list(bench_control.TRIALS),
         help="Run just the selected eligible trials",
     )
-    p.add_argument(
-        "--run-prompt", help="Use an existing matching profile for CLI generation"
-    )
+    generation = p.add_mutually_exclusive_group()
+    generation.add_argument("--run-prompt", help="Use an existing matching profile for CLI generation")
+    generation.add_argument("--run-prompt-file", type=Path, help="Generate with a matching profile and a prompt file")
     args = p.parse_args()
+    sparse_prefill = args.require_mtp and args.ctx >= 32768 and args.objective == "prefill"
+    if "vk-sparse-bt4" in (args.trials or ()) and not sparse_prefill:
+        p.error("vk-sparse-bt4 requires --require-mtp, a context of at least 32768, and --objective prefill")
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.upper().startswith(("RAPTOR_", "OCAK_"))
+        if not k.upper().startswith(("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX))
     }
-    key = identity(args.cli, args.model, args.gpu, args.driver, args.ctx)
+    key = identity(args.cli, args.model, args.gpu, args.driver, args.ctx, env)
     filename = args.directory / "profile.json"
-    if args.run_prompt is not None:
+    if args.run_prompt is not None or args.run_prompt_file is not None:
         profile = json.loads(filename.read_text(encoding="utf8"))
+        prompt_args = (["--prompt-file", args.run_prompt_file] if args.run_prompt_file is not None
+                       else ["--prompt", args.run_prompt])
         with bench_control.reservation():
             return subprocess.call(
                 [
@@ -188,8 +195,7 @@ def main():
                     "vk",
                     "--max-ctx",
                     str(args.ctx),
-                    "--prompt",
-                    args.run_prompt,
+                    *prompt_args,
                     "--no-think",
                     "--temp",
                     "0",
@@ -218,6 +224,8 @@ def main():
         # Keep experimental kernels out of the default calibration sweep.
         trials += ["vk-verify-q4k", "vk-verify", "vk-dot"]
         trials += ["vk-rank", "vk-rank-depth-1"] if args.require_mtp else ["single-off"]
+        if sparse_prefill:
+            trials += ["vk-sparse-bt4"]
         if any(t not in trials for t in args.trials) or len(set(args.trials)) != len(
             args.trials
         ):
@@ -225,8 +233,8 @@ def main():
         trials = args.trials
     args.directory.mkdir(parents=True, exist_ok=False)
     scores = {}
-    workloads = ["audit", "code"]
     for trial in trials:
+        workloads = ["context32k"] if trial == "vk-sparse-bt4" else ["audit", "code"]
         cmd = [
             sys.executable,
             Path(__file__).with_name("gpu_bench.py"),
@@ -274,7 +282,7 @@ def main():
         scores[trial] = qualify(
             rows, workloads, args.require_mtp, args.ctx, args.objective
         )
-    if identity(args.cli, args.model, args.gpu, args.driver, args.ctx) != key:
+    if identity(args.cli, args.model, args.gpu, args.driver, args.ctx, env) != key:
         raise RuntimeError("Inputs changed during tuning")
     good = {k: v for k, v in scores.items() if v is not None}
     profile = dict(

@@ -7,8 +7,8 @@ Use the [paired release benchmark](GPU-TESTING.md) to compare fresh single reque
 Check the approved GGUF names and byte counts first. Set `$model` to one approved model path, using the first shard for Qwen with both files present. Select an idle adapter and keep other GPU runs stopped.
 
 ```powershell
-cargo build --locked --release -p ocak-cli --example decode_study
-$env:OCAK_GPU = "9060"
+cargo build --locked --release -p raptor-app --example decode_study
+$env:RAPTOR_GPU = "9060"
 python scripts/decode_study.py --exe target/release/examples/decode_study.exe --model $model --ctx 16384 --tokens 96 --long-tokens 256 --out target/study.json
 ```
 
@@ -20,7 +20,7 @@ The runner reserves the GPU across worktrees and clears engine overrides except 
 
 ## Inspect routed expert reuse
 
-Set `OCAK_QWEN4_TRACE` to a fresh file for a separate plain Qwen CLI run of at least 32 decode steps. Clear the override before timing. For a 40-layer model run the following command.
+Set `RAPTOR_QWEN4_TRACE` to a fresh file for a separate plain Qwen CLI run of at least 32 decode steps. Clear the override before timing. For a 40-layer model run the following command.
 
 ```powershell
 python scripts/expert_profile.py target/trace.txt --layers 40 --slots 60 --span 16

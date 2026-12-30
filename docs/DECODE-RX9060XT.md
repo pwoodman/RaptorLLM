@@ -4,7 +4,7 @@
 
 ## Controlled edit results
 
-The task adds a specified docstring to a Python file or renames a function at its definition and call. Both require the full edited file. A already uses short prompt lookup on Muse and native multi-token prediction (MTP) on Qwen. B enables `OCAK_LOOKUP_BLOCK=256` on the same executable. Both variants generate one answer at a time, with a 16,384-token context, temperature zero, seed 42 and thinking off. The limit is 640 output tokens. Both models stopped naturally. Rates exclude prompt processing and startup.
+The task adds a specified docstring to a Python file or renames a function at its definition and call. Both require the full edited file. A already uses short prompt lookup on Muse and native multi-token prediction (MTP) on Qwen. B enables `RAPTOR_LOOKUP_BLOCK=256` on the same executable. Both variants generate one answer at a time, with a 16,384-token context, temperature zero, seed 42 and thinking off. The limit is 640 output tokens. Both models stopped naturally. Rates exclude prompt processing and startup.
 
 | Model | KV | Edit | Output tokens | A tok/s | B tok/s | B / A |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -46,11 +46,11 @@ Qwen moved from 3 to 15 layers fully in VRAM, leaving 25 with host backing. The 
 
 ## How the experiment works
 
-Set `OCAK_LOOKUP_BLOCK=256` before loading either model with Vulkan. The switch is off by default. Supported widths are 64, 128 and 256 rows including the current token. Clearing it restores the previous behavior. Ordinary short lookup on Muse and native MTP on Qwen remain available when a long match is absent.
+Set `RAPTOR_LOOKUP_BLOCK=256` before loading either model with Vulkan. The switch is off by default. Supported widths are 64, 128 and 256 rows including the current token. Clearing it restores the previous behavior. Ordinary short lookup on Muse and native MTP on Qwen remain available when a long match is absent.
 
-* The [lookup code](../crates/ocak-engine/src/lookup.rs) finds a 16-token exact match to the current output suffix in the last 32K tokens of the prompt, excluding a 16-token margin at the end. It requires at least 63 following tokens. Only this request supplies draft text.
-* The [generation loop](../crates/ocak-engine/src/engine/generate.rs) caps proposals to available context and remaining output. The target computes the greedy token for each position. The loop emits only the matching prefix and uses the target's correction at the first mismatch. A miss before half a block pauses long proposals for 32 output tokens. Sampling, images, grammar-constrained requests and logprobs do not use this path.
-* [Muse](../crates/ocak-engine/src/vk_exec/load.rs) allocates wider verification outputs for its non-recurrent Vulkan path without a sliding-window pool. [Qwen](../crates/ocak-engine/src/qwen4_vk.rs) saves one recurrent checkpoint and the convolution history before each long block. When a proposal diverges, it restores the checkpoint and replays the accepted input prefix. This avoids allocating 255 recurrent snapshots. The cost of replay is visible when edits occur in the middle of the file.
+* The [lookup code](../crates/raptor-engine/src/lookup.rs) finds a 16-token exact match to the current output suffix in the last 32K tokens of the prompt, excluding a 16-token margin at the end. It requires at least 63 following tokens. Only this request supplies draft text.
+* The [generation loop](../crates/raptor-engine/src/engine/generate.rs) caps proposals to available context and remaining output. The target computes the greedy token for each position. The loop emits only the matching prefix and uses the target's correction at the first mismatch. A miss before half a block pauses long proposals for 32 output tokens. Sampling, images, grammar-constrained requests and logprobs do not use this path.
+* [Muse](../crates/raptor-engine/src/vk_exec/load.rs) allocates wider verification outputs for its non-recurrent Vulkan path without a sliding-window pool. [Qwen](../crates/raptor-engine/src/qwen4_vk.rs) saves one recurrent checkpoint and the convolution history before each long block. When a proposal diverges, it restores the checkpoint and replays the accepted input prefix. This avoids allocating 255 recurrent snapshots. The cost of replay is visible when edits occur in the middle of the file.
 * The wider logits buffer needs up to roughly 197–240 MiB for these models at 256 rows. This can reduce expert cache capacity. A large block also delays the next streamed chunk, even if the whole response finishes sooner. Keep this opt-in where prompt overlap is likely. The results here cover one request at a time and greedy decoding only.
 
 ## Research behind the choices
@@ -62,10 +62,10 @@ Set `OCAK_LOOKUP_BLOCK=256` before loading either model with Vulkan. The switch 
 
 ## Reproduction
 
-Use a fresh shell on this GPU. Set `$muse` and `$qwen` to the installed Muse file and the first Qwen shard. The [benchmark](../scripts/gpu_bench.py) clears inherited OCAK variables in its children, runs the CLI serially, and records the CLI hash, generated tokens, placement, accepted drafts and full output digest. A missing long block in an edit comparison, wrong edit, differing answer or mismatched token count fails the benchmark. The Q8 MoE control uses an 8,192 MiB host budget in **both** arms. Only compare A and B within each row.
+Use a fresh shell on this GPU. Set `$muse` and `$qwen` to the installed Muse file and the first Qwen shard. The [benchmark](../scripts/gpu_bench.py) clears inherited RAPTOR variables in its children, runs the CLI serially, and records the CLI hash, generated tokens, placement, accepted drafts and full output digest. A missing long block in an edit comparison, wrong edit, differing answer or mismatched token count fails the benchmark. The Q8 MoE control uses an 8,192 MiB host budget in **both** arms. Only compare A and B within each row.
 
 ```powershell
-cargo build --locked --release -p ocak-cli --bin raptor-cli
+cargo build --locked --release -p raptor-app --bin raptor-cli
 python scripts/test_gpu_bench.py
 $run = "target/decode-$(Get-Date -Format yyyyMMdd-HHmmss)"
 $gpu = "RX 9060 XT"
@@ -85,9 +85,9 @@ Use `--blocks 3` or more for tuning. The default in this study is one ABBA seque
 The release engine suite passed 105 tests with 36 ignored. The Python harness passed five tests. A separate real-GGUF test on the 256-row Qwen verifier compared a partial acceptance followed by a different token against a clean evaluation of the retained prefix. Keeping 1, 128 or 255 rows produced zero maximum absolute difference on the reference top 16 logits in each case. This checks the checkpoint and replay path. Finite precision across batch shapes can still change close greedy decisions. Matching answers here cannot certify all prompts or sampling settings.
 
 ```powershell
-cargo test --release --locked -p ocak-engine --lib -- --test-threads=1
-$env:OCAK_QWEN4_TEST_MODEL = $qwen
-$env:OCAK_QWEN4_GTT_EXPERTS_MB = "10240"
-$env:OCAK_LOOKUP_BLOCK = "256"
-cargo test --release --locked -p ocak-engine --lib block_rejection_restores_prefix -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p raptor-engine --lib -- --test-threads=1
+$env:RAPTOR_QWEN4_TEST_MODEL = $qwen
+$env:RAPTOR_QWEN4_GTT_EXPERTS_MB = "10240"
+$env:RAPTOR_LOOKUP_BLOCK = "256"
+cargo test --release --locked -p raptor-engine --lib block_rejection_restores_prefix -- --ignored --nocapture --test-threads=1
 ```
