@@ -222,6 +222,7 @@ struct Desktop {
     smoke_model: Option<String>,
     smoke_step: u8,
     smoke_result: Value,
+    smoke_prefill_stop: Option<(Instant, raptor_engine::RequestControl, String)>,
 }
 
 enum DispatchOrigin {
@@ -515,6 +516,7 @@ impl Desktop {
             smoke_model,
             smoke_step: 0,
             smoke_result: json!({}),
+            smoke_prefill_stop: None,
         };
         app.get(Job::History, "chats");
         app
@@ -533,7 +535,10 @@ impl Desktop {
         let (client, send, ctx) = (self.client.clone(), self.send.clone(), self.ctx.clone());
         let generation = self.generation;
         let control = if job == Job::Chat {
-            let control = raptor_engine::RequestControl::default();
+            let mut control = raptor_engine::RequestControl::default();
+            if self.report.is_some() && self.smoke_step == 3 {
+                control = control.observe_prefill();
+            }
             self.chat_control = Some(control.clone());
             self.chat_stopping = false;
             Some(control)
@@ -736,19 +741,31 @@ impl Desktop {
             .request_repaint_after(self.next_poll.saturating_duration_since(Instant::now()));
     }
 
+    fn stop_generation(&mut self) {
+        if let Some(control) = &self.chat_control {
+            control.cancel();
+            self.chat_stopping = true;
+        }
+    }
+
     // Run the ordinary UI actions in order, including generation and the unload check.
     fn smoke(&mut self) {
         if self.report.is_none() {
             return;
         }
         self.ctx.request_repaint_after(Duration::from_millis(100));
+        if self.smoke_result["stop_ack_ms"].is_null() && (self.chat_stopping || self.chat.stats == "Stopped") {
+            if let Some((clicked, _, _)) = &self.smoke_prefill_stop {
+                self.smoke_result["stop_ack_ms"] = json!(clicked.elapsed().as_secs_f64() * 1000.);
+            }
+        }
         let id = self.smoke_model.clone().unwrap_or_default();
         let active = &self.status["active"];
         if self.error.is_empty() {
             match self.smoke_step {
                 0 if !self.status.is_null() && !self.queue.is_null() => {
                     if id.is_empty() {
-                        self.smoke_step = 5;
+                        self.smoke_step = 9;
                     } else if list(&self.status["models"]).iter().any(|m| m["id"] == id) {
                         self.selected = id.clone();
                         self.post(Job::Update, &format!("models/{}/load", escape(&id)), json!({}));
@@ -759,6 +776,8 @@ impl Desktop {
                 }
                 1 if !self.busy(Job::Update) && active["id"] == id => {
                     self.smoke_result["backend"] = active["backend"].clone();
+                    self.smoke_result["model"] = active["id"].clone();
+                    self.smoke_result["gpu_devices"] = self.status["gpu_devices"].clone();
                     self.chat.input = "Reply with just the word hello.".into();
                     let settings = self.chat.generation(&id);
                     settings.limit = Some(96);
@@ -768,17 +787,74 @@ impl Desktop {
                 }
                 2 if self.can_switch_chat() => {
                     self.smoke_result["reply"] = json!(self.chat.answer());
-                    self.post(Job::Update, &format!("models/{}/sleep", escape(&id)), json!({}));
+                    self.chat.input = format!(
+                        "{}\nIgnore the records. Reply with just the word COBALT.",
+                        "Record data for the cancellation check.\n".repeat(1100)
+                    );
                     self.smoke_step = 3;
+                    self.submit();
                 }
-                3 if !self.busy(Job::Update) && active.is_null() => {
+                3 => {
+                    if let Some(control) = self.chat_control.clone().filter(|control| {
+                        control
+                            .prefill_timing()
+                            .is_some_and(|timing| timing.started.is_some() && timing.drained.is_none())
+                    }) {
+                        let clicked = Instant::now();
+                        self.stop_generation();
+                        self.ctx.request_repaint();
+                        self.smoke_prefill_stop = Some((clicked, control, self.chat.id().to_owned()));
+                        self.smoke_step = 4;
+                    } else if self.can_switch_chat() {
+                        self.error = "Long request finished before Stop was exercised during prefill".into();
+                    }
+                }
+                4 if self.can_switch_chat() => {
+                    let (clicked, control, chat_id) = self.smoke_prefill_stop.take().expect("prefill Stop requested");
+                    let timing = control.prefill_timing().expect("watched prefill");
+                    let drained = timing.drained.filter(|&end| {
+                        end >= clicked
+                            && timing.started.is_some_and(|start| start <= clicked)
+                            && self.chat.stats == "Stopped"
+                            && self.chat.input.contains("Reply with just the word COBALT")
+                            && chat_id == self.chat.id()
+                    });
+                    if let Some(drained) = drained {
+                        self.smoke_result["prefill_drain_ms"] = json!(drained.duration_since(clicked).as_secs_f64() * 1000.);
+                        self.smoke_result["retry_ready_ms"] = json!(clicked.elapsed().as_secs_f64() * 1000.);
+                        self.submit();
+                        self.smoke_step = 5;
+                    } else {
+                        self.error = "Stop did not interrupt prefill and restore the draft in the same chat".into();
+                    }
+                }
+                5 if self.can_switch_chat() => {
+                    self.smoke_result["retry_reply"] = json!(self.chat.answer());
+                    self.smoke_result["retry_usage"] = json!(self.chat.last_usage());
+                    self.chat.input = "Write a long numbered list about gardening with at least 80 items.".into();
+                    self.submit();
+                    self.smoke_step = 6;
+                }
+                6 if self.busy(Job::Chat) && !self.chat.answer().is_empty() => {
+                    self.stop_generation();
+                    self.smoke_step = 7;
+                }
+                6 if self.can_switch_chat() => {
+                    self.error = "Long request finished before Stop was exercised during decode".into();
+                }
+                7 if self.can_switch_chat() => {
+                    self.smoke_result["stopped_decode"] = json!(self.chat.stats == "Stopped" && self.chat.has_partial_answer());
+                    self.post(Job::Update, &format!("models/{}/sleep", escape(&id)), json!({}));
+                    self.smoke_step = 8;
+                }
+                8 if !self.busy(Job::Update) && active.is_null() => {
                     self.smoke_result["unloaded"] = json!(true);
-                    self.smoke_step = 5;
+                    self.smoke_step = 9;
                 }
                 _ => {}
             }
         }
-        if self.smoke_step == 5 || !self.error.is_empty() {
+        if self.smoke_step == 9 || !self.error.is_empty() {
             self.smoke_result["error"] = json!(self.error);
             self.smoke_result["version"] = json!(raptor_engine::release_version());
             if let Some(p) = self.report.take() {

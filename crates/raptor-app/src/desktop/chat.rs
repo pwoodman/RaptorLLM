@@ -466,6 +466,14 @@ impl Chat {
         output
     }
 
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn last_usage(&self) -> Option<&Value> {
+        self.messages.last()?.get("usage")
+    }
+
     pub fn answer(&self) -> &str {
         self.messages.last().map(text).unwrap_or_default()
     }
@@ -1143,10 +1151,7 @@ impl Desktop {
                             .on_disabled_hover_text("Cancellation has already been requested.")
                             .clicked()
                         {
-                            if let Some(control) = &self.chat_control {
-                                control.cancel();
-                                self.chat_stopping = true;
-                            }
+                            self.stop_generation();
                         }
                         let can_queue = self.workflow_dispatch.is_none() && !self.selected.is_empty() && !self.chat.input.trim().is_empty();
                         let queue_reason = if self.workflow_dispatch.is_some() {

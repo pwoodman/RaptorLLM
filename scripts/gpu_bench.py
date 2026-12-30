@@ -368,6 +368,8 @@ def main():
                         help="Require this output speed gain in every adjacent AB and BA pair")
     parser.add_argument("--require-double", action="store_true",
                         help="Fail unless every adjacent AB or BA pair doubles both fresh input and output")
+    parser.add_argument("--require-recovery", action="store_true",
+                        help="Require at least 95%% of baseline fresh input and output speed in every AB and BA pair")
     args = parser.parse_args()
     if args.repeat_reason is not None and (not args.history or not args.repeat_reason):
         parser.error("A nonempty --repeat-reason requires --history")
@@ -381,13 +383,16 @@ def main():
         parser.error("Explicit host budgets disable automatic placement")
     if args.trial == "depth-yield" and args.plain:
         parser.error("Depth selection requires drafting")
+    if args.require_recovery and (not args.candidate_cli or not args.measure or args.idle_timeout is None):
+        parser.error("--require-recovery needs --candidate-cli, --measure and --idle-timeout")
     fixed = (args.trial or "").startswith("fixed-")
     if fixed:
         if args.drafts not in (None, 3) or not args.require_mtp:
             parser.error("Fixed-depth comparisons require --require-mtp and reserve three drafts")
         args.drafts = 3
         args.step_trace = True
-    if (args.step_trace or args.trial in control.EXPERIMENTS) and (args.require_double or args.min_decode_gain is not None):
+    if (args.step_trace or args.trial in control.EXPERIMENTS) and (
+            args.require_double or args.require_recovery or args.min_decode_gain is not None):
         parser.error("Run performance gates without step instrumentation")
     if args.step_trace and args.trial == "step-trace":
         parser.error("Use --trial step-trace alone for the overhead comparison")
@@ -402,7 +407,7 @@ def main():
     gain = args.min_decode_gain
     if gain is not None and (not math.isfinite(gain) or gain < 0):
         parser.error("--min-decode-gain requires a finite, nonnegative percentage")
-    if args.kernel_profile and (args.require_double or gain is not None):
+    if args.kernel_profile and (args.require_double or args.require_recovery or gain is not None):
         parser.error("Serialized kernel profiling cannot be used for throughput targets")
     if args.idle_timeout is not None and args.idle_timeout < 0:
         parser.error("Idle timeout must be non-negative")
@@ -491,6 +496,8 @@ def main():
         metadata["driver"] = args.driver
     if gain is not None:
         metadata["min_decode_gain_percent"] = gain
+    if args.require_recovery:
+        metadata["recovery_min_baseline_fraction"] = 0.95
     if args.require_double and not paired:
         parser.error("--require-double needs a candidate binary or B settings")
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -593,7 +600,7 @@ def main():
                     raise ValueError("GTT test requires Qwen4 placement diagnostics")
                 if row["prefill"] <= 0 or row["decode"] <= 0:
                     raise ValueError("Expected positive throughput in both phases")
-                if (args.require_double or gain is not None) and row["output_tokens"] != args.tokens:
+                if (args.require_double or args.require_recovery or gain is not None) and row["output_tokens"] != args.tokens:
                     raise ValueError("Decode target requires a complete timed generation")
                 if args.plain and (row["accepted"] or row["drafted"] or "MTP head attached" in log
                                    or "[raptor-drive] pack=" in log or "[raptor-drive] accepted=" in log):
@@ -650,7 +657,7 @@ def main():
             if paired:
                 for metric in ("prefill", "decode"):
                     print(workload, metric, "paired", control.paired(rows, metric))
-            if args.require_double or gain is not None:
+            if args.require_double or args.require_recovery or gain is not None:
                 for i in range(0, len(rows), 2):
                     a, b = sorted(rows[i:i + 2], key=lambda row: row["variant"])
                     if gain is not None:
@@ -659,10 +666,12 @@ def main():
                             print(f"{workload} pair {i // 2 + 1} decode below +{gain:g}% "
                                   f"({before} -> {after} tok/s)", file=sys.stderr)
                             failures.append(f"{workload} pair {i // 2 + 1} decode below +{gain:g}%")
-                    if not args.require_double:
-                        continue
                     for metric in ("prefill", "decode"):
-                        if a[metric] <= 0 or b[metric] < 2 * a[metric]:
+                        if args.require_recovery and b[metric] < 0.95 * a[metric]:
+                            print(f"{workload} pair {i // 2 + 1} {metric} below 95% of baseline "
+                                  f"({a[metric]} -> {b[metric]} tok/s)", file=sys.stderr)
+                            failures.append(f"{workload} pair {i // 2 + 1} {metric} below recovery gate")
+                        if args.require_double and b[metric] < 2 * a[metric]:
                             print(f"{workload} pair {i // 2 + 1} {metric} below 2x "
                                   f"({a[metric]} -> {b[metric]} tok/s)", file=sys.stderr)
                             failures.append(f"{workload} pair {i // 2 + 1} {metric} below 2x")

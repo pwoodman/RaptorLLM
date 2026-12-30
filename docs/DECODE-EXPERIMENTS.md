@@ -2,6 +2,38 @@
 
 Check this log before repeating a trial. For each new result record the date, code or binary identity, control, changed variable, workload, output checks, timing, decision and reason to retry. Keep raw traces local.
 
+## Prefill recovery gate
+
+The Windows RX 9060 XT release comparison used v1.6.0 (`aff375e`) and the 2.0 candidate (`9ad61de`), with the approved GGUFs at 16,384 context and 96 generated tokens. Qwen audit fell from 1,729 to 303 input tok/s with expert placement held at 25 VRAM / 15 host-visible / 0 CPU layers. In separate serialized dispatch profiles the attention-prefill count rose from 10 to 300. Muse audit fell from 533 to 457 input tok/s. Decode medians stayed within 5% in all four model/workload combinations.
+
+Qwen code matched. Qwen audit and both Muse workloads differed. Muse audit also differed with drafting disabled on both versions. The previous Qwen drafting toggle changed placement and verifier memory, so it cannot isolate MTP. The first divergent token and its cause are still open. Compare the recovered build against both binaries. For persistent differences, test matched placement and verifier reservations, then compare top logits and routing on the same fixed input and continuation. Keep those diagnostic runs separate from throughput measurements.
+
+The recovery candidate gives Qwen4 with GPU-executed experts and dense Vulkan their ordinary prefill batch sizes and checks request control between their bounded submissions. The fallback still slices at up to 64 tokens, including Qwen4 requests that use CPU expert layers. A synthetic Kaggle Tesla T4 check used 1,937 generated rows and 16 toy layers. It used 124 groups at 64 rows versus 16 at 512 rows and produced an exact same-tile retry after interruption at three group boundaries. Cross-tile outputs matched the experiment's numerical tolerance. This check used PyTorch on CUDA. Packaged Vulkan performance and Radeon Stop latency remain open.
+
+Run the benchmark once for each approved model with distinct output files and a shared local history. Use the v1.6.0 CLI for `$baseline`, the recovered package CLI for `$candidate` and the isolated first model file for `$model`. Add `--require-mtp` for Qwen.
+
+```powershell
+python -B scripts/gpu_bench.py --cli $baseline --candidate-cli $candidate --model $model `
+  --gpu "AMD Radeon RX 9060 XT" --workloads audit code --ctx 16384 --tokens 96 `
+  --measure --idle-timeout 300 --require-recovery --history $history --out $result
+```
+
+`--require-recovery` requires at least 95% of baseline fresh input and output tok/s in each adjacent AB and BA pair. Existing output-agreement checks still apply. Use the [package acceptance run](DESKTOP.md#windows-radeon-package-acceptance) to assess Stop and same-chat retry. Use `--require-double` in a separate comparison for the product's 2× claim. Advance to the line-number-aware lookup trial and long-context profiling once there is a measured recovery baseline.
+
+Add `--compare-plain-to $stablePackage` to the Windows acceptance runner to compare greedy log probabilities from the v1.6.0 and candidate packaged servers with drafting disabled. The logs keep each response's prompt length, placement, first divergent token bytes and top-two margins after a shared generated prefix. These are separate diagnostic requests. A changed top rank describes the divergence at that position. The log alone cannot identify which operation changed the logits.
+
+### Synthetic numbered tool lookup
+
+On 30 December 2026, a Kaggle Tesla T4 test used 744 generated token IDs per fixture, six-token suffix matching and up to 16 speculative tokens. The control searched source rows with their display numbers. The trial removed the display numbers from the proposal source. A synthetic GPU target verified each prefix and emitted its own correction on rejection. All output token IDs matched the fixed target in both cases.
+
+| Fixture | Numbered target calls | Normalized target calls | Numbered accepted / proposed | Normalized accepted / proposed |
+| --- | ---: | ---: | ---: | ---: |
+| Copy | 392 | 50 | 353 / 858 | 695 / 695 |
+| Two edits | 394 | 63 | 351 / 858 | 682 / 712 |
+| Fresh tokens | 744 | 744 | 0 / 0 | 0 / 0 |
+
+Carry the proposal-source change forward as a candidate for a real-model trial after prefill recovery. The test counts calls in a toy verifier. RaptorLLM task latency, the overhead of source extraction and greedy output agreement on both approved models still need measurement.
+
 ## 28 December 2026
 
 The baseline was v1.3.0 (`66b9c7b`). The default now uses the faster prompt search and enables single-token recycling on eligible misses. The target still verifies every proposed token. Native MTP, target expert routing, KV precision and Vulkan dispatch thresholds are unchanged.

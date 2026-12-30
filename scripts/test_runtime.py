@@ -34,6 +34,29 @@ def comparison():
     ]
 
 
+class GreedyDiagnostics(unittest.TestCase):
+    def test_compare_reports_the_first_rank_change_after_a_shared_prefix(self):
+        def step(token, alternative):
+            best = dict(bytes=[token], logprob=-0.6)
+            other = dict(bytes=[alternative], logprob=-0.8)
+            return best | {"top_logprobs": [best, other]}
+
+        def response(tokens, prompt=100):
+            return dict(usage={"prompt_tokens": prompt},
+                        choices=[dict(logprobs={"content": tokens}, finish_reason="length")])
+
+        prefix = step(7, 8)
+        control = response([prefix, step(9, 10)])
+        candidate = response([prefix, step(10, 9)])
+        diff = verify.compare_logprobs(control, candidate)
+        self.assertEqual(diff["classification"], "top_rank_changed")
+        self.assertEqual(diff["first_token"], 2)
+        self.assertAlmostEqual(diff["top_two_logprob_margin"][0], 0.2)
+        self.assertEqual(verify.compare_logprobs(control, control)["classification"], "identical_greedy_token_bytes")
+        self.assertEqual(verify.compare_logprobs(control, response([prefix]))["classification"], "completion_length_changed")
+        self.assertEqual(verify.compare_logprobs(control, response([prefix], 101))["classification"], "prompt_token_count_changed")
+
+
 class Calibration(unittest.TestCase):
     def test_calibration_skips_experimental_kernels_unless_requested(self):
         for mode in ([], ["--require-mtp"]):

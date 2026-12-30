@@ -4017,6 +4017,7 @@ impl Qwen4VkExec {
                     rec = ctx.try_begin().map_err(be)?;
                     rec.set_defer_barriers(defer_barriers());
                 }
+                check_request_control(self.request_control.as_ref(), multi)?;
             }
             if pending_cpu {
                 rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
@@ -4071,6 +4072,7 @@ impl Qwen4VkExec {
                     let pre = if host.get(host_k) == Some(&il) {
                         // The part from here waits for this layer's copy and, once done, frees its set.
                         rec.split().map_err(be)?;
+                        check_request_control(self.request_control.as_ref(), multi)?;
                         rec.set_submit_sync(cvals[host_k], base + host_k as u64 + 1);
                         Some(stage_sets[host_k % 2].expect("staging set"))
                     } else {
@@ -4098,6 +4100,7 @@ impl Qwen4VkExec {
                     }
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
+                            check_request_control(self.request_control.as_ref(), multi)?;
                             cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
                         }
                         host_k += 1;
@@ -4111,7 +4114,9 @@ impl Qwen4VkExec {
                         (&self.b.router, 0, bytemuck::cast_slice_mut(&mut router)),
                     ])
                     .map_err(be)?;
+                    check_request_control(self.request_control.as_ref(), multi)?;
                     let moe = self.cpu.ffn_routed_batch(il, &ffn_in, &router, tokens.len());
+                    check_request_control(self.request_control.as_ref(), multi)?;
                     ctx.upload(&self.b.moe_up, 0, bytemuck::cast_slice(&moe)).map_err(be)?;
                     rec = ctx.try_begin().map_err(be)?;
                     rec.set_defer_barriers(defer_barriers());
@@ -4123,6 +4128,7 @@ impl Qwen4VkExec {
             rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);
             rec.barrier();
         }
+        check_request_control(self.request_control.as_ref(), multi)?;
         let hw = (st * nn) as usize; // floats of one 4-stream residual row
         if multi {
             // Multi-slot step: head and logits for every row.
@@ -4287,6 +4293,11 @@ impl Qwen4VkExec {
 impl Executor for Qwen4VkExec {
     fn set_request_control(&mut self, control: Option<crate::engine::RequestControl>) {
         self.request_control = control;
+    }
+
+    fn has_interruptible_prefill(&self) -> bool {
+        // CPU-routed experts process a whole tile without an internal cancellation point.
+        self.layers.iter().all(|layer| layer.exp.is_some())
     }
 
     fn take_layer_loads(&mut self) -> Vec<crate::engine::profile::LayerLoad> {
@@ -4609,7 +4620,9 @@ impl Executor for Qwen4VkExec {
             let end = (at + self.pb).min(tokens.len());
             let last = end == tokens.len();
             self.want_h = last && out.hidden && out.logits;
-            r = self.run(&tokens[at..end], pos0 + at, last && out.logits);
+            r = self
+                .run(&tokens[at..end], pos0 + at, last && out.logits)
+                .and_then(|()| check_request_control(self.request_control.as_ref(), false));
             self.want_h = false;
             if r.is_err() {
                 break;
@@ -4781,7 +4794,9 @@ impl Executor for Qwen4VkExec {
             let last = end == total;
             self.collect_from = (end > from).then(|| from.max(at) - at);
             self.want_h = last;
-            r = self.run(&tokens[at..end], pos0 + at, last);
+            r = self
+                .run(&tokens[at..end], pos0 + at, last)
+                .and_then(|()| check_request_control(self.request_control.as_ref(), false));
             let f = self.collect_from.take();
             self.want_h = false;
             if r.is_err() {

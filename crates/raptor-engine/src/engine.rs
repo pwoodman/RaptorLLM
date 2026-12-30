@@ -286,6 +286,14 @@ pub struct ThinkingCfg {
 pub struct RequestControl {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     deadline: Option<Instant>,
+    prefill_timing: Option<Arc<std::sync::Mutex<PrefillTiming>>>,
+}
+
+/// Executor boundary timestamps for an opted-in solo text prefill.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrefillTiming {
+    pub started: Option<Instant>,
+    pub drained: Option<Instant>,
 }
 
 impl RequestControl {
@@ -293,6 +301,30 @@ impl RequestControl {
         Self {
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline,
+            prefill_timing: None,
+        }
+    }
+
+    pub fn observe_prefill(mut self) -> Self {
+        self.prefill_timing = Some(Arc::default());
+        self
+    }
+
+    pub fn prefill_timing(&self) -> Option<PrefillTiming> {
+        self.prefill_timing.as_ref().map(|timing| *timing.lock().unwrap())
+    }
+
+    fn set_prefill_boundary(&self, started: bool) {
+        if let Some(timing) = &self.prefill_timing {
+            let mut timing = timing.lock().unwrap();
+            if started {
+                *timing = PrefillTiming {
+                    started: Some(Instant::now()),
+                    drained: None,
+                };
+            } else {
+                timing.drained = Some(Instant::now());
+            }
         }
     }
 

@@ -153,4 +153,20 @@ The packager checks executable architecture and writes a versioned setup and ZIP
 
 Run `python ci/smoke_windows.py` in an interactive Windows session after packaging, retaining the two `RAPTOR_WINDOWS_*` settings above. It checks the architecture and direct and delayed Visual C++ runtime DLL imports of the standalone installer and packaged executables, then checks the ZIP, the installed copy, CLI hardware output, native startup, API health, chat retention, rollback and the absence of HTML routes. Hosted Windows CI skips only window creation when OpenGL is unavailable. Also check both architectures on clean Windows installations without the Visual C++ Redistributable; a PE import check does not prove all runtime dependencies are present. Linux CI opens each extracted application in Xvfb. Also verify actual desktop launch, the file picker, generation, cancellation and unload on target hardware. A cross-build cannot establish hardware support.
 
-For real inference checks use only the weights, file sizes and isolation rules in [AGENTS.md](../AGENTS.md). In a disposable folder with a single approved model, run `RaptorLLM --models-dir PATH --smoke-model EXACT_CATALOG_ID --smoke-report REPORT_PATH`. The window requests a short answer, records the backend and response, unloads and exits. Check the report for an empty error, a nonempty answer and successful unload. Test the same file through the packaged CLI. Do not benchmark while another GPU workload is active.
+### Windows Radeon package acceptance
+
+Run the packaged inference checks in an interactive Windows session on the intended GPU. Use the exact model files and isolation rules in [AGENTS.md](../AGENTS.md). Point at the extracted portable package containing `version.txt` and the three executables. Supply the exact Vulkan GPU name from `raptor-cli hw`. The optional model directory overrides point at existing files. Temporary hard links require the staging directory to share the model volume.
+
+```powershell
+python -B scripts/validate_windows.py --folder $portable --gpu "AMD Radeon RX 9060 XT" `
+  --out $evidence --muse-dir $museDirectory --qwen-dir $qwenDirectory --staging-dir $scratch `
+  --opencode $installedOpenCode --max-ctx 16384 --contexts 4096 16384 --clients 1 2 4 --switch
+```
+
+The runner checks both models serially through CLI, the native window, the headless API and the actual OpenCode client. OpenCode has a disposable profile and fixture directory with permission to read `fixture.txt`. The test verifies a completed Read call and the subsequent answer. Direct API tests separately check strict JSON schema, streamed tool arguments and a tool-result round trip. Run against an idle GPU.
+
+Add `--coding-edits` to time a real OpenCode Read and file edit in a disposable project. The fixture permits writes only to the one test file. The runner requires byte-exact changes before executing the fixture with known arguments and records client wall time and reported output tokens per millisecond.
+
+The native window report times the first frame that acknowledges Stop, the return of the interrupted prefill call after submitted GPU work drains, and the point when the same chat can resubmit its restored prompt. The prefill boundary includes any executor cleanup before returning. The report also verifies no cached prompt tokens on retry, partial text retention on Stop during decode, and unload.
+
+Add `--soak-hours 4` to extend the short Muse → Qwen → Muse switch test into a Windows soak. The same server process cycles through protected long retrieval, streaming disconnect and a follow-up, then unloads. The runner records private bytes and per-process dedicated and shared GPU memory against the short switch baseline. Set `--post-unload-budget-mib` to change the allowed growth per counter from its default 512 MiB. Keep the JSONL, command output and reports outside Git.

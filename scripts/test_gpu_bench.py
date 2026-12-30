@@ -391,6 +391,30 @@ class BenchTest(unittest.TestCase):
                         with self.assertRaises(SystemExit if label == "profiling" else ValueError):
                             bench.main()
 
+    def test_recovery_requires_both_phases_in_each_order(self):
+        measured = '\n[runtime-measure] {"dropped":0}'
+        sensors = {"cpu": 3, "gpu": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (prefill, decode, result) in enumerate([(48, 69.5, 0), (47.8, 90, 1), (70, 69.4, 1)]):
+                args = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__,
+                        "--gpu", "RTX 5070", "--require-recovery", "--measure", "--idle-timeout", "5",
+                        "--workloads", "code", "--out", str(Path(tmp) / f"{index}.jsonl")]
+                pair_order = iter(range(4))
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[-1] == "hw":
+                        return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                    rates = [(50.4, 73.1), (70, 90), (prefill, decode), (50.4, 73.1)]
+                    before, after = rates[next(pair_order)]
+                    log = LOG.replace("50.4", str(before)).replace("73.1", str(after)) + measured
+                    return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+                with (patch.object(sys, "argv", args), patch.object(subprocess, "run", fake_run),
+                      patch.object(bench.control, "idle", return_value=sensors),
+                      patch.object(bench.control, "sample", return_value=sensors),
+                      patch("sys.stdout"), patch("sys.stderr")):
+                    self.assertEqual(bench.main(), result)
+
     def test_lookup_checks_activation_and_answer(self):
         match = "[mtp-profile] block accepted=120/127\n"
         answer = bench.HEADER + "\n\n" + bench.EDIT_SOURCE

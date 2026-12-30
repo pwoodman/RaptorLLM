@@ -1209,6 +1209,7 @@ impl VkExec {
             cache_slot_ids,
             cache_misses,
             prefill_chunk,
+            request_control: None,
             pacer: crate::submit_pace::SubmitPacer::for_device(LAYERS_PER_SUBMIT, ctx.is_amd_apu()),
             prefill_max: pb,
             hidden_tail: None,

@@ -83,6 +83,11 @@ pub trait Executor: Send {
     fn name(&self) -> String;
     /// Control belongs only to an exclusive request, never to a shared multi-slot step.
     fn set_request_control(&mut self, _control: Option<crate::engine::RequestControl>) {}
+    /// Text prefill, including hidden-row collection, checks request control between
+    /// bounded submissions and drains submitted work before returning an error.
+    fn has_interruptible_prefill(&self) -> bool {
+        false
+    }
     fn take_layer_loads(&mut self) -> Vec<crate::engine::profile::LayerLoad> {
         Vec::new()
     }

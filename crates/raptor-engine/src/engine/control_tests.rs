@@ -301,12 +301,22 @@ fn check_next_request(engine: &mut NativeEngine, path: &std::path::Path, prompt:
 struct LongPrefillExecutor {
     inner: Box<dyn Executor>,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    interruptible: bool,
+    control: Option<RequestControl>,
     gate: Option<(mpsc::Sender<(usize, usize)>, mpsc::Receiver<()>)>,
 }
 
 impl Executor for LongPrefillExecutor {
     fn name(&self) -> String {
         "observed synthetic CPU executor".into()
+    }
+
+    fn set_request_control(&mut self, control: Option<RequestControl>) {
+        self.control = control;
+    }
+
+    fn has_interruptible_prefill(&self) -> bool {
+        self.interruptible
     }
 
     fn forward(&mut self, token: u32, pos: usize, pages: &[u32], out: Out) -> Result<(), EngineError> {
@@ -316,12 +326,25 @@ impl Executor for LongPrefillExecutor {
 
     fn forward_batch(&mut self, tokens: &[u32], pos: usize, pages: &[u32], out: Out) -> Result<(), EngineError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.forward_batch(tokens, pos, pages, out)?;
         if let Some((reached, resume)) = self.gate.take() {
+            let evaluated = tokens.len().min(64);
+            self.inner.forward_batch(
+                &tokens[..evaluated],
+                pos,
+                pages,
+                Out {
+                    logits: false,
+                    hidden: false,
+                },
+            )?;
             reached.send((pos, tokens.len())).unwrap();
             resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            if self.interruptible {
+                self.control.as_ref().unwrap().check()?;
+            }
+            return Ok(());
         }
-        Ok(())
+        self.inner.forward_batch(tokens, pos, pages, out)
     }
 
     fn logits(&self) -> &[f32] {
@@ -337,6 +360,15 @@ impl Executor for LongPrefillExecutor {
 
 #[test]
 fn cancelled_16k_cpu_prefill_stops_and_leaves_no_further_work() {
+    cancel_long_prefill(false);
+}
+
+#[test]
+fn interruptible_executor_keeps_whole_prefill_and_discards_partial_state() {
+    cancel_long_prefill(true);
+}
+
+fn cancel_long_prefill(interruptible: bool) {
     const PROMPT_LEN: usize = 16_384;
     const CONTEXT: usize = PROMPT_LEN + 128;
     let path = fixture_with_context(CONTEXT);
@@ -364,6 +396,8 @@ fn cancelled_16k_cpu_prefill_stops_and_leaves_no_further_work() {
     engine.exec = Box::new(LongPrefillExecutor {
         inner,
         calls: calls.clone(),
+        interruptible,
+        control: None,
         gate: Some((reached_tx, resume_rx)),
     });
     let control = req.control.clone();
@@ -372,9 +406,13 @@ fn cancelled_16k_cpu_prefill_stops_and_leaves_no_further_work() {
         let result = run(&mut engine, &req, &prompt);
         let _ = done_tx.send((engine, result));
     });
-    let (pos, evaluated) = reached_rx.recv_timeout(Duration::from_secs(30)).expect("prefill did not start");
+    let (pos, scheduled) = reached_rx.recv_timeout(Duration::from_secs(30)).expect("prefill did not start");
     assert_eq!(pos, 0);
-    assert!(evaluated > 0 && evaluated < PROMPT_LEN);
+    if interruptible {
+        assert_eq!(scheduled, PROMPT_LEN);
+    } else {
+        assert!((1..=64).contains(&scheduled));
+    }
     let at_cancel = calls.load(std::sync::atomic::Ordering::SeqCst);
     let started = std::time::Instant::now();
     control.cancel();

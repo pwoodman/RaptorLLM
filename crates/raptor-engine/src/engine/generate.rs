@@ -553,18 +553,20 @@ impl NativeEngine {
                 bounds.dedup();
             }
             bounds.push(prompt_len);
-            let chunk = self.exec.prefill_chunk_tokens().clamp(1, 64);
-            let mut bounded = Vec::new();
-            let mut start = cache_n;
-            for end in bounds {
-                while end.saturating_sub(start) > chunk {
-                    start += chunk;
-                    bounded.push(start);
+            if !self.exec.has_interruptible_prefill() {
+                let chunk = self.exec.prefill_chunk_tokens().clamp(1, 64);
+                let mut bounded = Vec::new();
+                let mut start = cache_n;
+                for end in bounds {
+                    while end.saturating_sub(start) > chunk {
+                        start += chunk;
+                        bounded.push(start);
+                    }
+                    bounded.push(end);
+                    start = end;
                 }
-                bounded.push(end);
-                start = end;
+                bounds = bounded;
             }
-            let bounds = bounded;
             for &seg_end in &bounds {
                 if let Err(e) = req.control.check() {
                     self.pager.release(&pages);
@@ -572,6 +574,7 @@ impl NativeEngine {
                 }
                 let is_last = seg_end == prompt_len;
                 let seg = &tokens[seg_start..seg_end];
+                req.control.set_prefill_boundary(true);
                 let res: Result<(), EngineError> = if collect_mtp && seg_end > win_start {
                     match self.exec.forward_batch_collect_hiddens_tail(seg, seg_start, &pages, 256) {
                         Ok(h) => {
@@ -604,6 +607,7 @@ impl NativeEngine {
                     self.exec.set_tap_steps(false);
                     r
                 };
+                req.control.set_prefill_boundary(false);
                 if let Err(e) = res {
                     self.pager.release(&pages);
                     return Err(e);

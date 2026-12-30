@@ -404,6 +404,7 @@ pub struct VkExec {
     /// Largest prefill chunk: PREFILL_BATCH when every layer matrix has a tiled matmul,
     /// otherwise SLOW_PREFILL_CHUNK (untiled formats run one matvec per token).
     prefill_chunk: usize,
+    request_control: Option<crate::engine::RequestControl>,
     pacer: crate::submit_pace::SubmitPacer,
     /// When set, hidden collection only downloads the last N rows of the prefill batch.
     hidden_tail: Option<usize>,
@@ -542,6 +543,14 @@ struct SlotScratch {
 }
 
 impl Executor for VkExec {
+    fn set_request_control(&mut self, control: Option<crate::engine::RequestControl>) {
+        self.request_control = control;
+    }
+
+    fn has_interruptible_prefill(&self) -> bool {
+        true
+    }
+
     fn take_layer_loads(&mut self) -> Vec<crate::engine::profile::LayerLoad> {
         std::mem::take(&mut self.layer_loads)
     }
@@ -645,6 +654,7 @@ impl Executor for VkExec {
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.check_prefill_control()?;
         if tokens.len() <= 1 {
             if let Some(&tok) = tokens.first() {
                 return self.forward(tok, pos0, page_table, out);
@@ -684,6 +694,7 @@ impl Executor for VkExec {
         page_table: &[u32],
         out: Out,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.check_prefill_control()?;
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
@@ -1904,6 +1915,7 @@ impl VkExec {
         };
         let keys = pos0 + chunk.len();
         while split && n_layer - l0 > self.pacer.layers_up_to(rows, keys, most) {
+            self.check_prefill_control()?;
             let n = self.pacer.layers_up_to(rows, keys, most);
             let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
             rec.set_attn_softcap(self.cfg.attn_softcap);
@@ -1911,12 +1923,17 @@ impl VkExec {
             rec.set_defer_barriers(true);
             rec.set_attn_split(false);
             self.record_batch_layers(&mut rec, chunk, pos0, false, l0..l0 + n, LastFfn::All)?;
+            self.check_prefill_control()?;
             let t0 = std::time::Instant::now();
             rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
             self.pacer.record(n, rows, keys, t0.elapsed());
             l0 += n;
         }
         Ok(l0)
+    }
+
+    fn check_prefill_control(&self) -> Result<(), EngineError> {
+        self.request_control.as_ref().map_or(Ok(()), |control| control.check())
     }
 
     fn forward_batch_chunk(
@@ -1926,6 +1943,7 @@ impl VkExec {
         out: Out,
         mut collect_hiddens: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngineError> {
+        self.check_prefill_control()?;
         let c = &self.cfg;
         let ne = c.n_embd as u32;
         let n_layer = self.layers.len();
@@ -1934,6 +1952,7 @@ impl VkExec {
         if std::env::var_os("RAPTOR_VK_TRACE_LAYERS").is_some() {
             let last = chunk.len() - 1;
             for li in 0..n_layer {
+                self.check_prefill_control()?;
                 let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                 rec.set_attn_softcap(self.cfg.attn_softcap);
                 rec.set_attn_vis_end(self.image_vis_end);
@@ -1955,6 +1974,7 @@ impl VkExec {
             l0 = n_layer;
         }
         l0 = self.submit_layers(chunk, pos0, l0)?;
+        self.check_prefill_control()?;
         let c = &self.cfg;
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_attn_softcap(self.cfg.attn_softcap);
@@ -1995,7 +2015,9 @@ impl VkExec {
                 self.record_lm_head(&mut rec, &self.hidden_buf, 0, &self.logits_buf, 1, false);
             }
         }
+        self.check_prefill_control()?;
         rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))?;
+        self.check_prefill_control()?;
 
         if let Some(h_out) = collect_hiddens.as_mut() {
             let rows = self.hidden_tail.unwrap_or(chunk.len()).min(chunk.len());
