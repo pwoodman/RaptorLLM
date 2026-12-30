@@ -185,6 +185,17 @@ void main() {
         int scv = int(w[sc_off + sc_i]);
         if (scv >= 128) scv -= 256;
         val = d * float(scv) * float(int(q) - 32);
+    } else if (pc.ty == 18u) { // IQ3_XXS
+        uint b = rbase + (i >> 8) * 98u;
+        uint sub = i & 255u;
+        uint scale_off = b + 66u + (sub >> 5) * 4u;
+        uint scale_signs = uint(w[scale_off]) | (uint(w[scale_off + 1u]) << 8)
+                         | (uint(w[scale_off + 2u]) << 16) | (uint(w[scale_off + 3u]) << 24);
+        float d = f16_at(b) * (0.5 + float(scale_signs >> 28)) * 0.5;
+        uint signs = tbl[1792u + ((scale_signs >> (7u * ((sub >> 3) & 3u))) & 127u)];
+        uint grid = tbl[1024u + uint(w[b + 2u + (sub >> 2)])];
+        uint magnitude = (grid >> (8u * (sub & 3u))) & 255u;
+        val = d * float(magnitude) * (((signs & (1u << (sub & 7u))) != 0u) ? -1.0 : 1.0);
     } else if (pc.ty == 20u) { // IQ4_NL
         uint blk = i >> 5;
         uint sub = i & 31u;

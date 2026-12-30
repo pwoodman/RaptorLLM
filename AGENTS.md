@@ -13,6 +13,7 @@ Use **only** the exact GGUF files below for real-model tests, smoke tests, profi
 | Model | Approved filename | Bytes |
 | --- | --- | ---: |
 | Muse Glimmer 1.5 30B dense | `Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf` | 13124419872 |
+| Muse Glimmer 1.5 30B Ora 3.1 bpw, mixed IQ and K-quants | `Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf` | 10740545472 |
 | Qwen4 35B A3B MoE, first shard | `Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` | 19360743520 |
 | Qwen4 35B A3B MoE, second shard | `Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf` | 11520258240 |
 
@@ -20,6 +21,8 @@ Local directories relative to `$HOME/.cache/huggingface/hub/` on the reference m
 
 - Muse — `models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a/`
 - Qwen — `models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL/`
+
+The locally supplied Muse Ora file is under `$HOME/models/GGUF/Muse-Glimmer-1.5-ora/` on the reference machine. Its local revision has SHA-256 `96dafa5e967489dd0b4fdecd9a1854588f6b667bcc1e86de1534bd3ca9e63c52`. Its quantized tensors use IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K, Q5_K and Q6_K. Use the main GGUF by itself for package acceptance.
 
 Check filenames and lengths before loading. Pass Qwen's first shard with both shards in the same directory. Ignore partial files. Never download, substitute, convert, requantize, or use another model or external draft checkpoint for testing. Check environment overrides and test defaults before running model-dependent tests. Isolate test model folders. Synthetic unit fixtures and the approved weights' native prediction heads are allowed.
 
@@ -36,7 +39,7 @@ If a file is missing or wrong, skip that model, report it, and continue other ch
 
 RaptorLLM is a Rust desktop application. Keep all product UI, installer, updater and packaging logic in Rust. Use the in-process engine with no browser launch, WebView, HTML assets, Node or required listener. Keep the separate raptor-server API and raptor-cli working. Preserve the model directory, user settings and chat history. Keep GPU kernels in their shader languages and development-only utilities separate from shipped code.
 
-Build desktop, CLI, API and packaging tools together from one lockfile. Follow [docs/DESKTOP.md](docs/DESKTOP.md) for native Windows 11 x64 and ARM64, Ubuntu and Arch x86-64 packages. Verify executable architectures, assets, notices, CLI hardware output, the actual window, API health, status and absence of HTML routes. Run both approved models one at a time through CLI and desktop generation. Verify backend, response and unload. Distinguish cross-builds from native execution. Back up installed software before any requested local replacement.
+Build desktop, CLI, API and packaging tools together from one lockfile. Follow [docs/DESKTOP.md](docs/DESKTOP.md) for native Windows 11 x64 and ARM64, Ubuntu and Arch x86-64 packages. Verify executable architectures, assets, notices, CLI hardware output, the actual window, API health, status and absence of HTML routes. Run the original Muse and Qwen benchmark models and any approved variant affected by the change one at a time through CLI and desktop generation. Verify backend, response and unload. Distinguish cross-builds from native execution. Back up installed software before any requested local replacement.
 
 ## Performance and quality
 

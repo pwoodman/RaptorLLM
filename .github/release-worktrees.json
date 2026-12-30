@@ -10,7 +10,7 @@
       ]
     },
     "codex/blood-inference": {
-      "changes": "714224e90d4dc61550ae7dac95d5efac82134e8feb76df2c4f4911d17cb31712",
+      "changes": "b4750b5f6685892c9a0b8a8f1d72433605354be2e89fedbfcaa27a7f986f568b",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
       "decision": "deferred",
       "reason": "The benchmark's raw-prompt and local capture options are integrated. The standalone Blood and llama.cpp runner remains an experiment with a separate toolchain. Its CPU results use the Raptor reference backend and show output differences. Review a matched idle Vulkan comparison before including that runner in a release.",

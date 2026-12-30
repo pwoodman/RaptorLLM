@@ -163,7 +163,9 @@ python -B scripts/validate_windows.py --folder $portable --gpu "AMD Radeon RX 90
   --opencode $installedOpenCode --max-ctx 16384 --contexts 4096 16384 --clients 1 2 4 --switch
 ```
 
-The runner checks both models serially through CLI, the native window, the headless API and the actual OpenCode client. OpenCode has a disposable profile and fixture directory with permission to read `fixture.txt`. The test verifies a completed Read call and the subsequent answer. Direct API tests separately check strict JSON schema, streamed tool arguments and a tool-result round trip. Run against an idle GPU.
+The runner checks the Muse and Qwen baseline models serially through CLI, the native window, the headless API and the actual OpenCode client. OpenCode has a disposable profile and fixture directory with permission to read `fixture.txt`. The test verifies a completed Read call and the subsequent answer. Direct API tests separately check strict JSON schema, streamed tool arguments and a tool-result round trip. Run against an idle GPU.
+
+To check the approved Muse Ora variant by itself, pass `--models Ora --ora-dir $oraDirectory` and omit `--switch`. The runner expects the exact approved file in that directory and stages it in a disposable library. The baseline comparison and switch workloads use the original Muse and Qwen models.
 
 Add `--coding-edits` to time a real OpenCode Read and file edit in a disposable project. The fixture permits writes only to the one test file. The runner requires byte-exact changes before executing the fixture with known arguments and records client wall time and reported output tokens per millisecond.
 

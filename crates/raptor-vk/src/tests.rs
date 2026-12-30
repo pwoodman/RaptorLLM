@@ -4280,6 +4280,41 @@ fn vk_embed_batch_matches_single() {
 }
 
 #[test]
+fn vk_embed_iq3_xxs_matches_cpu() {
+    let c = ctx();
+    let ty = WType::IQ3XXS;
+    let k = 6656;
+    let vocab = 8;
+    let table = rand_weights(ty, k, vocab, &mut Lcg(155));
+    let btab = c.create_device_buffer_from_slice(&table).unwrap();
+    let tokens = [7, 1, 0, 7, 4];
+    let values = tokens.len() * k;
+    let single = c.create_device_buffer((values * 4) as u64).unwrap();
+    let batch = c.create_device_buffer((values * 4) as u64).unwrap();
+
+    let mut expected = vec![0.0; values];
+    let row_bytes = ty.ggml().row_bytes(k).unwrap();
+    let mut rec = c.begin();
+    for (i, &token) in tokens.iter().enumerate() {
+        let start = token as usize * row_bytes;
+        dequantize_row(ty.ggml(), &table[start..start + row_bytes], &mut expected[i * k..(i + 1) * k], k);
+        rec.embed(ty, &btab, token, &single, (i * k) as u64, k as u32);
+    }
+    rec.embed_batch(ty, &btab, &tokens, &batch, 0, k as u32);
+    rec.finish_and_wait().unwrap();
+
+    let mut observed = vec![0.0f32; values];
+    for (mode, output) in [("single", single), ("batch", batch)] {
+        c.download(&output, 0, bytemuck::cast_slice_mut(&mut observed)).unwrap();
+        let max_error = observed.iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            observed.iter().all(|value| value.is_finite()) && max_error < 1e-5,
+            "{mode} IQ3_XXS error {max_error}"
+        );
+    }
+}
+
+#[test]
 fn vk_mamba2_conv_scan_match_cpu() {
     // Nemotron-H Mamba2 mixer core (conv + bias + SiLU, selective scan, D skip, silu(z) gate) vs a scalar reference:
     // covers small-batch `mamba2_scan_tok`, non-multiple-of-16 head_dim, and prefill `mamba2_scan` (TC=16 + tail + handoff).

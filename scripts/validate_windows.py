@@ -23,6 +23,7 @@ else:
     import bench_control
     import gpu_bench
 
+BASELINE_MODELS = ("Muse", "Qwen")
 MODELS = {
     "Muse": (
         "models--unsloth--Muse-Glimmer-1.5-30B-GGUF/snapshots/3fd47b689ebdc2e160b537717cae869a85e1811a",
@@ -35,6 +36,7 @@ MODELS = {
             ("Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf", 11520258240),
         ],
     ),
+    "Ora": (None, [("Muse-Glimmer-1.5-30B-Ora-3.1bpw.gguf", 10740545472)]),
 }
 
 
@@ -51,6 +53,8 @@ def isolated_environment(home):
 @contextmanager
 def library(name, source=None, staging=None):
     sub, files = MODELS[name]
+    if source is None and sub is None:
+        raise ValueError(f"{name} requires an explicit model directory")
     folder = source or Path.home() / ".cache/huggingface/hub" / sub
     sources = []
     for filename, size in files:
@@ -739,7 +743,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
 
 
 def model_source(args, name):
-    return args.muse_dir if name == "Muse" else args.qwen_dir
+    return getattr(args, f"{name.lower()}_dir")
 
 
 def memory_probe(pid):
@@ -901,6 +905,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--muse-dir", type=Path, help="Directory containing the approved Muse file")
     parser.add_argument("--qwen-dir", type=Path, help="Directory containing both approved Qwen shards")
+    parser.add_argument("--ora-dir", type=Path, help="Directory containing the approved Muse Ora file")
     parser.add_argument("--staging-dir", type=Path, help="Existing directory on the model volume for temporary hard links")
     parser.add_argument("--opencode", type=Path,
                         help="Installed OpenCode executable. Enables native window and OpenCode package acceptance.")
@@ -913,7 +918,7 @@ def main():
     parser.add_argument("--post-unload-budget-mib", type=int, default=512,
                         help="Allowed increase in each memory counter over the short switch baseline")
     parser.add_argument(
-        "--models", nargs="+", choices=list(MODELS), default=list(MODELS)
+        "--models", nargs="+", choices=MODELS, default=BASELINE_MODELS
     )
     parser.add_argument(
         "--contexts",
@@ -940,8 +945,10 @@ def main():
     a = parser.parse_args()
     if a.batch_tokens < 0 or a.batch_tokens > a.max_ctx - 512:
         parser.error("Invalid batch completion length")
-    if a.switch and set(a.models) != set(MODELS):
-        parser.error("Switching needs both approved models")
+    if a.switch and not set(BASELINE_MODELS).issubset(a.models):
+        parser.error("Switching needs the Muse and Qwen baseline models")
+    if "Ora" in a.models and a.ora_dir is None:
+        parser.error("--models Ora needs --ora-dir")
     if not 0 <= a.soak_hours < float("inf") or a.post_unload_budget_mib < 0:
         parser.error("Expected a finite soak duration and nonnegative memory budget")
     if a.soak_hours and not a.switch:
