@@ -14,9 +14,9 @@ from urllib.request import build_opener, ProxyHandler, Request
 from zipfile import ZipFile
 
 if __package__:
-    from .windows_pe import verify_executable
+    from .windows_pe import imports, verify_executable
 else:
-    from windows_pe import verify_executable
+    from windows_pe import imports, verify_executable
 
 
 def digest(path):
@@ -116,6 +116,28 @@ def verify(folder, env, architecture, build):
         build_name = "raptor-setup.exe" if name == "raptor-update.exe" else name
         if digest(folder / name) != digest(build / build_name):
             raise RuntimeError(f"{name} differs from the release build")
+    for vendor in ("hip", "cuda"):
+        relative = Path("backends") / ("llama-" + vendor)
+        if not (folder / relative).exists():
+            continue
+        for name in ("raptor_llama.dll", "llama.dll", "llama-common.dll", "ggml.dll", "ggml-base.dll",
+                     "ggml-cpu.dll", f"ggml-{vendor}.dll", "LICENSE.llama.cpp", "LICENSE-jsonhpp"):
+            file = relative / name
+            if name.endswith(".dll"):
+                # Optional SDK add-ons require the vendor runtime and its VC++
+                # dependencies. Check architecture and imports separately from
+                # the self-contained app binaries above.
+                imports((folder / file).read_bytes(), architecture)
+            if digest(folder / file) != digest(build / file):
+                raise RuntimeError(f"Unexpected vendor package file {file}")
+    dll = "raptor_blood.dll"
+    if dll in {name.lower() for name in imports((folder / "raptor-cli.exe").read_bytes(), architecture)}:
+        verify_executable((folder / dll).read_bytes(), architecture)
+        if digest(folder / dll) != digest(build / dll):
+            raise RuntimeError("Packaged Blood library differs from the release build")
+        for notice in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"):
+            if not (folder / "docs" / "blood" / notice).read_bytes():
+                raise RuntimeError(f"Missing Blood notice {notice}")
     hw = subprocess.check_output([folder / "raptor-cli.exe", "hw"], env=env, timeout=60)
     if b"CPU:" not in hw or b"RAM:" not in hw or f"RaptorLLM v{version}".encode() not in hw:
         raise RuntimeError("Incomplete hardware report")

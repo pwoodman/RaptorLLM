@@ -1,0 +1,243 @@
+namespace raptor
+
+@repr(C) @derive(Copy)
+pub struct Pace {
+    pub plain_time: f64,
+    pub plain_tokens: f64,
+    pub draft_time: f64,
+    pub draft_tokens: f64,
+    pub steps: u64,
+    pub remaining: u64,
+    pub pause: u64,
+    pub vendor: bool,
+}
+
+priv fn resume(mut p: Pace) {
+    p.draft_time = 0.0
+    p.draft_tokens = 0.0
+    p.steps = 0
+}
+
+@export("raptor_turn")
+pub fn turn(mut p: Pace) {
+    p.vendor = false
+    p.remaining = if p.plain_tokens == 0.0 { 3 } else { 0 }
+    p.pause = 12
+    resume(mut p)
+}
+
+// A paired HIP/CUDA context pays a fixed draft-block cost. Start immediately
+// on a fresh request and only calibrate plain decoding after poor matches.
+// A previous request may have had a very different context length.
+@export("raptor_vendor_turn")
+pub fn vendor_turn(mut p: Pace) {
+    turn(mut p)
+    p.vendor = true
+    p.plain_time = 0.0
+    p.plain_tokens = 0.0
+    p.remaining = 0
+}
+
+@export("raptor_step")
+pub fn step(mut p: Pace, drafted: bool, secs: f64, tokens: u64) {
+    if tokens == 0 || !secs.is_finite() || secs < 0.0 {
+        return
+    }
+    let n = tokens.to_f64()
+    if !drafted {
+        let time = if p.plain_tokens > 0.0 {
+            std.num.min(secs, 4.0 * (p.plain_time / p.plain_tokens) * n)
+        } else { secs }
+        p.plain_time = 0.9 * p.plain_time + time
+        p.plain_tokens = 0.9 * p.plain_tokens + n
+        if p.remaining > 0 {
+            p.remaining -= std.num.min(tokens, p.remaining)
+            if p.remaining == 0 {
+                resume(mut p)
+            }
+        }
+        return
+    }
+    if p.vendor && p.plain_tokens == 0.0 {
+        // Skip cold graph setup when measuring steady-state cost. Two
+        // consecutive packs with at most one accepted token trigger a probe.
+        p.steps = if tokens <= 2 { p.steps + 1 } else { 0 }
+        if p.steps >= 2 { p.remaining = 3 }
+        return
+    }
+    p.draft_time = 0.8 * p.draft_time + secs
+    p.draft_tokens = 0.8 * p.draft_tokens + n
+    p.steps += 1
+    if p.plain_tokens == 0.0 || p.plain_time <= 0.0 {
+        return
+    }
+    let plain = p.plain_time / p.plain_tokens
+    let ratio = (p.draft_time / p.draft_tokens) / plain
+    // A small slowdown needs a longer trial. Bound backoff even after a stalled step.
+    if (p.steps >= 2 && ratio > 2.0) || (p.steps >= 3 && ratio > 1.3) || (p.steps >= 8 && ratio > 1.1) {
+        let lost = std.num.clamp(p.draft_time / plain - p.draft_tokens, 0.0, 268435455.0)
+        p.pause = std.num.max(p.pause, (8.0 * std.num.max(lost - 4.0, 0.0)).to_u64())
+        p.remaining = p.pause
+        p.pause = std.num.min(2 * p.pause, std.num.max(96, (16.0 * lost).to_u64()))
+    } else if p.steps >= 12 {
+        p.pause = 12
+    }
+}
+
+// The vendor drafter always runs its full masked block. Only the target
+// verification width changes. Charge each width for wall time per committed
+// token, including the anchor, so more matches can justify a slower round.
+@repr(C) @derive(Copy)
+pub struct VerifyCost {
+    pub rounds: u64,
+    pub time: f64,
+    pub tokens: f64,
+}
+
+@repr(C) @derive(Copy)
+pub struct VendorWidths {
+    pub full: VerifyCost,
+    pub short: VerifyCost,
+    pub prefer_short: bool,
+}
+
+priv fn measured_round(mut cost: VerifyCost, secs: f64, tokens: u64) {
+    cost.rounds += 1
+    // Discard first-use graph setup for each shape. Limit the effect of
+    // stalls only once we have several real trials at that width.
+    if cost.rounds == 1 { return }
+    let sample = if cost.rounds >= 5 { std.num.min(secs, cost.time * 4.0) } else { secs }
+    let weight = if cost.rounds == 2 { 1.0 } else { 0.25 }
+    cost.time += weight * (sample - cost.time)
+    cost.tokens += weight * (tokens.to_f64() - cost.tokens)
+}
+
+@export("raptor_vendor_observe")
+pub fn vendor_observe(mut w: VendorWidths, mut p: Pace, depth: u64, secs: f64, tokens: u64) {
+    if !p.vendor || (depth != 7 && depth != 15) || tokens == 0 || tokens > depth + 1 || !secs.is_finite() || secs <= 0.0 {
+        return
+    }
+    if depth == 15 {
+        measured_round(mut w.full, secs, tokens)
+    } else {
+        measured_round(mut w.short, secs, tokens)
+    }
+    if w.full.rounds >= 3 && w.short.rounds >= 3 {
+        let full = w.full.time / w.full.tokens
+        let short = w.short.time / w.short.tokens
+        // Require a 5% throughput advantage to switch. A temporary probe
+        // alone never displaces the incumbent.
+        if full > short * 1.05 {
+            w.prefer_short = true
+        } else if short > full * 1.05 {
+            w.prefer_short = false
+        }
+    }
+    // The normal gate already probes plain after two poor matches. A
+    // costly verifier can lose at good acceptance too. Measure that case
+    // once on longer answers without delaying the first speculative step.
+    if p.plain_tokens == 0.0 && p.remaining == 0 && w.full.rounds + w.short.rounds >= 24 {
+        p.remaining = 3
+    }
+}
+
+@export("raptor_vendor_depth")
+pub fn vendor_depth(w: VendorWidths, cap: u64) -> u64 {
+    // Do not exceed the request, context or reserved verification budget.
+    let full = std.num.min(15, cap)
+    if cap < 8 || w.full.rounds < 3 { return full }
+    if w.short.rounds < 3 {
+        // Keep highly predictable short answers on the full block.
+        if w.short.rounds == 0 && w.full.rounds < 12 && w.full.tokens > 8.0 {
+            return full
+        }
+        return 7
+    }
+    let probe = (w.full.rounds + w.short.rounds) % 12 == 0
+    if w.prefer_short != probe { 7 } else { full }
+}
+
+test "pause expensive speculative steps then retry" {
+    let p = Pace { plain_time: 0.0, plain_tokens: 0.0, draft_time: 0.0, draft_tokens: 0.0, steps: 0, remaining: 0, pause: 0, vendor: false }
+    turn(mut p)
+    assert p.remaining == 3
+    step(mut p, false, 0.03, 3)
+    assert p.remaining == 0
+    step(mut p, true, 0.08, 2)
+    step(mut p, true, 0.08, 2)
+    assert p.remaining >= 12
+    step(mut p, false, 1.0, 100)
+    assert p.steps == 0 && p.remaining == 0
+    turn(mut p)
+    assert p.remaining == 0
+}
+
+test "vendor drafts immediately and retries after measuring poor acceptance" {
+    let p = Pace { plain_time: 1.0, plain_tokens: 1.0, draft_time: 0.0, draft_tokens: 0.0, steps: 0, remaining: 0, pause: 0, vendor: false }
+    vendor_turn(mut p)
+    assert p.remaining == 0
+    step(mut p, true, 0.30, 1)
+    step(mut p, true, 0.04, 9)
+    step(mut p, true, 0.04, 1)
+    assert p.remaining == 0
+    step(mut p, true, 0.04, 2)
+    assert p.remaining == 3
+    step(mut p, false, 0.03, 3)
+    assert p.remaining == 0
+    step(mut p, true, 0.04, 1)
+    step(mut p, true, 0.04, 1)
+    assert p.remaining >= 12
+    step(mut p, false, 1.0, 100)
+    step(mut p, true, 0.04, 8)
+    step(mut p, true, 0.04, 9)
+    assert p.remaining == 0
+    vendor_turn(mut p)
+    assert p.plain_tokens == 0.0 && p.steps == 0
+}
+
+test "vendor width compares committed token cost, ignores warmup, periodically probes and recovers" {
+    let p = Pace { plain_time: 0.0, plain_tokens: 0.0, draft_time: 0.0, draft_tokens: 0.0, steps: 0, remaining: 0, pause: 0, vendor: false }
+    vendor_turn(mut p)
+    let cold = VerifyCost { rounds: 0, time: 0.0, tokens: 0.0 }
+    let w = VendorWidths { full: cold, short: cold, prefer_short: false }
+    vendor_observe(mut w, mut p, 14, 0.1, 2)
+    vendor_observe(mut w, mut p, 7, 0.1, 9)
+    vendor_observe(mut w, mut p, 15, 0.0, 1)
+    assert w.full.rounds + w.short.rounds == 0
+    for i in 0..3 {
+        assert vendor_depth(w, 15) == 15
+        vendor_observe(mut w, mut p, 15, if i == 0 { 1.0 } else { 0.080 }, 5)
+    }
+    for i in 0..3 {
+        assert vendor_depth(w, 15) == 7
+        vendor_observe(mut w, mut p, 7, if i == 0 { 1.0 } else { 0.045 }, 4)
+    }
+    assert w.prefer_short
+    for cap in 0..=16 {
+        assert vendor_depth(w, cap) == std.num.min(cap, 7)
+    }
+    for _ in 0..6 { vendor_observe(mut w, mut p, 7, 0.045, 4) }
+    assert vendor_depth(w, 15) == 15
+    // Greater cost per round buys many more accepted predictions.
+    vendor_observe(mut w, mut p, 15, 0.080, 16)
+    assert vendor_depth(w, 15) == 15 && !w.prefer_short
+}
+
+test "vendor delays probes on good matches and calibrates costly long answers" {
+    let p = Pace { plain_time: 0.0, plain_tokens: 0.0, draft_time: 0.0, draft_tokens: 0.0, steps: 0, remaining: 0, pause: 0, vendor: false }
+    vendor_turn(mut p)
+    let cold = VerifyCost { rounds: 0, time: 0.0, tokens: 0.0 }
+    let w = VendorWidths { full: cold, short: cold, prefer_short: false }
+    for i in 0..24 {
+        assert p.remaining == 0
+        let depth = vendor_depth(w, 15)
+        if i < 12 { assert depth == 15 }
+        step(mut p, true, 0.2, depth + 1)
+        vendor_observe(mut w, mut p, depth, 0.2, depth + 1)
+    }
+    assert p.remaining == 3 && !w.prefer_short
+    step(mut p, false, 0.012, 3)
+    step(mut p, true, 0.2, 16)
+    step(mut p, true, 0.2, 16)
+    assert p.remaining >= 12
+}

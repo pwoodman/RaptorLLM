@@ -1,0 +1,198 @@
+namespace raptor
+
+@repr(C)
+pub struct Round {
+    pub generated: u64,
+    pub context: u64,
+    pub remaining: u64,
+    pub room: u64,
+    pub head: u64,
+    pub tail: u64,
+    pub step: u64,
+    pub lookup_width: u64,
+    pub lookup_cool: u64,
+    pub lookup_miss: u64,
+    pub block_retry: u64,
+    pub drive_wait: u64,
+    pub drive_misses: u64,
+    pub phase: u64,
+    pub shift: bool,
+    pub pair: bool,
+    pub fallback: bool,
+}
+
+priv extern service Executor {
+    @indirect fn run_step(fp: u64, ctx: u64, mut round: Round) -> bool
+}
+
+priv fn prepare_round(mut r: Round, limit: u64, capacity: u64) -> bool {
+    if r.generated >= limit || r.context >= capacity { return false }
+    // One token is the anchor. Reserve another for the verifier's bonus.
+    r.remaining = limit - r.generated - 1
+    r.room = std.num.min(r.remaining,capacity - r.context - 1).saturating_sub(1)
+    r.step += 1
+    r.head = 0
+    r.tail = 0
+    if r.context + 1 == capacity && capacity >= 64 && r.remaining > 0 {
+        r.head = std.num.clamp(capacity / 8,4,256)
+        r.tail = std.num.min(capacity - 1,r.head + std.num.max(capacity / 4,16))
+    }
+    true
+}
+
+// Keep these action codes in sync with engine/round.rs. Every host call
+// borrows the request on this thread. False is terminal, including a
+// cancellation, slot handoff, stream stop or device error.
+priv const ANCHOR: u64 = 0
+priv const SHIFT: u64 = 1
+priv const PROPOSE: u64 = 2
+priv const PAIR: u64 = 3
+priv const PLAIN: u64 = 4
+
+@export("raptor_generate")
+pub fn generate(fp: u64, ctx: u64, mut r: Round, limit: u64, capacity: u64) -> bool {
+    provide { std.Unsafe } {
+        provide { Executor } {
+            while prepare_round(mut r,limit,capacity) {
+                let before = r.generated
+                let position = r.context
+                r.phase = ANCHOR
+                r.fallback = false
+                r.pair = false
+                r.shift = false
+                if !Executor.run_step(fp,ctx,mut r) { return true }
+                if r.generated != before + 1 || r.context != position + 1 { return false }
+                if r.generated == limit { return true }
+                if r.context == capacity {
+                    if r.head == 0 || !r.shift { return true }
+                    r.phase = SHIFT
+                    if !Executor.run_step(fp,ctx,mut r) { return true }
+                    if r.context != capacity - (r.tail - r.head) { return false }
+                } else {
+                    r.phase = PROPOSE
+                    if !Executor.run_step(fp,ctx,mut r) { return true }
+                    if r.fallback && r.pair {
+                        r.fallback = false
+                        r.phase = PAIR
+                        if !Executor.run_step(fp,ctx,mut r) { return true }
+                    }
+                    if r.fallback {
+                        r.fallback = false
+                        r.phase = PLAIN
+                        if !Executor.run_step(fp,ctx,mut r) { return true }
+                    }
+                    if r.context < position || r.generated <= before || r.context - position != r.generated - before { return false }
+                }
+                if r.generated > limit || r.context > capacity { return false }
+            }
+        }
+    }
+    true
+}
+
+@repr(C) @derive(Copy)
+pub struct LookupInputs {
+    pub enabled: bool,
+    pub mtp: bool,
+    pub lookup: bool,
+    pub draft: bool,
+    pub active: bool,
+}
+
+@export("raptor_lookup_ready")
+pub fn lookup_ready(mut r: Round, input: LookupInputs) -> bool {
+    if !input.enabled || input.mtp || !(input.lookup || input.draft || input.active) { return false }
+    if !input.active && r.lookup_cool > 0 {
+        r.lookup_cool -= 1
+        return false
+    }
+    true
+}
+
+@repr(C) @derive(Copy)
+pub struct Outcome {
+    pub drive: bool,
+    pub moe: bool,
+    pub wide: bool,
+    pub active: bool,
+    pub external: bool,
+}
+
+@export("raptor_feedback")
+pub fn feedback(mut r: Round, emitted: u64, kept: u64, proposed: u64, input: Outcome, minimum: u64, cap: u64) {
+    if input.drive {
+        if kept * 2 < proposed {
+            r.drive_misses = std.num.min(r.drive_misses + 1,5)
+            let delay = if input.moe { 16u64 } else { 4u64 }
+            r.drive_wait = emitted + (delay << r.drive_misses)
+        } else { r.drive_misses = 0 }
+    } else if input.wide {
+        if kept < proposed / 2 { r.block_retry = emitted + 32 }
+    } else if !input.active {
+        if kept == 0 {
+            r.lookup_miss = std.num.min(4,r.lookup_miss + 1)
+            r.lookup_cool = 2u64 << r.lookup_miss
+            r.lookup_width = minimum
+        } else {
+            r.lookup_miss = 0
+            r.lookup_cool = 0
+            if !input.external {
+                r.lookup_width = if kept == proposed { std.num.min(r.lookup_width + 2, cap) }
+                    else { std.num.min(std.num.max(kept + 1, minimum),cap) }
+            }
+        }
+    }
+}
+
+// Plan alternative sources together while the request's cooldown state is
+// hot. An exact span can supersede this fallback without scanning Drive.
+@repr(C) @derive(Copy)
+pub struct DraftInputs {
+    pub depth: u64,
+    pub cap: u64,
+    pub block: u64,
+    pub drive: u64,
+    pub native_hits: u64,
+    pub native_trials: u64,
+    pub enabled: bool,
+    pub mtp: bool,
+    pub hidden: bool,
+    pub lookup: bool,
+    pub draft: bool,
+    pub active: bool,
+    pub constrained: bool,
+    pub limited: bool,
+    pub route: bool,
+}
+
+@repr(C) @derive(Copy)
+pub struct DraftPlan {
+    pub width: u64,
+    pub block: u64,
+    pub drive: u64,
+    pub mtp: bool,
+    pub lookup: bool,
+    pub chain: bool,
+    pub scan: bool,
+    pub drive_ready: bool,
+    pub no_capacity: bool,
+    pub prefer_native: bool,
+}
+
+@export("raptor_draft_plan")
+pub fn draft_plan(mut r: Round, i: DraftInputs, mut p: DraftPlan) {
+    p.mtp = i.mtp && i.hidden
+    p.lookup = lookup_ready(mut r, LookupInputs {
+        enabled: i.enabled, mtp: i.mtp, lookup: i.lookup, draft: i.draft, active: i.active
+    })
+    p.width = std.num.min(r.room,if i.active || i.draft { i.cap } else { r.lookup_width })
+    r.pair = p.mtp && i.depth > 0
+    p.chain = p.mtp && i.depth >= 2
+    let drive = i.drive >= 2
+    p.scan = (p.mtp || i.enabled || i.constrained || (drive && i.limited)) && (i.block > 0 || drive)
+    p.block = if r.generated >= r.block_retry { std.num.min(r.room + 1,i.block) } else { 0 }
+    p.drive_ready = drive && r.generated >= r.drive_wait
+    p.drive = std.num.min(r.room,i.drive)
+    p.no_capacity = p.drive == 0 || (!i.route && p.drive < 2)
+    p.prefer_native = p.mtp && (i.native_trials < 4 || i.native_hits >= i.native_trials - i.native_trials / 4)
+}

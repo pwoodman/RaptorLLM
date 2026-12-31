@@ -31,13 +31,7 @@ const MUSE_MARKERS: &[&str] = &["<|start|>", "<|message|>", "<|eom|>"];
 
 /// What a Muse Glimmer message header (`assistant to=RECIPIENT`, or ` to=RECIPIENT` for the first message, whose
 /// `<|start|>assistant` is the prompt's) makes of the message that follows.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum MuseKind {
-    Reasoning,
-    Content,
-    /// A message to a tool: its `<atem:function_calls>` body is kept for the tool-call parser.
-    Tool,
-}
+use raptor_engine::stream::MessageKind as MuseKind;
 
 fn muse_kind(header: &str) -> MuseKind {
     let h = header.trim();
@@ -368,59 +362,26 @@ pub fn split_reasoning(raw: &str, started_in_think: bool) -> (Option<String>, St
     (None, raw.to_string())
 }
 
-const TAGS: &[&str] = &[
-    "<think>",
-    "</think>",
-    "[THINK]",
-    "[/THINK]",
-    "<|content_thinking|>",
-    "<|content_text|>",
-    "<|message_model|>",
-    "<|end_message|>",
-    "<|content_invoke_tool_json|>",
-    "<|channel>",
-    "<channel|>",
-    "<|start|>",
-    "<|message|>",
-    "<|eom|>",
-    "<|channel|>",
-    "<|constrain|>",
-    "<|end|>",
-    "<|call|>",
-];
+use raptor_engine::stream::{scan, Storage, StreamMode};
 
 /// Incremental streaming splitter emitting `(reasoning_delta, content_delta)` chunks.
 pub struct StreamReasoningSplitter {
-    in_think: bool,
+    mode: StreamMode,
     buf: String,
-    trim_leading_content_ws: bool,
-    /// Inkling: inside a message header (after `<|message_model|>`, before its `<|content_*|>` marker).
-    header: bool,
     header_buf: String,
-    /// Inkling: inside a tool call's JSON, which is not streamed (the final parse reads it).
-    tool_tail: bool,
-    /// Gemma 4: just opened a `<|channel>`; its "thought\n" label is not reasoning text.
-    strip_label: bool,
     label_buf: String,
-    /// Muse Glimmer: the header in `header_buf` ends at `<|message|>`, which picks the message's kind.
-    muse: bool,
-    /// OpenAI Harmony (gpt-oss): headers carry `<|channel|>analysis|final|commentary` and optional `to=functions.*`.
-    harmony: bool,
 }
 
 impl StreamReasoningSplitter {
     pub fn new(started_in_think: bool) -> Self {
         Self {
-            in_think: started_in_think,
+            mode: StreamMode {
+                in_think: started_in_think,
+                ..Default::default()
+            },
             buf: String::new(),
-            trim_leading_content_ws: false,
-            header: false,
             header_buf: String::new(),
-            tool_tail: false,
-            strip_label: false,
             label_buf: String::new(),
-            muse: false,
-            harmony: false,
         }
     }
 
@@ -428,9 +389,8 @@ impl StreamReasoningSplitter {
     /// opened a message (`reasoning_open`: false when the prompt ends with `<|start|>assistant`).
     pub fn new_muse(prompt_opened_message: bool) -> Self {
         let mut s = Self::new(false);
-        s.muse = true;
-        s.header = !prompt_opened_message;
-        s.trim_leading_content_ws = true;
+        s.mode.header = !prompt_opened_message;
+        s.mode.trim_leading_content_ws = true;
         s
     }
 
@@ -438,9 +398,9 @@ impl StreamReasoningSplitter {
     /// unless the prompt already opened `<|channel|>final<|message|>`.
     pub fn new_harmony(prompt_opened_message: bool) -> Self {
         let mut s = Self::new(false);
-        s.harmony = true;
-        s.header = !prompt_opened_message;
-        s.trim_leading_content_ws = true;
+        s.mode.harmony = true;
+        s.mode.header = !prompt_opened_message;
+        s.mode.trim_leading_content_ws = true;
         s
     }
 
@@ -456,152 +416,72 @@ impl StreamReasoningSplitter {
     fn drain(&mut self, eof: bool) -> (String, String) {
         let mut out_r = String::new();
         let mut out_c = String::new();
-        loop {
-            // Find earliest complete tag in self.buf
-            let mut best: Option<(usize, &str)> = None;
-            for &tag in TAGS {
-                if let Some(pos) = self.buf.find(tag) {
-                    if best.is_none_or(|(bp, _)| pos < bp) {
-                        best = Some((pos, tag));
-                    }
-                }
-            }
-            if let Some((pos, tag)) = best {
-                let seg: String = self.buf.drain(..pos).collect();
-                self.emit_seg(&seg, &mut out_r, &mut out_c);
-                match tag {
-                    "<think>" | "[THINK]" | "<|content_thinking|>" => {
-                        self.in_think = true;
-                        self.header = false;
-                    }
-                    "</think>" | "[/THINK]" | "<|content_text|>" => {
-                        self.in_think = false;
-                        self.header = false;
-                        self.trim_leading_content_ws = true;
-                    }
-                    "<|channel>" => {
-                        self.in_think = true;
-                        self.header = false;
-                        self.strip_label = true;
-                        self.label_buf.clear();
-                    }
-                    "<channel|>" => {
-                        // A label that never completed was reasoning text.
-                        if self.strip_label {
-                            self.strip_label = false;
-                            let pending = std::mem::take(&mut self.label_buf);
-                            out_r.push_str(&pending);
-                        }
-                        self.in_think = false;
-                        self.trim_leading_content_ws = true;
-                    }
-                    "<|message_model|>" => {
-                        self.header = true;
-                        self.header_buf.clear();
-                    }
-                    "<|content_invoke_tool_json|>" => {
-                        // The header was the tool's name; the call itself is parsed from the full text.
-                        self.header = false;
-                        self.header_buf.clear();
-                        self.tool_tail = true;
-                    }
-                    "<|end_message|>" => {
-                        self.header = false;
-                        self.tool_tail = false;
-                        self.in_think = false;
-                    }
-                    "<|start|>" => {
-                        if !self.harmony {
-                            self.muse = true;
-                        }
-                        self.header = true;
-                        self.header_buf.clear();
-                    }
-                    "<|channel|>" => {
-                        self.harmony = true;
-                        if !self.header {
-                            self.header = true;
-                            self.header_buf.clear();
-                        }
-                        self.header_buf.push_str("<|channel|>");
-                    }
-                    "<|constrain|>" => {
-                        if self.header {
-                            self.header_buf.push_str("<|constrain|>");
-                        }
-                    }
-                    "<|message|>" => {
-                        let kind = if self.header {
-                            if self.harmony || self.header_buf.contains("<|channel|>") {
-                                harmony_kind(&self.header_buf)
-                            } else {
-                                muse_kind(&self.header_buf)
-                            }
-                        } else {
-                            MuseKind::Content
-                        };
-                        self.header = false;
-                        self.header_buf.clear();
-                        self.in_think = kind == MuseKind::Reasoning;
-                        // A tool's message is the call; the final parse reads it from the full text.
-                        self.tool_tail = kind == MuseKind::Tool;
-                        if kind == MuseKind::Content {
-                            self.trim_leading_content_ws = true;
-                        }
-                    }
-                    "<|eom|>" | "<|end|>" | "<|call|>" => {
-                        self.header = false;
-                        self.tool_tail = false;
-                        self.in_think = false;
-                    }
-                    _ => {}
-                }
-                self.buf.drain(..tag.len());
-                continue;
-            }
-            if eof {
-                let rem = std::mem::take(&mut self.buf);
-                self.emit_seg(&rem, &mut out_r, &mut out_c);
-                if self.header {
-                    // A header that never turned into a message was plain text.
-                    self.header = false;
-                    let h = std::mem::take(&mut self.header_buf);
-                    self.emit_seg(&h, &mut out_r, &mut out_c);
-                }
-                if self.strip_label {
-                    self.strip_label = false;
-                    out_r.push_str(&std::mem::take(&mut self.label_buf));
-                }
+        // Move ownership out temporarily so each segment can be lent to
+        // emit_seg without allocating or shifting the unconsumed suffix.
+        let mut buf = std::mem::take(&mut self.buf);
+        let mut rest = buf.as_str();
+        while !rest.is_empty() {
+            let (pos, width) = scan(rest);
+            self.emit_seg(&rest[..pos], &mut out_r, &mut out_c);
+            rest = &rest[pos..];
+            if width == 0 {
                 break;
             }
-            // Hold back any suffix that could be a prefix of a tag
-            let keep = self.partial_tag_suffix_len();
-            let emit_len = self.buf.len().saturating_sub(keep);
-            if emit_len > 0 {
-                // Ensure UTF-8 char boundary
-                let mut safe = emit_len;
-                while safe > 0 && !self.buf.is_char_boundary(safe) {
-                    safe -= 1;
+            let tag = &rest[..width];
+            let kind = if tag == "<|message|>" && self.mode.header {
+                if self.mode.harmony || self.header_buf.contains("<|channel|>") {
+                    harmony_kind(&self.header_buf)
+                } else {
+                    muse_kind(&self.header_buf)
                 }
-                if safe > 0 {
-                    let seg: String = self.buf.drain(..safe).collect();
-                    self.emit_seg(&seg, &mut out_r, &mut out_c);
+            } else {
+                MuseKind::Content
+            };
+            match self.mode.advance(tag, kind) {
+                Storage::None => {}
+                Storage::ClearHeader => self.header_buf.clear(),
+                Storage::ClearLabel => self.label_buf.clear(),
+                Storage::DrainLabel => {
+                    out_r.push_str(&self.label_buf);
+                    self.label_buf.clear();
+                }
+                Storage::AppendTag => self.header_buf.push_str(tag),
+                Storage::ReplaceHeader => {
+                    self.header_buf.clear();
+                    self.header_buf.push_str(tag);
                 }
             }
-            break;
+            rest = &rest[width..];
         }
+        if eof {
+            self.emit_seg(rest, &mut out_r, &mut out_c);
+            if self.mode.header {
+                // A header that never turned into a message was plain text.
+                self.mode.header = false;
+                let h = std::mem::take(&mut self.header_buf);
+                self.emit_seg(&h, &mut out_r, &mut out_c);
+            }
+            if self.mode.strip_label {
+                self.mode.strip_label = false;
+                out_r.push_str(&std::mem::take(&mut self.label_buf));
+            }
+            buf.clear();
+        } else {
+            buf.drain(..buf.len() - rest.len());
+        }
+        self.buf = buf;
         (out_r, out_c)
     }
 
     fn emit_seg(&mut self, seg: &str, out_r: &mut String, out_c: &mut String) {
-        if seg.is_empty() || self.tool_tail {
+        if seg.is_empty() || self.mode.tool_tail {
             return;
         }
-        if self.header {
+        if self.mode.header {
             self.header_buf.push_str(seg);
             return;
         }
-        if self.strip_label && self.in_think {
+        if self.mode.strip_label && self.mode.in_think {
             self.label_buf.push_str(seg);
             const LABEL: &str = "thought\n";
             let b = self.label_buf.as_str();
@@ -614,34 +494,21 @@ impl StreamReasoningSplitter {
             } else {
                 out_r.push_str(b);
             }
-            self.strip_label = false;
+            self.mode.strip_label = false;
             self.label_buf.clear();
             return;
         }
-        if self.in_think {
+        if self.mode.in_think {
             out_r.push_str(seg);
-        } else if self.trim_leading_content_ws {
+        } else if self.mode.trim_leading_content_ws {
             let trimmed = seg.trim_start();
             if !trimmed.is_empty() {
-                self.trim_leading_content_ws = false;
+                self.mode.trim_leading_content_ws = false;
                 out_c.push_str(trimmed);
             }
         } else {
             out_c.push_str(seg);
         }
-    }
-
-    fn partial_tag_suffix_len(&self) -> usize {
-        let mut max_keep = 0usize;
-        for &tag in TAGS {
-            let limit = (tag.len() - 1).min(self.buf.len());
-            for len in 1..=limit {
-                if self.buf.ends_with(&tag[..len]) {
-                    max_keep = max_keep.max(len);
-                }
-            }
-        }
-        max_keep
     }
 }
 

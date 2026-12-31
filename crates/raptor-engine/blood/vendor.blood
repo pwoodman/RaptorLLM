@@ -1,0 +1,130 @@
+namespace raptor
+
+// HIP and CUDA share rll ABI 2. Rust owns the library and the handle.
+// All addresses are borrowed for one synchronous invocation on x86-64.
+@repr(C)
+pub struct Vendor {
+    pub handle: u64,
+    pub decode: u64,
+    pub greedy: u64,
+    pub propose: u64,
+    pub shortlist: u64,
+    pub poll: u64,
+    pub request: u64,
+    pub context: u64,
+    pub vocab: u64,
+    pub depth: u64,
+}
+
+priv extern service Runtime {
+    @indirect fn poll(fp: u64, request: u64) -> i32
+    @indirect fn decode(fp: u64, handle: u64, pos: i32, @ptr ids: [u32], count: i32, rows: i32, @ptr mut values: [f32]) -> i32
+    @indirect fn borrow_rows(fp: u64, handle: u64, pos: i32, @ptr ids: [u32], count: i32, rows: i32, values: Option<std.ffi.MutPtr<f32>>) -> i32
+    @indirect fn greedy(fp: u64, handle: u64, pos: i32, @ptr ids: [u32], count: i32, @ptr mut picks: [u32]) -> i32
+    @indirect fn propose(fp: u64, handle: u64, pos: i32, anchor: u32, @ptr mut ids: [u32], count: i32) -> i32
+    @indirect fn shortlist(fp: u64, handle: u64, limit: u32)
+}
+
+priv const BAD_BATCH: i32 = -2
+priv const BAD_PICK: i32 = -5
+priv const BAD_DRAFT: i32 = -6
+
+priv fn vendor_span(v: Vendor, pos: u64, n: u64) -> bool {
+    v.handle != 0 && v.decode != 0 && v.vocab > 0 && v.context <= std.i32.MAX.to_u64()
+        && pos <= v.context && n > 0 && n <= v.context - pos
+}
+
+priv fn poll_vendor(v: Vendor) -> i32 needs { Runtime } {
+    if v.request == 0 { 0 } else { Runtime.poll(v.poll,v.request) }
+}
+
+// A chunk always evaluates one output for the native paired drafter.
+// Only the final chunk of a requesting pass copies its vocabulary to host.
+@export("raptor_vendor_forward")
+pub fn vendor_forward(v: Vendor, pos: u64, ids: [u32], mut values: [f32]) -> i32 {
+    if ids.len() == 0 { return 0 }
+    if !vendor_span(v,pos,ids.len()) || (values.len() != 0 && values.len() != v.vocab) { return BAD_BATCH }
+    let off: u64 = 0
+    provide { std.Unsafe } {
+        provide { Runtime } {
+            while off < ids.len() {
+                let status = poll_vendor(v)
+                if status != 0 { return status }
+                let end = std.num.min(ids.len(), off + 512)
+                let count = (end - off).to_i32()
+                let at = (pos + off).to_i32()
+                let rc = if end == ids.len() && values.len() != 0 {
+                    Runtime.decode(v.decode,v.handle,at,ids[off..end],count,1,mut values)
+                } else {
+                    Runtime.borrow_rows(v.decode,v.handle,at,ids[off..end],count,1,.None)
+                }
+                if rc != 0 { return rc }
+                off = end
+            }
+        }
+    }
+    0
+}
+
+// Output is either a reduced ID prefix (>0), copied logits or borrowed rows
+// (0), or a negative status. A failed submission must never be run twice.
+@export("raptor_vendor_verify")
+pub fn vendor_verify(v: Vendor, pos: u64, ids: [u32], mut picks: [u32], mut values: [f32],
+                     trim: bool, temp: f32, repeat: f32, presence: f32, frequency: f32) -> i32 {
+    let n = ids.len()
+    if !vendor_span(v,pos,n) || n > 512 || n - 1 > v.depth { return BAD_BATCH }
+    let reduce = picks.len() > 0 && v.greedy != 0 && temp <= 0.0 && repeat == 1.0 && presence == 0.0 && frequency == 0.0
+    provide { std.Unsafe } {
+        provide { Runtime } {
+            let status = poll_vendor(v)
+            if status != 0 { return status }
+            let count = n.to_i32()
+            if reduce {
+                if picks.len() < n { return BAD_BATCH }
+                let rc = Runtime.greedy(v.greedy,v.handle,pos.to_i32(),ids,count,mut picks)
+                if rc != 0 { return rc }
+                for i in 0..n {
+                    if picks[i].to_u64() >= v.vocab { return BAD_PICK }
+                }
+                if trim { return (prefix(ids[1..n],picks[0..n]) + 1).to_i32() }
+                return count
+            }
+            if values.len() == 0 {
+                if n < 2 { return BAD_BATCH }
+                return Runtime.borrow_rows(v.decode,v.handle,pos.to_i32(),ids,count,count,.None)
+            }
+            if values.len() / n < v.vocab { return BAD_BATCH }
+            return Runtime.decode(v.decode,v.handle,pos.to_i32(),ids,count,count,mut values)
+        }
+    }
+}
+
+// DFlash2 has a fixed 16-position forward even at the end of the context.
+// An out-of-shortlist anchor disables draft truncation for the rest of the turn.
+@export("raptor_vendor_propose")
+pub fn vendor_propose(v: Vendor, pos: u64, token: u32, mut shortlist: u32, mut ids: [u32]) -> i32 {
+    provide { std.Unsafe } {
+        provide { Runtime } {
+            if shortlist != 0 && token >= shortlist {
+                if v.shortlist != 0 { Runtime.shortlist(v.shortlist,v.handle,0) }
+                shortlist = 0
+            }
+            let max = llama_depth(v.context.saturating_sub(pos),std.num.min(ids.len(),v.depth))
+            if max == 0 { return 0 }
+            if v.propose == 0 || !vendor_span(v,pos,max) { return BAD_BATCH }
+            let status = poll_vendor(v)
+            if status != 0 { return status }
+            let rc = Runtime.propose(v.propose,v.handle,pos.to_i32(),token,mut ids,max.to_i32())
+            if rc > max.to_i32() { return BAD_DRAFT }
+            rc
+        }
+    }
+}
+
+test "vendor spans fit the native signed context range" {
+    let v = Vendor { handle: 1, decode: 1, greedy: 0, propose: 0, shortlist: 0, poll: 0, request: 0, context: 4096, vocab: 128, depth: 15 }
+    assert vendor_span(v,4095,1)
+    assert !vendor_span(v,4096,1)
+    assert !vendor_span(v,std.u64.MAX,1)
+    assert !vendor_span(v,0,0)
+}

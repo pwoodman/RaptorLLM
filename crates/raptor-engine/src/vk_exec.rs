@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod canvas;
+mod graph;
 mod kv;
 mod layers;
 mod load;
@@ -1982,15 +1983,14 @@ impl VkExec {
         rec.set_defer_barriers(true);
         // Batched-decode architectures decode through this path with batch 1: keep split-K attention for long contexts.
         rec.set_attn_split(chunk.len() == 1 && self.cfg.spec().batched_decode);
-        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 || c.spec().batched_decode {
-            LastFfn::All
-        } else if out.logits || out.hidden {
-            LastFfn::LastRow
-        } else {
-            LastFfn::Skip
-        };
-        // A one-token batched decode step submits the first layers early, like `forward_inner`.
-        match vk_split_layer(n_layer).filter(|&sp| chunk.len() == 1 && c.spec().batched_decode && sp > l0 && sp < n_layer) {
+        let (last_ffn, split) = graph::Tail {
+            collect: collect_hiddens.is_some(),
+            batched: c.spec().batched_decode,
+            output: out.logits || out.hidden,
+        }
+        .plan(chunk.len(), l0, n_layer);
+        // A one-token batched decode step submits the first layers early, like forward_inner.
+        match split {
             Some(sp) => {
                 self.record_batch_layers(&mut rec, chunk, pos0, false, l0..sp, last_ffn)?;
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;

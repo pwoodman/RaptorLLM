@@ -1,0 +1,260 @@
+namespace raptor
+
+// Like Raptor's host sampler, consume one SplitMix word per draw, never per candidate.
+@overflow(wrap)
+priv fn draw(mut state: u64) -> f32 {
+    state += std.rand.SPLITMIX_GAMMA
+    (std.rand.splitmix_mix(state) >> 40).to_f32() / 16777216.0
+}
+
+@export("raptor_argmax")
+pub fn argmax(logits: [f32]) -> u32 { best_token(logits) }
+
+priv fn best_token(logits: [f32]) -> u32 {
+    let best = std.f32.NEG_INFINITY
+    let index: u32 = 0
+    for i in 0..logits.len() {
+        if logits[i] > best {
+            index = i.to_u32()
+            best = logits[i]
+        }
+    }
+    index
+}
+
+priv fn pick(weights: [f32], total: f32, mut rng: u64) -> u64 {
+    let r = draw(mut rng) * total
+    for i in 0..weights.len() {
+        r -= weights[i]
+        if r <= 0.0 {
+            return i
+        }
+    }
+    weights.len() - 1
+}
+
+priv fn weights(mut scores: [f32], peak: f32, inv: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..scores.len() {
+        let w = ((scores[i] - peak) * inv).exp()
+        scores[i] = w
+        sum += w
+    }
+    sum
+}
+
+priv fn normalize(mut scores: [f32], sum: f32) {
+    let scale = 1.0f32 / std.f32.max(sum, 1e-30)
+    for i in 0..scores.len() {
+        scores[i] *= scale
+    }
+}
+
+// Select a DFlash2 proposal. Discard an unlikely suffix before drawing so a cut
+// cannot bias the proposal distribution passed to the target verifier.
+@export("raptor_propose")
+pub fn propose(mut scores: [f32], temp: f32, cutoff: f32, first: bool, mut likely: f32, mut rng: u64) -> u64 {
+    if scores.len() == 0 {
+        return 0
+    }
+    let best = argmax(scores).to_u64()
+    let peak = scores[best]
+    let sampled = temp.is_finite() && temp > 0.0
+    if cutoff > 0.0 || sampled {
+        let inv = if sampled { 1.0f32 / std.f32.max(temp, 1e-6) } else { 1.0f32 }
+        let sum = weights(mut scores, peak, inv)
+        likely /= std.f32.max(sum, 1.0)
+        if !first && likely < cutoff {
+            return scores.len()
+        }
+        if sampled {
+            normalize(mut scores, sum)
+            return pick(scores, 1.0, mut rng)
+        }
+    }
+    best
+}
+
+// Sorted target candidates. The caller supplies reusable scratch storage and
+// retains token IDs, so the common path allocates no memory in the DLL.
+priv fn sample(mut scores: [f32], temp: f32, top_p: f32, min_p: f32, mut rng: u64) -> u64 {
+    if scores.len() == 0 {
+        return 0
+    }
+    let total: f32 = 0.0
+    let kept = truncate(mut scores, temp, top_p, min_p, mut total)
+    pick(scores[0..kept], total, mut rng)
+}
+
+priv fn truncate(mut scores: [f32], temp: f32, top_p: f32, min_p: f32, mut total: f32) -> u64 {
+    let peak = scores[0]
+    let sum = weights(mut scores, peak, 1.0 / temp)
+    normalize(mut scores, sum)
+    let floor = scores[0] * min_p
+    let kept: u64 = 0
+    total = 0.0
+    for i in 0..scores.len() {
+        if i > 0 && scores[i] < floor {
+            break
+        }
+        kept += 1
+        total += scores[i]
+        if top_p < 1.0 && total >= top_p {
+            break
+        }
+    }
+    kept
+}
+
+// Verification uses the renormalized prefix as P, with the same cut as sampling.
+priv fn target(mut scores: [f32], temp: f32, top_p: f32, min_p: f32) -> u64 {
+    if scores.len() == 0 {
+        return 0
+    }
+    let total: f32 = 0.0
+    let kept = truncate(mut scores, std.f32.max(temp, 1e-6), top_p, min_p, mut total)
+    normalize(mut scores[0..kept], total)
+    kept
+}
+
+priv fn unordered(mut scores: [f32], peak: f32, temp: f32, mut rng: u64) -> u64 {
+    if scores.len() == 0 {
+        return 0
+    }
+    let total = weights(mut scores, peak, 1.0 / std.f32.max(temp, 1e-6))
+    pick(scores, total, mut rng)
+}
+
+// Keep the same tie ordering as the host scan. Larger sets use heap_top.
+priv fn top(logits: [f32], mut ids: [u32]) -> u64 {
+    if ids.len() == 0 {
+        return 0
+    }
+    let n: u64 = 0
+    let low: u64 = 0
+    let threshold = std.f32.NEG_INFINITY
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if v > threshold && v.is_finite() {
+            if n < ids.len() {
+                ids[n] = i.to_u32()
+                n += 1
+                if n < ids.len() {
+                    continue
+                }
+            } else {
+                ids[low] = i.to_u32()
+            }
+            low = 0
+            threshold = logits[ids[0].to_u64()]
+            for j in 1..n {
+                let value = logits[ids[j].to_u64()]
+                if value < threshold {
+                    low = j
+                    threshold = value
+                }
+            }
+        }
+    }
+    n
+}
+
+test "finite streaming top k and normalized verification prefix" {
+    let ids = [0u32,0u32]
+    assert top([std.f32.NEG_INFINITY, 0.0f32, 2.0f32, 2.0f32, 2.0f32], mut ids) == 2
+    assert ids[0] == 3 && ids[1] == 2
+    let scores = [1.0f32,1.0f32,-20.0f32]
+    assert target(mut scores, 1.0, 0.9, 0.01) == 2
+    assert scores[0] == 0.5 && scores[1] == 0.5
+}
+
+// q is aligned to the retained target ids by the caller. A rejected proposal
+// draws from the positive part of P-Q, not a second copy of P.
+@export("raptor_verify")
+pub fn verify(mut p: [f32], q: [f32], proposed: u64, q_d: f32, mut rng: u64) -> u64 {
+    if p.len() == 0 || p.len() != q.len() {
+        return 0
+    }
+    let p_d = if proposed < p.len() { p[proposed] } else { 0.0f32 }
+    if q_d > 0.0 && draw(mut rng) * q_d < p_d {
+        return p.len()
+    }
+    let total: f32 = 0.0
+    for i in 0..p.len() {
+        let residual = std.f32.max(p[i] - q[i], 0.0)
+        p[i] = residual
+        total += residual
+    }
+    if total > 0.0 { pick(p, total, mut rng) } else { 0 }
+}
+
+test "ties and masked logits" {
+    assert argmax([std.f32.NEG_INFINITY, -1.0f32, -1.0f32]) == 1
+    assert argmax([]) == 0
+}
+
+test "a pruned draft consumes no draw" {
+    let rng: u64 = 42
+    let likely: f32 = 0.3
+    let s: Vec<f32> = [0.0, 0.0]
+    assert propose(mut s.slice_mut(0, 2), 0.6, 0.2, false, mut likely, mut rng) == 2
+    assert rng == 42
+}
+
+test "residual sampling excludes the rejected token" {
+    let p: Vec<f32> = [0.0, 1.0]
+    let q: Vec<f32> = [1.0, 0.0]
+    let rng: u64 = 42
+    assert verify(mut p.slice_mut(0, 2), q, 0, 1.0, mut rng) == 1
+    assert verify(mut p.slice_mut(0, 2), [0.0f32, 1.0f32], 1, 1.0, mut rng) == 2
+}
+
+// Only one label per generated token. The caller sorts the bounded history,
+// so out-of-vocabulary IDs can be ignored without a vocabulary-sized bitmap.
+priv fn penalties(mut logits: [f32], recent: [u32], repeat: f32, presence: f32, frequency: f32) {
+    let i: u64 = 0
+    while i < recent.len() {
+        let start = i
+        let id = recent[i].to_u64()
+        i += 1
+        while i < recent.len() && recent[i] == recent[start] {
+            i += 1
+        }
+        if id < logits.len() && logits[id].is_finite() {
+            let value = logits[id]
+            let scaled = if value > 0.0 { value / repeat } else { value * repeat }
+            logits[id] = scaled - ((i - start).to_f32() * frequency + presence)
+        }
+    }
+}
+
+@export("raptor_prefix")
+pub fn prefix(drafts: [u32], targets: [u32]) -> u64 {
+    let i: u64 = 0
+    while i < drafts.len() && i < targets.len() && drafts[i] == targets[i] {
+        i += 1
+    }
+    i
+}
+
+@export("raptor_mask")
+pub fn mask(mut row: [f32], bits: [u64]) {
+    for i in 0..row.len() {
+        if bits[i / 64] & (1u64 << (i % 64)) == 0 {
+            row[i] = std.f32.NEG_INFINITY
+        }
+    }
+}
+
+test "repeat penalties combine duplicate IDs, ignore absent tokens and preserve masks" {
+    let logits: Vec<f32> = [2.0, -1.0, 4.0]
+    mask(mut logits.slice_mut(0, 3), [3])
+    penalties(mut logits.slice_mut(0, 3), [0,0,1,2,12], 2.0, 1.0, 0.5)
+    assert logits[0] == -1.0 && logits[1] == -3.5 && logits[2] == std.f32.NEG_INFINITY
+}
+
+test "verification stops at the first mismatch and excludes the bonus token" {
+    assert prefix([1,2,3], [1,2,9,4]) == 2
+    assert prefix([1,2,3], [1,2,3,4]) == 3
+    assert prefix([1,2,3], []) == 0
+}

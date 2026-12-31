@@ -667,6 +667,62 @@ fn finish_slots(engine: &mut NativeEngine, slots: &mut [ActiveSlot]) {
     panic!("synthetic slots did not finish within 32 steps");
 }
 
+#[test]
+fn bounded_pending_prefill_interleaves_decode_and_retries_cleanly() {
+    let path = fixture();
+    let mut engine = load(&path);
+    let mut first = text_request("abcdef");
+    first.max_tokens = 24;
+    let second = text_request(&"ghijklm".repeat(12));
+    let mut reference = load(&path);
+    let expected = [first.clone(), second.clone()].map(|req| {
+        reference.clear_kv();
+        reference.generate(&req, |_, _| true).unwrap()
+    });
+    let mut live = vec![engine.open_slot(first).unwrap()];
+    assert_eq!(engine.step_slots(&mut live, |_, _, _| true).unwrap(), [false]);
+    assert_eq!(live[0].gen_tokens.len(), 1);
+
+    // Cancel a partially evaluated prompt. Its retry must not adopt dirty rows.
+    let mut cancelled = second.clone();
+    cancelled.control = RequestControl::default();
+    let signal = cancelled.control.clone();
+    let mut pending = engine.begin_slot_chunked(cancelled).unwrap();
+    let budget = crate::batch_prefill_chunk(engine.prefill_chunk_hint(), Some(9));
+    assert!(!engine.advance_prefill(&mut pending, budget).unwrap());
+    signal.cancel();
+    assert!(matches!(engine.advance_prefill(&mut pending, budget), Err(EngineError::Cancelled)));
+    engine.abort_pending(pending);
+
+    let mut pending = engine.begin_slot_chunked(second).unwrap();
+    pending.defer_drafter();
+    let mut steps = 0;
+    loop {
+        let before = pending.remaining();
+        let complete = engine.advance_prefill(&mut pending, budget).unwrap();
+        assert!((1..=budget).contains(&(before - pending.remaining())));
+        if complete {
+            live.push(engine.finish_slot(pending).unwrap());
+            break;
+        }
+        let generated = live[0].gen_tokens.len();
+        assert_eq!(engine.step_slots(&mut live, |_, _, _| true).unwrap(), [false]);
+        assert_eq!(live[0].gen_tokens.len(), generated + 1);
+        steps += 1;
+    }
+    assert!(steps >= 2);
+    finish_slots(&mut engine, &mut live);
+    for (slot, expected) in live.into_iter().zip(expected) {
+        let actual = engine.close_slot(slot);
+        assert_eq!(actual.tokens, expected.tokens);
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(actual.finish_reason, expected.finish_reason);
+    }
+    drop(reference);
+    drop(engine);
+    std::fs::remove_file(path).unwrap();
+}
+
 fn boundary_request(engine: &NativeEngine, suffix: &str) -> GenRequest {
     for pad in 0..PAGE_TOKENS {
         let req = text_request(&format!("{}{suffix}", "z".repeat(pad)));

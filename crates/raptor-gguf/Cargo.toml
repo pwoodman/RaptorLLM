@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+blood = ["dep:raptor-blood"]
+
 [dependencies]
+raptor-blood = { workspace = true, optional = true }
 memmap2.workspace = true
 libc.workspace = true
 half.workspace = true

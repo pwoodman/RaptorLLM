@@ -23,6 +23,10 @@ else:
     import bench_control
     import gpu_bench
 
+MUSE_DFLASH = (
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 1883980192,
+    "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+)
 BASELINE_MODELS = ("Muse", "Qwen")
 MODELS = {
     "Muse": (
@@ -51,7 +55,7 @@ def isolated_environment(home):
 
 
 @contextmanager
-def library(name, source=None, staging=None):
+def library(name, source=None, staging=None, *, dflash=None):
     sub, files = MODELS[name]
     if source is None and sub is None:
         raise ValueError(f"{name} requires an explicit model directory")
@@ -72,6 +76,15 @@ def library(name, source=None, staging=None):
             os.link(src, target)
             if not target.samefile(src) or target.stat().st_size != size:
                 raise ValueError("Isolated file size mismatch")
+        if dflash is not None:
+            filename, size, digest = MUSE_DFLASH
+            if name != "Muse" or dflash.name != filename or not dflash.is_file() or dflash.stat().st_size != size:
+                raise ValueError("Expected the approved Muse target and DFlash2 file")
+            linked = models / filename
+            os.link(dflash.resolve(strict=True), linked)
+            with linked.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                    raise ValueError("Unexpected DFlash2 revision")
         yield models / files[0][0], isolated_environment(tmp)
 
 
@@ -455,7 +468,7 @@ def sustained_batch(chat, size, tokens):
                 passed=all(n == tokens for n in counts) and all(r["text"] for r in results))
 
 
-def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_tokens=0):
+def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_tokens=0, expected_backend="vulkan"):
     status = "/v1/raptor/status"
     endpoint = "/v1/chat/completions"
 
@@ -531,7 +544,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
     record(
         dict(
             task="placement",
-            passed="vulkan" in active["backend"].lower(),
+            passed=expected_backend in active["backend"].lower(),
             active=active,
         )
     )
@@ -800,7 +813,7 @@ def soak(call, ids, ctx, hours, memory_budget, baseline, record):
                     passed=unloaded and max(delta.values()) <= memory_budget * 1024**2))
 
 
-def native_window(a, model, mid, env, record):
+def native_window(a, model, mid, env, record, expected_backend="vulkan"):
     report = a.out / (mid + "-desktop.json")
     cmd = [a.folder / "RaptorLLM.exe", "--gpu", a.gpu, "--max-ctx", str(a.max_ctx),
            "--models-dir", model.parent, "--smoke-model", mid, "--smoke-report", report]
@@ -812,10 +825,12 @@ def native_window(a, model, mid, env, record):
     marks = [data.get(key) for key in ("stop_ack_ms", "prefill_drain_ms", "retry_ready_ms")]
     usage = data.get("retry_usage") or {}
     prompt = usage.get("prompt_tokens_details", {})
+    if model.with_name(MUSE_DFLASH[0]).is_file():
+        record(dict(task="native_dflash", passed=b"DFlash-2 drafter attached" in proc.stderr))
     record(dict(task="native_window", seconds=time.monotonic() - started, report=data,
                 passed=proc.returncode == 0 and data.get("error") == "" and data.get("unloaded") is True
                 and data.get("version") == (a.folder / "version.txt").read_text(encoding="utf-8").strip()
-                and data.get("model") == mid and "vulkan" in data.get("backend", "").lower()
+                and data.get("model") == mid and expected_backend in data.get("backend", "").lower()
                 and selected_gpu(data, a.gpu) and "hello" in data.get("reply", "").lower()
                 and "cobalt" in data.get("retry_reply", "").lower() and usage.get("prompt_tokens", 0) >= 4096
                 and prompt.get("cached_tokens") == 0 and prompt.get("dropped_tokens") == 0
@@ -903,6 +918,9 @@ def main():
     parser.add_argument("--folder", type=Path, required=True)
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--muse-backend", choices=["llama-hip", "llama-cuda"],
+                        help="Require this in-process backend in the Muse CLI, desktop, and API")
+    parser.add_argument("--muse-dflash", type=Path, help="Verify and stage the approved DFlash2 file for Muse only")
     parser.add_argument("--muse-dir", type=Path, help="Directory containing the approved Muse file")
     parser.add_argument("--qwen-dir", type=Path, help="Directory containing both approved Qwen shards")
     parser.add_argument("--ora-dir", type=Path, help="Directory containing the approved Muse Ora file")
@@ -927,6 +945,8 @@ def main():
         default=[2048, 4096, 8192, 16384, 32768, 65536],
     )
     parser.add_argument("--max-ctx", type=int, default=16384)
+    parser.add_argument("--reservation-timeout", type=int, default=0,
+                        help="Seconds to wait for the shared GPU reservation before starting validation")
     parser.add_argument("--batch-tokens", type=int, default=0,
                         help="Also time synchronized longer completions per client")
     parser.add_argument(
@@ -943,6 +963,12 @@ def main():
         help="One retrieval per context, skipping repeat and edit probes",
     )
     a = parser.parse_args()
+    if a.muse_backend and ("Muse" not in a.models or a.compare_plain_to or a.switch):
+        parser.error("--muse-backend requires Muse and a separate run from Vulkan parity or switch tests")
+    if a.muse_dflash and ("Muse" not in a.models or a.compare_plain_to or a.switch):
+        parser.error("--muse-dflash requires Muse and a separate run from plain or switch tests")
+    if a.reservation_timeout < 0:
+        parser.error("Expected a nonnegative reservation timeout")
     if a.batch_tokens < 0 or a.batch_tokens > a.max_ctx - 512:
         parser.error("Invalid batch completion length")
     if a.switch and not set(BASELINE_MODELS).issubset(a.models):
@@ -965,9 +991,9 @@ def main():
             parser.error("--opencode needs the native opencode.exe")
     if min(a.contexts + [a.max_ctx]) < 1024:
         parser.error("Minimum context 1024")
-    a.out.mkdir(parents=True, exist_ok=False)
     failures = []
-    with bench_control.reservation():
+    with bench_control.reservation(a.reservation_timeout):
+        a.out.mkdir(parents=True, exist_ok=False)
         if a.opencode:
             bench_control.idle(300)
             artifacts = ("RaptorLLM.exe", "raptor-cli.exe", "raptor-server.exe")
@@ -999,12 +1025,19 @@ def main():
                         record(dict(task=task, passed=False, reason=str(err)))
 
                 try:
-                    with library(name, model_source(a, name), a.staging_dir) as (model, env):
+                    draft = a.muse_dflash if name == "Muse" else None
+                    with library(name, model_source(a, name), a.staging_dir, dflash=draft) as (model, env):
                         env["XDG_CACHE_HOME"] = str(a.out.resolve() / "pipelines")
                         bench_control.idle(300)
                         mid = model.name.removesuffix(".gguf").split("-00001-of-")[0]
-                        if a.opencode:
-                            attempt("native_window", native_window, a, model, mid, env, record)
+                        if draft:
+                            env["RAPTOR_DFLASH_SAMPLING"] = "greedy"
+                        backend = a.muse_backend if name == "Muse" else None
+                        expected_backend = backend or "vulkan"
+                        if backend:
+                            env["RAPTOR_LLAMA_BACKEND"] = backend.removeprefix("llama-")
+                        if a.opencode or draft or backend:
+                            attempt("native_window", native_window, a, model, mid, env, record, expected_backend)
                             bench_control.idle(300)
                         cmd = [
                             a.folder / "raptor-cli.exe",
@@ -1014,7 +1047,7 @@ def main():
                             "--model",
                             model,
                             "--backend",
-                            "vk",
+                            backend or "vk",
                             "--temp",
                             "0",
                             "--no-think",
@@ -1027,6 +1060,8 @@ def main():
                             "--prompt",
                             "Answer with the capital city of France.",
                         ]
+                        if draft:
+                            cmd.extend(["--dflash-model", model.with_name(draft.name)])
                         proc = subprocess.run(
                             cmd, env=env, capture_output=True, timeout=480
                         )
@@ -1036,7 +1071,8 @@ def main():
                             dict(
                                 task="cli",
                                 passed=proc.returncode == 0 and b"paris" in proc.stdout.lower()
-                                and b"vulkan" in proc.stderr.lower() and model.name.encode() in proc.stderr
+                                and b" on " + expected_backend.encode() in proc.stderr.lower() and model.name.encode() in proc.stderr
+                                and (not draft or b"DFlash-2 drafter attached" in proc.stderr)
                                 and (name != "Qwen" or b"MTP head attached" in proc.stderr),
                             )
                         )
@@ -1047,11 +1083,19 @@ def main():
                             a.gpu,
                             a.max_ctx,
                             a.out / (name + ".log"),
+                            count=2 if draft else 1,
                         ) as (call, discovered):
-                            if discovered != mid:
-                                raise RuntimeError(f"Expected model {mid}, discovered {discovered}")
-                            if a.opencode:
+                            expected = sorted([mid, draft.stem]) if draft else mid
+                            if discovered != expected:
+                                raise RuntimeError(f"Expected {expected}, discovered {discovered}")
+                            if a.opencode or draft or backend:
                                 attempt("package_routes", package_routes, call, mid, a.gpu, record)
+                            if draft:
+                                active = call("/v1/raptor/status").get("active") or {}
+                                memory = active.get("draft_memory") or {}
+                                record(dict(task="api_dflash", passed=active.get("id") == mid
+                                            and (memory.get("dflash_device_bytes") or 0) > 0))
+                            if a.opencode:
                                 attempt("opencode_read", lambda: record(
                                     opencode_tool(call, mid, a.opencode, a.out / (name + "-opencode"), a.max_ctx)
                                 ))
@@ -1065,6 +1109,7 @@ def main():
                                 record,
                                 a.contexts,
                                 a.clients,
+                                expected_backend=expected_backend,
                                 repeat_edits=not a.single_retrieval,
                                 batch_tokens=a.batch_tokens,
                             )

@@ -2,7 +2,7 @@
 //!
 //! Shares the target model's `VkContext`, `token_embd`, and `output` (LM head) weights so no large
 //! embedding or vocabulary tables are duplicated. When free VRAM is tight (e.g. a 14.6 GiB target on a
-//! 12 GB card), DFlash weights are placed in host-visible GTT so zero target layers are evicted from VRAM.
+//! 12 GB card), excess DFlash matrices spill to host-visible GTT so zero target layers are evicted from VRAM.
 //!
 //! References: `llama.cpp/src/models/dflash.cpp` and `dflash2.cpp`.
 
@@ -108,6 +108,7 @@ pub struct DFlashDrafter {
     ctx_pos: usize,
     /// Drafts end before a token that the drafter gives less than this chance of being reached and kept (0 = never).
     min_likely: f32,
+    greedy_proposals: bool,
     /// Most tokens per draft.
     draft_cap: usize,
     /// Number of valid cached context positions (capped at `sliding_window`).
@@ -143,11 +144,20 @@ fn upload_opt_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Result<Opti
     }
 }
 
-fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Wt, EngineError> {
+fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, budget: &mut u64) -> Result<Wt, EngineError> {
     let ti = req_t(g, name)?;
     let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
     let raw = g.tensor_data(ti);
-    let buf = if gtt {
+    #[cfg(feature = "blood")]
+    let admit = crate::blood::dflash::place(budget, ti.n_bytes);
+    #[cfg(not(feature = "blood"))]
+    let admit = if ti.n_bytes <= *budget {
+        *budget -= ti.n_bytes;
+        true
+    } else {
+        false
+    };
+    let buf = if !admit {
         ctx.create_gtt_buffer_from_slice(raw)
     } else {
         match ctx.create_device_buffer(raw.len().max(4) as u64) {
@@ -167,37 +177,17 @@ fn upload_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Resul
     })
 }
 
-fn upload_opt_wt(ctx: &Arc<VkContext>, g: &GgufFile, name: &str, gtt: bool) -> Result<Option<Wt>, EngineError> {
-    match g.tensor(name) {
-        Some(_) => Ok(Some(upload_wt(ctx, g, name, gtt)?)),
-        None => Ok(None),
-    }
-}
-
 impl DFlashDrafter {
-    /// Try to discover a `dflash-*.gguf` sibling next to `model_path` (or via `RAPTOR_DFLASH_MODEL`),
+    /// Load a previously resolved draft file
     /// and load it if it matches the target model's embedding dimension and vocabulary.
-    pub fn try_load(
-        model_path: &Path,
+    pub(crate) fn try_load(
+        dflash_path: &Path,
         target_n_embd: usize,
         target_n_vocab: usize,
         target_n_layer: usize,
         shared: (Arc<VkContext>, Arc<Buffer>, WType, u32, u32, Arc<Buffer>, WType, u32, u32),
     ) -> Option<Self> {
-        if std::env::var("RAPTOR_DFLASH").is_ok_and(|v| v == "0") {
-            return None;
-        }
-        let dflash_path = if let Ok(p) = std::env::var("RAPTOR_DFLASH_MODEL") {
-            let pb = std::path::PathBuf::from(p);
-            if pb.exists() {
-                pb
-            } else {
-                return None;
-            }
-        } else {
-            find_dflash_sibling(model_path)?
-        };
-        let g = match GgufFile::open(&dflash_path) {
+        let g = match GgufFile::open(dflash_path) {
             Ok(g) => Arc::new(g),
             Err(e) => {
                 eprintln!("raptor: failed to open DFlash drafter {}: {e}", dflash_path.display());
@@ -272,32 +262,29 @@ impl DFlashDrafter {
             .iter()
             .map(|&v| v as usize)
             .collect();
+        if mask_token_id as usize >= target_n_vocab || block_size < 2 || sliding_window == 0 {
+            return Err(EngineError::Unsupported("dflash: invalid mask, block or window".into()));
+        }
         if target_layers.is_empty() || target_layers.iter().any(|&l| l >= target_n_layer) {
             return Err(EngineError::Unsupported("dflash: invalid target_layers".into()));
         }
 
-        // Decide VRAM vs GTT placement for DFlash weights: put in VRAM only if there is ample free VRAM
-        // after the target model is already loaded; otherwise place in GTT so target layers stay resident.
-        let wt_bytes: u64 = g
-            .tensors
-            .iter()
-            .filter(|t| !t.name.starts_with("selector_predecessor") && !t.name.starts_with("selector_successor"))
-            .map(|t| t.n_bytes)
-            .sum();
+        // The target and its verify buffers are already resident. Leave headroom
+        // for the draft KV ring, scratch, norms, staging and driver allocations.
         let force_gtt = std::env::var("RAPTOR_DFLASH_GTT").is_ok_and(|v| v != "0");
         let free_vram = crate::gpu_mem::amd_telemetry(&ctx)
             .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes))
             .or_else(|| crate::gpu_mem::free_vram(&ctx))
             .unwrap_or(0);
-        let use_gtt = force_gtt || free_vram < wt_bytes + (768u64 << 20);
-        eprintln!(
-            "raptor: dflash weights ({:.2} GiB) -> {} (free VRAM {:.2} GiB)",
-            wt_bytes as f64 / (1u64 << 30) as f64,
-            if use_gtt { "host memory (GTT)" } else { "VRAM" },
-            free_vram as f64 / (1u64 << 30) as f64,
-        );
+        let initial = if force_gtt { 0 } else { free_vram.saturating_sub(768u64 << 20) };
+        let mut budget = initial;
+        let mut matrix_bytes = 0u64;
+        let mut matrix = |name: &str| {
+            matrix_bytes += req_t(&g, name)?.n_bytes;
+            upload_wt(&ctx, &g, name, &mut budget)
+        };
 
-        let fc = upload_wt(&ctx, &g, "fc.weight", use_gtt)?;
+        let fc = matrix("fc.weight")?;
         let enc_norm = upload_f32(&ctx, &g, "enc.output_norm.weight")?;
         let output_norm = upload_f32(&ctx, &g, "output_norm.weight")?;
         let dummy_factors = ctx.create_device_buffer(4).map_err(be)?;
@@ -309,19 +296,19 @@ impl DFlashDrafter {
             layers.push(DFlashLayer {
                 attn_norm: upload_f32(&ctx, &g, &p("attn_norm.weight"))?,
                 attn_conv_base: upload_opt_f32(&ctx, &g, &p("attn_conv_base"))?,
-                attn_conv_proj: upload_opt_wt(&ctx, &g, &p("attn_conv_proj.weight"), use_gtt)?,
-                wq: upload_wt(&ctx, &g, &p("attn_q.weight"), use_gtt)?,
-                wk: upload_wt(&ctx, &g, &p("attn_k.weight"), use_gtt)?,
-                wv: upload_wt(&ctx, &g, &p("attn_v.weight"), use_gtt)?,
-                wo: upload_wt(&ctx, &g, &p("attn_output.weight"), use_gtt)?,
+                attn_conv_proj: g.tensor(&p("attn_conv_proj.weight")).map(|t| matrix(&t.name)).transpose()?,
+                wq: matrix(&p("attn_q.weight"))?,
+                wk: matrix(&p("attn_k.weight"))?,
+                wv: matrix(&p("attn_v.weight"))?,
+                wo: matrix(&p("attn_output.weight"))?,
                 q_norm: upload_opt_f32(&ctx, &g, &p("attn_q_norm.weight"))?,
                 k_norm: upload_opt_f32(&ctx, &g, &p("attn_k_norm.weight"))?,
                 ffn_norm: upload_f32(&ctx, &g, &p("ffn_norm.weight"))?,
                 ffn_conv_base: upload_opt_f32(&ctx, &g, &p("ffn_conv_base"))?,
-                ffn_conv_proj: upload_opt_wt(&ctx, &g, &p("ffn_conv_proj.weight"), use_gtt)?,
-                w_gate: upload_wt(&ctx, &g, &p("ffn_gate.weight"), use_gtt)?,
-                w_up: upload_wt(&ctx, &g, &p("ffn_up.weight"), use_gtt)?,
-                w_down: upload_wt(&ctx, &g, &p("ffn_down.weight"), use_gtt)?,
+                ffn_conv_proj: g.tensor(&p("ffn_conv_proj.weight")).map(|t| matrix(&t.name)).transpose()?,
+                w_gate: matrix(&p("ffn_gate.weight"))?,
+                w_up: matrix(&p("ffn_up.weight"))?,
+                w_down: matrix(&p("ffn_down.weight"))?,
                 k_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
                 v_cache: ctx.create_device_buffer(kv_buf_bytes).map_err(be)?,
             });
@@ -330,16 +317,35 @@ impl DFlashDrafter {
         let selector = if g.tensor("selector_hidden.weight").is_some() {
             let rank = g.arch_u64("selector_rank").unwrap_or(256) as usize;
             let top_k = g.arch_u64("selector_top_k").unwrap_or(16) as usize;
+            let prev = req_t(&g, "selector_predecessor.weight")?;
+            let next = req_t(&g, "selector_successor.weight")?;
+            let hidden = req_t(&g, "selector_hidden.weight")?;
+            if rank == 0
+                || top_k == 0
+                || top_k > target_n_vocab
+                || hidden.n_rows() != rank
+                || hidden.n_cols() != n_embd
+                || [prev, next].iter().any(|t| t.n_cols() != rank || t.n_rows() < target_n_vocab)
+            {
+                return Err(EngineError::Unsupported("dflash: inconsistent selector dimensions".into()));
+            }
             Some(DFlash2Selector {
-                hidden: upload_wt(&ctx, &g, "selector_hidden.weight", use_gtt)?,
-                prev_ti: req_t(&g, "selector_predecessor.weight")?.clone(),
-                next_ti: req_t(&g, "selector_successor.weight")?.clone(),
+                hidden: matrix("selector_hidden.weight")?,
+                prev_ti: prev.clone(),
+                next_ti: next.clone(),
                 rank,
                 top_k,
             })
         } else {
             None
         };
+
+        eprintln!(
+            "raptor: dflash matrix budget assigned {} of {} MiB to VRAM ({} MiB free before draft, remainder via GTT)",
+            (initial - budget) >> 20,
+            matrix_bytes >> 20,
+            free_vram >> 20
+        );
 
         let max_b = block_size.max(INJECT_CHUNK);
         let mk = |n_f32: usize| ctx.create_device_buffer((n_f32.max(1) * 4) as u64).map_err(be);
@@ -389,6 +395,7 @@ impl DFlashDrafter {
             sliding_window,
             ring_cap,
             min_likely: 0.0,
+            greedy_proposals: std::env::var("RAPTOR_DFLASH_SAMPLING").is_ok_and(|v| v == "greedy"),
             draft_cap: block_size.saturating_sub(1),
             fc,
             enc_norm,
@@ -583,6 +590,7 @@ impl DFlashDrafter {
         want: usize,
         temp: f32,
     ) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>), EngineError> {
+        let temp = if self.greedy_proposals { 0.0 } else { temp };
         let n_draft = want.min(self.max_drafts());
         if n_draft == 0 {
             return Ok((Vec::new(), Vec::new()));
@@ -829,6 +837,40 @@ impl DFlashDrafter {
                     (sg, 0, bytemuck::cast_slice_mut(&mut gates)),
                 ])
                 .map_err(be)?;
+                // Flat readback + mapped BF16 tables let Blood process the entire
+                // block in one call. Other quantizations use the GGUF row decoder.
+                #[cfg(feature = "blood")]
+                if sel.prev_ti.ty == raptor_gguf::GgmlType::BF16 && sel.next_ti.ty == raptor_gguf::GgmlType::BF16 {
+                    if let (Ok(prev), Ok(next)) = (
+                        bytemuck::try_cast_slice(self.g.tensor_data(&sel.prev_ti)),
+                        bytemuck::try_cast_slice(self.g.tensor_data(&sel.next_ti)),
+                    ) {
+                        let mut tokens = vec![0; n_draft];
+                        let n = crate::blood::dflash::selector(
+                            prev,
+                            next,
+                            &ids,
+                            &mut vals,
+                            &gates,
+                            &mut tokens,
+                            anchor_tok,
+                            temp,
+                            self.min_likely,
+                            &mut self.rng_state,
+                        );
+                        tokens.truncate(n);
+                        let dists = if temp.is_finite() && temp > 0.0 {
+                            ids.chunks_exact(k)
+                                .zip(vals.chunks_exact(k))
+                                .take(n)
+                                .map(|(i, v)| i.iter().copied().zip(v.iter().copied()).collect())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok((tokens, dists));
+                    }
+                }
                 let top_per_pos: Vec<Vec<(u32, f32)>> = (0..n_draft)
                     .map(|p| (0..k).map(|j| (ids[p * k + j], vals[p * k + j])).collect())
                     .collect();
@@ -859,6 +901,7 @@ impl DFlashDrafter {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     fn splitmix_f32(state: &mut u64) -> f32 {
         *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = *state;
@@ -933,6 +976,7 @@ impl DFlashDrafter {
 
         let mut rng = self.rng_state;
         let sampled = temp.is_finite() && temp > 0.0;
+        #[cfg(not(feature = "blood"))]
         let inv_t = if sampled { 1.0 / temp.max(1e-6) } else { 1.0 };
         let mut out = Vec::with_capacity(n_draft);
         let mut dists = if sampled { Vec::with_capacity(n_draft) } else { Vec::new() };
@@ -950,7 +994,9 @@ impl DFlashDrafter {
                 cond[r] = prev_vec[r] * g_row[r];
             }
             let cands = &top_per_pos[pos];
+            #[cfg(not(feature = "blood"))]
             let mut best_idx = 0usize;
+            #[cfg(not(feature = "blood"))]
             let mut best_score = f32::NEG_INFINITY;
             for (ci, &(cand_id, unary)) in cands.iter().enumerate() {
                 let n_off = cand_id as usize * next_rb;
@@ -966,44 +1012,59 @@ impl DFlashDrafter {
                 };
                 let sc = unary + trans;
                 scores[ci] = sc;
+                #[cfg(not(feature = "blood"))]
                 if sc > best_score {
                     best_score = sc;
                     best_idx = ci;
                 }
             }
-            if self.min_likely > 0.0 {
-                // Decided before the token is drawn: a cut that depended on it would skew sampled text.
-                let sum: f32 = scores[..cands.len()].iter().map(|s| ((s - best_score) * inv_t).exp()).sum();
-                likely /= sum.max(1.0);
-                if pos > 0 && likely < self.min_likely {
+            #[cfg(feature = "blood")]
+            let chosen_id = {
+                let index = crate::blood::propose(&mut scores[..cands.len()], temp, self.min_likely, pos == 0, &mut likely, &mut rng);
+                if index == cands.len() {
                     break;
                 }
-            }
-            let chosen_id = if sampled {
-                let mut sum = 0.0f32;
-                let mut dist = Vec::with_capacity(cands.len());
-                for (ci, &(cand_id, _)) in cands.iter().enumerate() {
-                    let w = ((scores[ci] - best_score) * inv_t).exp();
-                    sum += w;
-                    dist.push((cand_id, w));
+                if sampled {
+                    dists.push(cands.iter().zip(&scores).map(|(c, &weight)| (c.0, weight)).collect());
                 }
-                let inv_sum = 1.0 / sum.max(1e-30);
-                for (_, w) in &mut dist {
-                    *w *= inv_sum;
-                }
-                let mut u = Self::splitmix_f32(&mut rng);
-                let mut pick = dist[dist.len() - 1].0;
-                for &(cand_id, p) in &dist {
-                    u -= p;
-                    if u <= 0.0 {
-                        pick = cand_id;
+                cands[index].0
+            };
+            #[cfg(not(feature = "blood"))]
+            let chosen_id = {
+                if self.min_likely > 0.0 {
+                    // Decided before the token is drawn: a cut that depended on it would skew sampled text.
+                    let sum: f32 = scores[..cands.len()].iter().map(|s| ((s - best_score) * inv_t).exp()).sum();
+                    likely /= sum.max(1.0);
+                    if pos > 0 && likely < self.min_likely {
                         break;
                     }
                 }
-                dists.push(dist);
-                pick
-            } else {
-                cands[best_idx].0
+                if sampled {
+                    let mut sum = 0.0f32;
+                    let mut dist = Vec::with_capacity(cands.len());
+                    for (ci, &(cand_id, _)) in cands.iter().enumerate() {
+                        let w = ((scores[ci] - best_score) * inv_t).exp();
+                        sum += w;
+                        dist.push((cand_id, w));
+                    }
+                    let inv_sum = 1.0 / sum.max(1e-30);
+                    for (_, w) in &mut dist {
+                        *w *= inv_sum;
+                    }
+                    let mut u = Self::splitmix_f32(&mut rng);
+                    let mut pick = dist[dist.len() - 1].0;
+                    for &(cand_id, p) in &dist {
+                        u -= p;
+                        if u <= 0.0 {
+                            pick = cand_id;
+                            break;
+                        }
+                    }
+                    dists.push(dist);
+                    pick
+                } else {
+                    cands[best_idx].0
+                }
             };
             out.push(chosen_id);
             prev_tok = chosen_id as usize;
@@ -1015,15 +1076,25 @@ impl DFlashDrafter {
 
 /// True if a matching `dflash-*.gguf` sibling (or `RAPTOR_DFLASH_MODEL`) is available and DFlash is not disabled.
 pub fn has_dflash_for(model_path: &Path) -> bool {
-    if std::env::var("RAPTOR_DFLASH").is_ok_and(|v| v == "0") {
-        return false;
-    }
-    if let Ok(p) = std::env::var("RAPTOR_DFLASH_MODEL") {
-        return std::path::Path::new(&p).exists();
-    }
-    find_dflash_sibling(model_path).is_some()
+    resolve(model_path, None).is_some()
 }
 
+/// Resolve once per load. An explicit override never falls through to a
+/// different file. A local sibling takes priority over a catalog match.
+pub(crate) fn resolve(model: &Path, catalog: Option<&Path>) -> Option<std::path::PathBuf> {
+    if std::env::var("RAPTOR_DFLASH").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    if let Some(path) = std::env::var_os("RAPTOR_DFLASH_MODEL") {
+        return Some(std::path::PathBuf::from(path)).filter(|p| p.is_file());
+    }
+    find_dflash_sibling(model).or_else(|| catalog.filter(|p| p.is_file()).map(Path::to_owned))
+}
+
+#[cfg(feature = "blood")]
+use crate::blood::dflash::window as window_left;
+
+#[cfg(not(feature = "blood"))]
 /// How many positions right before `n` a ring of `cap` that was written up to `end` still holds, at most `window`.
 fn window_left(n: usize, end: usize, cap: usize, window: usize) -> usize {
     n.saturating_sub(end.saturating_sub(cap)).min(window)
@@ -1050,7 +1121,7 @@ pub fn drafter_fits(drafter: &str, model: &str) -> bool {
 }
 
 /// The drafter next to `model_path` that belongs to it, the smallest (fastest) file if there are several.
-fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBuf> {
     let dir = model_path.parent()?;
     let stem = model_path.file_stem()?.to_str()?.to_ascii_lowercase();
     if is_drafter_name(&stem) {

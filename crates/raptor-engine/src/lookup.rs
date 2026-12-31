@@ -1,6 +1,7 @@
 //! Prompt-lookup drafts: the tokens that followed an earlier occurrence of the latest ones, and when they are worth a try.
 
 /// The longest match that is told apart; a copied passage reaches it soon.
+#[cfg(any(test, not(feature = "blood")))]
 const MAX_MATCH: usize = 32;
 
 /// Opt-in verification width, including the already chosen token. Allocate at load time.
@@ -34,6 +35,7 @@ pub(crate) fn block_draft(tokens: &[u32], prompt_len: usize, rows: usize) -> Opt
 const BLOCK_MATCH: usize = 16;
 const BLOCK_MIN_ROWS: usize = 64;
 
+#[cfg(not(feature = "blood"))]
 fn block_from_source<'a>(source: &'a [u32], suffix: &[u32], rows: usize) -> Option<&'a [u32]> {
     let start = source.windows(BLOCK_MATCH).rposition(|s| s == suffix)?;
     let tail = &source[start + BLOCK_MATCH..];
@@ -50,6 +52,7 @@ pub(crate) fn numbered_block_draft<'a>(sources: &'a [Vec<u32>], generated: &[u32
     sources.iter().find_map(|source| block_from_source(source, suffix, rows))
 }
 
+#[cfg(not(feature = "blood"))]
 /// Finds the most recent earlier occurrence of the longest suffix n-gram (6-gram, then 4-gram for precision on repetitive
 /// code/JSON, falling back to 3-gram; shorter matches are too noisy) of `tokens`. Returns up to `k` tokens that followed it
 /// and how many tokens before them match, at most `MAX_MATCH`.
@@ -106,7 +109,10 @@ mod recency;
 /// Only observe tokens already committed by the caller. A slot collision or a
 /// contradictory successor starts a new run of evidence.
 pub(crate) struct Successors {
+    #[cfg(not(feature = "blood"))]
     entries: Box<[(u32, u32, u32)]>,
+    #[cfg(feature = "blood")]
+    entries: Box<[crate::blood::Edge]>,
     indexed: usize,
 }
 
@@ -119,7 +125,7 @@ impl Successors {
 
     pub fn new() -> Self {
         Self {
-            entries: vec![(0, 0, 0); Self::SIZE].into_boxed_slice(),
+            entries: vec![Default::default(); Self::SIZE].into_boxed_slice(),
             indexed: 0,
         }
     }
@@ -129,20 +135,25 @@ impl Successors {
     pub fn propose(&mut self, history: &[u32], room: usize) -> (Vec<u32>, usize) {
         let (mut chain, matched) = lookup_draft(history, room);
         if room > 0 && chain.is_empty() && !history.is_empty() {
-            for pair in history[self.indexed.saturating_sub(1)..].windows(2) {
-                let (from, next) = (pair[0], pair[1]);
-                let slot = &mut self.entries[from as usize % Self::SIZE];
-                if (slot.0, slot.1) == (from, next) {
-                    slot.2 = (slot.2 + 1).min(3);
-                } else {
-                    *slot = (from, next, 1);
+            #[cfg(feature = "blood")]
+            chain.extend(crate::blood::successor(&mut self.entries, &mut self.indexed, history));
+            #[cfg(not(feature = "blood"))]
+            {
+                for pair in history[self.indexed.saturating_sub(1)..].windows(2) {
+                    let (from, next) = (pair[0], pair[1]);
+                    let slot = &mut self.entries[from as usize % Self::SIZE];
+                    if (slot.0, slot.1) == (from, next) {
+                        slot.2 = (slot.2 + 1).min(3);
+                    } else {
+                        *slot = (from, next, 1);
+                    }
                 }
-            }
-            self.indexed = history.len();
-            let id = history[history.len() - 1];
-            let (from, next, count) = self.entries[id as usize % Self::SIZE];
-            if from == id && count == 3 {
-                chain.push(next);
+                self.indexed = history.len();
+                let id = history[history.len() - 1];
+                let (from, next, count) = self.entries[id as usize % Self::SIZE];
+                if from == id && count == 3 {
+                    chain.push(next);
+                }
             }
         }
         (chain, matched)
@@ -196,6 +207,7 @@ pub(crate) struct SuffixIndex {
 impl SuffixIndex {
     const WINDOW: usize = 32768;
     const BUCKETS: usize = 8192;
+    #[cfg(not(feature = "blood"))]
     const SCAN: usize = 64;
 
     pub fn new() -> Self {
@@ -206,6 +218,7 @@ impl SuffixIndex {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     fn bucket(ids: &[u32], end: usize) -> usize {
         ids[end - 3..end]
             .iter()
@@ -213,6 +226,12 @@ impl SuffixIndex {
             % Self::BUCKETS
     }
 
+    #[cfg(feature = "blood")]
+    pub fn propose(&mut self, ids: &[u32], cap: usize) -> (Vec<u32>, usize) {
+        crate::blood::suffix(ids, cap, &mut self.heads, &mut self.prev, &mut self.indexed)
+    }
+
+    #[cfg(not(feature = "blood"))]
     /// The caller invalidates on a context shift. Only index positions with a committed successor.
     pub fn propose(&mut self, ids: &[u32], cap: usize) -> (Vec<u32>, usize) {
         let end = ids.len();
@@ -285,6 +304,7 @@ impl SuffixIndex {
 /// So steps are timed, and the more time drafts have lost, the longer a match has to be. A copied passage has long matches
 /// after a few tokens and wins the time back.
 #[derive(Debug)]
+#[repr(C)]
 pub(crate) struct LookupGate {
     /// Seconds of a plain step, 0 until one was timed.
     plain: f64,
@@ -304,6 +324,7 @@ impl Default for LookupGate {
     }
 }
 
+#[cfg(not(feature = "blood"))]
 impl LookupGate {
     /// A verify up to this many plain steps long may go wrong now and then.
     const CHEAP: f64 = 1.25;
@@ -348,6 +369,9 @@ impl LookupGate {
         self.owed = (self.owed + cost - tokens as f64).clamp(-Self::CREDIT, 10.0);
     }
 }
+
+#[cfg(feature = "blood")]
+pub(crate) use crate::blood::{block_from_source, lookup_draft};
 
 #[cfg(test)]
 mod tests {

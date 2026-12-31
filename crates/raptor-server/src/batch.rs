@@ -38,13 +38,13 @@ struct QueuedJob {
 fn prefill_chunk(native: usize) -> usize {
     static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let cap = *CAP.get_or_init(|| std::env::var("RAPTOR_BATCH_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()));
-    cap.map_or(native, |c: usize| c.clamp(1, native)).min(64)
+    raptor_engine::batch_prefill_chunk(native, cap)
 }
 
 // Combine short queued prompts within one native token budget. Never
 // split a second prompt to fill leftover space or wait for arrivals.
 fn admit_next(remaining: usize, budget: usize, elapsed: std::time::Duration) -> bool {
-    remaining > 0 && remaining <= budget && elapsed < std::time::Duration::from_millis(50)
+    raptor_engine::batch_admit(remaining, budget, elapsed)
 }
 
 fn admitted_prefill(remaining: usize, budget: usize) -> usize {
@@ -454,11 +454,19 @@ impl BatchCoordinator {
             // moves to a slot as soon as another one arrives.
             let hybrid = active.engine.cfg.is_hybrid;
             let hand_over = active.engine.can_hand_over() && !Self::always_solo();
-            let alone = active.engine.slots_only_when_concurrent(&first_job.greq)
-                && ((hand_over && active.engine.solo_after_overlap()) || !self.recent_overlap())
-                && !self.waiting(&target_model, false);
+            let concurrent = active.engine.slots_only_when_concurrent(&first_job.greq);
+            let solo = raptor_engine::request::Routing {
+                multi: active.engine.supports_multi_slot(),
+                solo: active.engine.needs_solo(&first_job.greq),
+                concurrent,
+                handover: hand_over,
+                resume: active.engine.solo_after_overlap(),
+                overlap: self.recent_overlap(),
+                queued: concurrent && self.waiting(&target_model, false),
+            }
+            .route_solo();
             let mut live: Vec<LiveJob> = Vec::new();
-            if !active.engine.supports_multi_slot() || alone || active.engine.needs_solo(&first_job.greq) {
+            if solo {
                 if let Some(trace) = &first_trace {
                     trace.admission(queue_wait_ms, 1);
                     trace.engine_admitted(&active.engine);
@@ -529,18 +537,16 @@ impl BatchCoordinator {
             )> = Vec::with_capacity(MAX_BATCH_SLOTS);
             while !live.is_empty() || !pending.is_empty() {
                 // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
-                while live.len() + pending.len() < MAX_BATCH_SLOTS {
-                    // No device memory was left for another hybrid sequence: do not re-tokenize the
-                    // waiting prompt every decode step, wait until a running slot finishes.
-                    if busy_at.is_some_and(|n| live.len() + pending.len() >= n) {
-                        break;
-                    }
+                // Wait for a slot to finish after memory pressure, and keep
+                // exclusive recurrent state with its pending prompt.
+                while raptor_engine::request::queue_ready(
+                    live.len(),
+                    pending.len(),
+                    MAX_BATCH_SLOTS,
+                    busy_at,
+                    active.engine.chunked_prefill_exclusive(),
+                ) {
                     busy_at = None;
-                    // A pending hybrid prompt owns the executor's working recurrent state: nothing else that
-                    // touches it (another prompt, an image request) may start until it completes.
-                    if active.engine.chunked_prefill_exclusive() && !pending.is_empty() {
-                        break;
-                    }
                     let next_opt = {
                         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                         q.iter()

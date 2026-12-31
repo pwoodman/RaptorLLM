@@ -46,6 +46,7 @@ impl SubmitPacer {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     fn layer_ns(&self, rows: usize, keys: usize) -> f64 {
         self.ns.get() * rows as f64 * (keys + BASE_KEYS) as f64
     }
@@ -57,30 +58,103 @@ impl SubmitPacer {
     }
 
     pub(crate) fn layers_up_to(&self, rows: usize, keys: usize, max_layers: usize) -> usize {
-        if !self.measured.get() && rows >= MIN_ROWS {
-            return 1;
+        #[cfg(feature = "blood")]
+        {
+            unsafe extern "C" {
+                fn raptor_submit_layers(
+                    ns: f64,
+                    measured: bool,
+                    rows: usize,
+                    keys: usize,
+                    maximum: usize,
+                    target: f64,
+                    base: usize,
+                    minimum: usize,
+                ) -> usize;
+            }
+            crate::blood::checked(unsafe {
+                raptor_submit_layers(
+                    self.ns.get(),
+                    self.measured.get(),
+                    rows,
+                    keys,
+                    max_layers,
+                    self.target_ns,
+                    BASE_KEYS,
+                    MIN_ROWS,
+                )
+            })
         }
-        ((self.target_ns / self.layer_ns(rows, keys)) as usize).clamp(1, max_layers.max(1))
+        #[cfg(not(feature = "blood"))]
+        {
+            if !self.measured.get() && rows >= MIN_ROWS {
+                return 1;
+            }
+            ((self.target_ns / self.layer_ns(rows, keys)) as usize).clamp(1, max_layers.max(1))
+        }
     }
 
     /// Rows for the next batch: `max`, halved while one layer over them would take too long.
     pub(crate) fn rows(&self, max: usize, pos: usize) -> usize {
-        let mut rows = max;
-        while rows >= 2 * MIN_ROWS && self.layer_ns(rows, pos + rows) > self.layer_max_ns {
-            rows /= 2;
+        #[cfg(feature = "blood")]
+        {
+            unsafe extern "C" {
+                fn raptor_submit_rows(ns: f64, maximum: usize, pos: usize, target: f64, base: usize, minimum: usize) -> usize;
+            }
+            crate::blood::checked(unsafe { raptor_submit_rows(self.ns.get(), max, pos, self.layer_max_ns, BASE_KEYS, MIN_ROWS) })
         }
-        rows
+        #[cfg(not(feature = "blood"))]
+        {
+            let mut rows = max;
+            while rows >= 2 * MIN_ROWS && self.layer_ns(rows, pos + rows) > self.layer_max_ns {
+                rows /= 2;
+            }
+            rows
+        }
     }
 
     /// A submission of `layers` layers took `t`.
     pub(crate) fn record(&self, layers: usize, rows: usize, keys: usize, t: Duration) {
-        if rows < MIN_ROWS || layers == 0 {
-            return;
+        #[cfg(feature = "blood")]
+        {
+            unsafe extern "C" {
+                fn raptor_record_time(
+                    old: f64,
+                    measured: &mut bool,
+                    layers: usize,
+                    rows: usize,
+                    keys: usize,
+                    elapsed: f64,
+                    base: usize,
+                    minimum: usize,
+                ) -> f64;
+            }
+            let mut measured = self.measured.get();
+            let ns = crate::blood::checked(unsafe {
+                raptor_record_time(
+                    self.ns.get(),
+                    &mut measured,
+                    layers,
+                    rows,
+                    keys,
+                    t.as_nanos() as f64,
+                    BASE_KEYS,
+                    MIN_ROWS,
+                )
+            });
+            self.ns.set(ns);
+            self.measured.set(measured);
         }
-        let ns = t.as_nanos() as f64 / (layers * rows * (keys + BASE_KEYS)) as f64;
-        // Slower than thought counts at once, faster only gradually (sliding-window layers are cheaper than full ones).
-        let old = if self.measured.replace(true) { self.ns.get() } else { ns };
-        self.ns.set(ns.max((ns + old) / 2.0));
+        #[cfg(not(feature = "blood"))]
+        {
+            if rows < MIN_ROWS || layers == 0 {
+                return;
+            }
+            let ns = t.as_nanos() as f64 / (layers * rows * (keys + BASE_KEYS)) as f64;
+            // Slower than thought counts at once, faster only gradually (sliding-window layers are cheaper than full ones).
+            let old = if self.measured.replace(true) { self.ns.get() } else { ns };
+            self.ns.set(ns.max((ns + old) / 2.0));
+        }
     }
 }
 

@@ -1,0 +1,179 @@
+namespace raptor
+
+// Select a single contiguous deletion in the original token vector. The
+// caller can close the gap in place. No vector of all message offsets.
+priv fn message_start(id: u32, markers: [u32]) -> bool {
+    for j in 0..markers.len() {
+        if markers[j] == id { return true }
+    }
+    false
+}
+
+@export("raptor_trim_prompt")
+pub fn trim_prompt(tokens: [u32], markers: [u32], context: u64, reserve: u64, mut head: u64) -> u64 {
+    let n = tokens.len()
+    let limit = std.num.max(1,context.saturating_sub(std.num.max(1,reserve)))
+    head = n
+    if n < context || n <= limit { return n }
+    head = std.num.clamp(limit / 4,1,512)
+    let fallback = n - (limit - head)
+    if markers.len() == 0 { return fallback }
+    let count = 0u64
+    let prefix = 0u64
+    let suffix = n
+    let last = n
+    let previous = n
+    for i in 0..n {
+        if !message_start(tokens[i],markers) { continue }
+        count += 1
+        if count == 2 { prefix = std.num.min(i,std.num.max(1,limit / 2)) }
+        if count >= 2 && suffix == n && i > prefix && n - i <= limit - prefix {
+            suffix = i
+        }
+        previous = last
+        last = i
+    }
+    if count < 3 || previous <= prefix { return fallback }
+    head = prefix
+    // Never drop an oversized last user turn in favour of the generation marker.
+    if n - previous > limit - head { n - (limit - head) } else { suffix }
+}
+
+@export("raptor_reply_reserve")
+pub fn reply_reserve(requested: u64, context: u64) -> u64 {
+    std.num.clamp(requested,1,std.num.max(1,context / 8))
+}
+
+@export("raptor_protected_reply")
+pub fn protected_reply(context: u64, prompt: u64, requested: u64) -> u64 {
+    std.num.min(requested,context.saturating_sub(prompt))
+}
+
+@export("raptor_cli_context")
+pub fn cli_context(base: u64, bytes: u64, reply: u64) -> u64 {
+    let estimate = (bytes / 3).saturating_add(reply)
+    std.num.max(base,estimate.saturating_add(1023) / 1024 * 1024)
+}
+
+test "bounded chat context and turn trimming" {
+    let tokens: Vec<u32> = [9,1,9,2,9,3,9,4,9]
+    let markers: Vec<u32> = [9]
+    let head = 0u64
+    assert trim_prompt(tokens,markers,8,2,mut head) == 6 && head == 2
+    assert trim_prompt(tokens,markers,9,2,mut head) == 4 && head == 2
+    assert trim_prompt(tokens,markers,10,8,mut head) == 9 && head == 9
+    assert reply_reserve(std.u64.MAX,64) == 8
+    assert protected_reply(10,11,5) == 0
+    assert cli_context(2048,6144,1) == 3072
+}
+
+@export("raptor_queue_ready")
+pub fn queue_ready(live: u64, pending: u64, maximum: u64, busy: u64, exclusive: bool) -> bool {
+    let count = live.saturating_add(pending)
+    count < maximum && count < busy && !(exclusive && pending != 0)
+}
+
+@repr(C) @derive(Copy)
+pub struct Routing {
+    pub multi: bool,
+    pub solo: bool,
+    pub concurrent: bool,
+    pub handover: bool,
+    pub resume: bool,
+    pub overlap: bool,
+    pub queued: bool,
+}
+
+@export("raptor_route_request")
+pub fn route_request(r: Routing) -> bool {
+    !r.multi || r.solo || (r.concurrent && ((r.handover && r.resume) || !r.overlap) && !r.queued)
+}
+
+// 0 means no recognized effort. An explicit off overrides the template flag.
+@export("raptor_thinking")
+pub fn thinking(effort: [u8], setting: u8, default_on: u8, mut enabled: bool) -> u8 {
+    let level = match (std.text.from_utf8_slice(effort) ?? "") {
+        "off" | "none" => 1u8,
+        "low" => 2u8,
+        "medium" => 3u8,
+        "high" => 4u8,
+        "xhigh" => 5u8,
+        _ => 0u8,
+    }
+    enabled = level != 1 && (if setting == 0 { level != 0 || default_on != 0 } else { setting == 2 })
+    level
+}
+
+test "overlap and admission fences" {
+    assert !queue_ready(1,1,8,8,true)
+    assert !queue_ready(1,1,8,2,false)
+    let r = Routing { multi: true, solo: false, concurrent: true, handover: false, resume: false, overlap: true, queued: false }
+    assert !route_request(r)
+    r.handover = true
+    r.resume = true
+    assert route_request(r)
+    let enabled = true
+    assert thinking("none",2,1,mut enabled) == 1 && !enabled
+}
+
+// 0 = missing input, 1 = argument, 2 = file, 3 = pipe. A file or explicit
+// dash can be combined with an argument. Never consume an implicit pipe
+// when an inline prompt was given.
+@repr(C) @derive(Copy)
+pub struct PromptInput {
+    pub file: bool,
+    pub dash: bool,
+    pub inline_prompt: bool,
+    pub terminal: bool,
+}
+
+@export("raptor_prompt_source")
+pub fn prompt_source(input: PromptInput) -> u8 {
+    if input.file { if input.dash { 3u8 } else { 2u8 } }
+    else if input.inline_prompt { 1u8 }
+    else if input.terminal { 0u8 } else { 3u8 }
+}
+
+// Both estimation and execution must select identical template flags.
+// Bit 0 enables template reasoning. Bit 1 inserts a ChatML opening marker.
+// Bit 2 constrains JSON. Bit 3 requires the supplied schema.
+@repr(C) @derive(Copy)
+pub struct ReplyInput {
+    pub requested: bool,
+    pub always: bool,
+    pub forced: bool,
+    pub opens: bool,
+}
+
+@export("raptor_reply_plan")
+pub fn reply_plan(format: [u8], r: ReplyInput) -> u8 {
+    let flags = match (std.text.from_utf8_slice(format) ?? "") {
+        "json_schema" => 12u8,
+        "json_object" => 4u8,
+        _ => 0u8,
+    }
+    if (r.requested && !(r.forced && r.opens)) || (r.always && flags == 0) {
+        if flags == 0 && r.opens { flags |= 2 }
+        flags |= 1
+    }
+    flags
+}
+
+@export("raptor_reasoning_limit")
+pub fn reasoning_limit(requested: u64, limit: u64, protect: bool) -> u64 {
+    if requested == 0 || !protect { return requested }
+    let reserved = std.num.min(limit / 4 * 3,limit.saturating_sub(12))
+    std.num.min(requested,std.num.max(1,reserved))
+}
+
+test "reasoning and forced tools share output budgeting rules" {
+    assert reply_plan("json_schema",ReplyInput {requested:true,always:true,forced:false,opens:true}) == 13
+    assert reply_plan("json_object",ReplyInput {requested:false,always:true,forced:false,opens:true}) == 4
+    assert reply_plan("",ReplyInput {requested:true,always:false,forced:true,opens:true}) == 0
+    assert reply_plan("",ReplyInput {requested:false,always:true,forced:false,opens:true}) == 3
+    assert reasoning_limit(100,64,true) == 48
+    assert reasoning_limit(100,15,true) == 3
+    assert reasoning_limit(0,15,true) == 0
+    assert prompt_source(PromptInput {file:false,dash:false,inline_prompt:true,terminal:false}) == 1
+    assert prompt_source(PromptInput {file:true,dash:true,inline_prompt:true,terminal:true}) == 3
+}

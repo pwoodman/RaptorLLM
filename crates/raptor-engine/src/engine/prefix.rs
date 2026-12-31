@@ -56,10 +56,20 @@ pub(super) fn evaluated_history(tokens: &[u32], eval_len: usize, min: usize) -> 
 
 /// Only complete, already evaluated pages wholly inside the unchanged head can survive a shift.
 pub(super) fn shift_retained_head(keep_head: usize, eval_len: usize, pages: usize, compatible: bool) -> usize {
-    if !compatible {
-        return 0;
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_keep_head(head: usize, evaluated: usize, pages: usize, compatible: bool, width: usize) -> usize;
+        }
+        crate::blood::checked(unsafe { raptor_keep_head(keep_head, eval_len, pages, compatible, PAGE_TOKENS) })
     }
-    (keep_head.min(eval_len) / PAGE_TOKENS).min(pages) * PAGE_TOKENS
+    #[cfg(not(feature = "blood"))]
+    {
+        if !compatible {
+            return 0;
+        }
+        (keep_head.min(eval_len) / PAGE_TOKENS).min(pages) * PAGE_TOKENS
+    }
 }
 
 #[test]
@@ -109,23 +119,63 @@ pub(super) fn parked_lru_index(parked: &[ParkedSeq]) -> Option<usize> {
 /// Tokens of `prompt` a sequence can resume from: its whole live sequence when the prompt extends it, else its turn-start
 /// snapshot when the prompt extends that (both at most `limit`, so one token is left to evaluate).
 fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], limit: usize) -> usize {
-    let extends = |t: &[u32]| !t.is_empty() && t.len() <= limit && prompt[..t.len()] == *t;
-    if extends(live) {
-        live.len()
-    } else {
-        snap.map_or(0, |(t, _)| if extends(t) { t.len() } else { 0 })
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_resume(
+                live: *const u32,
+                n: usize,
+                snap: *const u32,
+                len: usize,
+                prompt: *const u32,
+                count: usize,
+                limit: usize,
+            ) -> usize;
+        }
+        let snap = snap.map_or(&[][..], |(t, _)| t.as_slice());
+        crate::blood::checked(unsafe {
+            raptor_resume(
+                live.as_ptr(),
+                live.len(),
+                snap.as_ptr(),
+                snap.len(),
+                prompt.as_ptr(),
+                prompt.len(),
+                limit,
+            )
+        })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let extends = |t: &[u32]| !t.is_empty() && t.len() <= limit && prompt[..t.len()] == *t;
+        if extends(live) {
+            live.len()
+        } else {
+            snap.map_or(0, |(t, _)| if extends(t) { t.len() } else { 0 })
+        }
     }
 }
 
 // Align with a normal executor chunk so the extra export doesn't change
 // prefill tiling. Keep the final 256 rows together for native MTP warmup.
 pub(super) fn edit_checkpoint(turn: usize, cached: usize, chunk: usize) -> Option<usize> {
-    let span = turn.saturating_sub(cached);
-    if span < 2048 || chunk == 0 {
-        return None;
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_checkpoint(turn: usize, cached: usize, chunk: usize) -> usize;
+        }
+        let offset = crate::blood::checked(unsafe { raptor_checkpoint(turn, cached, chunk) });
+        (offset > 0).then_some(offset)
     }
-    let offset = (span - 256) / chunk * chunk;
-    (offset >= 1024).then_some(cached + offset)
+    #[cfg(not(feature = "blood"))]
+    {
+        let span = turn.saturating_sub(cached);
+        if span < 2048 || chunk == 0 {
+            return None;
+        }
+        let offset = (span - 256) / chunk * chunk;
+        (offset >= 1024).then_some(cached + offset)
+    }
 }
 
 #[test]

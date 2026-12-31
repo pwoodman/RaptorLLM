@@ -5,11 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+blood = ["dep:libloading", "dep:raptor-blood", "raptor-tok/blood", "raptor-gguf/blood"]
 default = ["vulkan", "hip"]
 vulkan = ["dep:raptor-vk"]
 hip = ["dep:raptor-hip"]
 
 [dependencies]
+raptor-blood = { workspace = true, optional = true }
+libloading = { workspace = true, optional = true }
 raptor-gguf.workspace = true
 raptor-tok = { path = "../raptor-tok" }
 raptor-kv = { path = "../raptor-kv" }
@@ -31,4 +34,4 @@ opus-decoder = "0.1.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "aac", "alac", "isomp4", "mkv", "id3v2"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_LibraryLoader"] }

@@ -157,6 +157,18 @@ struct Parsed {
 /// `(prefix, part number, part count)` of a split model's file name (`prefix-00002-of-00004.gguf`, parts numbered
 /// from 1), `None` for an ordinary file.
 pub fn split_name(path: &Path) -> Option<(String, u32, u32)> {
+    #[cfg(feature = "blood")]
+    {
+        blood::split_name(path)
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        reference_split_name(path)
+    }
+}
+
+#[cfg(any(not(feature = "blood"), test))]
+fn reference_split_name(path: &Path) -> Option<(String, u32, u32)> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".gguf")?;
     let (head, count) = stem.rsplit_once("-of-")?;
     let (prefix, no) = head.rsplit_once('-')?;
@@ -211,11 +223,13 @@ fn mapped_fraction(mmap: &Mmap) -> f64 {
     }
 }
 
+#[cfg(any(not(feature = "blood"), test))]
 struct Cur<'a> {
     b: &'a [u8],
     p: usize,
 }
 
+#[cfg(any(not(feature = "blood"), test))]
 impl<'a> Cur<'a> {
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
         if self.p.checked_add(n).is_none_or(|e| e > self.b.len()) {
@@ -449,6 +463,10 @@ impl GgufFile {
     }
 }
 
+#[cfg(feature = "blood")]
+pub(crate) use blood::raw_metadata;
+
+#[cfg(not(feature = "blood"))]
 /// A file's metadata as stored: each key with its value's bytes, type tag included.
 pub(crate) fn raw_metadata(path: &Path) -> R<Vec<(String, Vec<u8>)>> {
     let mmap = unsafe { Mmap::map(&File::open(path)?)? };
@@ -513,8 +531,18 @@ pub fn read_header(name: impl Into<PathBuf>, file_len: u64, r: &mut dyn std::io:
     }
 }
 
+#[cfg(feature = "blood")]
+#[path = "blood.rs"]
+mod blood;
+#[cfg(feature = "blood")]
+use blood::parse_header;
+
+#[cfg(not(feature = "blood"))]
+use reference_header as parse_header;
+
+#[cfg(any(not(feature = "blood"), test))]
 /// Parses the header at the start of `b`, the first bytes (or all) of a `file_len`-byte file.
-fn parse_header(b: &[u8], file_len: u64) -> R<Parsed> {
+fn reference_header(b: &[u8], file_len: u64) -> R<Parsed> {
     {
         let mut c = Cur { b, p: 0 };
         if c.take(4)? != b"GGUF" {

@@ -1,0 +1,121 @@
+namespace raptor
+
+// Look only at candidate ASCII delimiters. Full matches win. A partial
+// match at the end remains in the caller's buffer until more bytes arrive.
+priv fn tag_match(text: [u8], marker: [u8], mut width: u64) -> bool {
+    if std.bytes.starts_with(text,marker) {
+        width = marker.len()
+        return true
+    }
+    text.len() < marker.len() && std.bytes.starts_with(marker,text)
+}
+
+@export("raptor_stream_scan")
+pub fn stream_scan(text: [u8], mut width: u64) -> u64 {
+    width = 0
+    let i = 0u64
+    while i < text.len() {
+        i = std.bytes.find_byte2(text,i,text.len(),60,91)
+        if i == text.len() { break }
+        let rest = text[i..text.len()]
+        if tag_match(rest,"<think>",mut width)
+            || tag_match(rest,"</think>",mut width)
+            || tag_match(rest,"[THINK]",mut width)
+            || tag_match(rest,"[/THINK]",mut width)
+            || tag_match(rest,"<|content_thinking|>",mut width)
+            || tag_match(rest,"<|content_text|>",mut width)
+            || tag_match(rest,"<|message_model|>",mut width)
+            || tag_match(rest,"<|end_message|>",mut width)
+            || tag_match(rest,"<|content_invoke_tool_json|>",mut width)
+            || tag_match(rest,"<|channel>",mut width)
+            || tag_match(rest,"<channel|>",mut width)
+            || tag_match(rest,"<|start|>",mut width)
+            || tag_match(rest,"<|message|>",mut width)
+            || tag_match(rest,"<|eom|>",mut width)
+            || tag_match(rest,"<|channel|>",mut width)
+            || tag_match(rest,"<|constrain|>",mut width)
+            || tag_match(rest,"<|end|>",mut width)
+            || tag_match(rest,"<|call|>",mut width) { return i }
+        i += 1
+    }
+    text.len()
+}
+
+// Header classification is supplied only for a message transition.
+// The return value is a storage action for the caller's owned strings.
+@repr(C) @derive(Copy)
+pub struct StreamMode {
+    pub thinking: bool,
+    pub trim: bool,
+    pub header: bool,
+    pub tool: bool,
+    pub strip_label: bool,
+    pub harmony: bool,
+}
+
+@export("raptor_stream_tag")
+pub fn stream_tag(mut mode: StreamMode, tag: [u8], kind: u8) -> u8 {
+    // The longest tag does not fit an inline str. Keep it borrowed.
+    if tag.len() == 28 && std.bytes.starts_with(tag,"<|content_invoke_tool_json|>") {
+        mode.header = false
+        mode.tool = true
+        return 1
+    }
+    match (std.text.from_utf8_slice(tag) ?? "") {
+        "<think>" | "[THINK]" | "<|content_thinking|>" => {
+            mode.thinking = true
+            mode.header = false
+        },
+        "</think>" | "[/THINK]" | "<|content_text|>" => {
+            mode.thinking = false
+            mode.header = false
+            mode.trim = true
+        },
+        "<|channel>" => {
+            mode.thinking = true
+            mode.header = false
+            mode.strip_label = true
+            return 2
+        },
+        "<channel|>" => {
+            mode.thinking = false
+            mode.trim = true
+            if mode.strip_label {
+                mode.strip_label = false
+                return 3
+            }
+        },
+        "<|message_model|>" | "<|start|>" => {
+            mode.header = true
+            return 1
+        },
+        "<|channel|>" => {
+            mode.harmony = true
+            if mode.header { return 4 }
+            mode.header = true
+            return 5
+        },
+        "<|constrain|>" => { if mode.header { return 4 } },
+        "<|message|>" => {
+            mode.header = false
+            mode.thinking = kind == 1
+            mode.tool = kind == 2
+            if kind == 0 { mode.trim = true }
+            return 1
+        },
+        "<|end_message|>" | "<|eom|>" | "<|end|>" | "<|call|>" => {
+            mode.header = false
+            mode.tool = false
+            mode.thinking = false
+        },
+        _ => {},
+    }
+    0
+}
+
+test "stream scanner keeps incomplete markers" {
+    let width = 1u64
+    assert stream_scan("abc<|mess",mut width) == 3 && width == 0
+    assert stream_scan("abc<|message|>XYZ",mut width) == 3 && width == 11
+    assert stream_scan("θ[THINK]",mut width) == 2 && width == 7
+}

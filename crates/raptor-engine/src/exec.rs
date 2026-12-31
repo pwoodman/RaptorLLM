@@ -81,6 +81,26 @@ pub struct HipMtpShared {
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
     fn name(&self) -> String;
+    /// Optional direct verification. Return the target picks through the first
+    /// mismatch, or the complete matching prefix and one bonus token. Only
+    /// used with unconstrained, history-independent target sampling.
+    fn forward_verify_picks(
+        &mut self,
+        _ids: &[u32],
+        _pos: usize,
+        _sampler: &mut crate::sampler::Sampler,
+    ) -> Result<Option<Vec<u32>>, EngineError> {
+        Ok(None)
+    }
+    /// This executor owns one contiguous KV sequence, outside the RadixPager.
+    fn contiguous_kv(&self) -> bool {
+        false
+    }
+    /// Prepare a new text turn on a single contiguous sequence. Never reuse the final input row.
+    fn begin_contiguous_turn(&mut self, _tokens: &[u32], _text: &str) -> usize {
+        0
+    }
+    fn invalidate_contiguous_turn(&mut self) {}
     /// Control belongs only to an exclusive request, never to a shared multi-slot step.
     fn set_request_control(&mut self, _control: Option<crate::engine::RequestControl>) {}
     /// Text prefill, including hidden-row collection, checks request control between

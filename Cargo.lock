@@ -2870,6 +2870,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "raptor-blood"
+version = "0.19.0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "raptor-cpu"
 version = "0.19.0"
 dependencies = [
@@ -2885,6 +2892,9 @@ dependencies = [
  "bytemuck",
  "half",
  "libc",
+ "libloading",
+ "opus-decoder",
+ "raptor-blood",
  "raptor-cpu",
  "raptor-gguf",
  "raptor-hip",
@@ -2892,7 +2902,6 @@ dependencies = [
  "raptor-sysfs",
  "raptor-tok",
  "raptor-vk",
- "opus-decoder",
  "rayon",
  "serde",
  "serde_json",
@@ -2922,6 +2931,7 @@ dependencies = [
  "half",
  "libc",
  "memmap2",
+ "raptor-blood",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -2998,6 +3008,7 @@ version = "0.19.0"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
+ "raptor-blood",
  "raptor-gguf",
  "rustc-hash 2.1.3",
  "serde",

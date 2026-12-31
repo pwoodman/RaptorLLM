@@ -69,6 +69,12 @@ enum Cmd {
         /// Verify and use this Raptor Drive pack for this request only
         #[arg(long)]
         drive_pack: Option<PathBuf>,
+        /// Require this DFlash GGUF on Vulkan or llama.cpp. Overrides sibling discovery for this run.
+        #[arg(long, conflicts_with_all = ["plain", "drive_pack"])]
+        dflash_model: Option<PathBuf>,
+        /// Draft greedily like BloodInference, or sample proposals and use rejection sampling
+        #[arg(long, requires = "dflash_model", value_parser = ["greedy", "probabilistic"])]
+        dflash_sampling: Option<String>,
         /// Generate one target token at a time with MTP, Drive, lookup and draft models disabled
         #[arg(long, conflicts_with = "drive_pack")]
         plain: bool,
@@ -87,7 +93,8 @@ enum Cmd {
         /// Most tokens to generate [default: until the model is done or the context is full; 64 with --raw]
         #[arg(long)]
         max_tokens: Option<usize>,
-        #[arg(long, default_value = "vk")]
+        #[arg(long, default_value = "llama-auto")]
+        /// llama-auto uses packaged GPU backends for DFlash2. Also vk, hip, cpu, llama-hip or llama-cuda
         backend: String,
         #[arg(long, default_value_t = 0.0)]
         temp: f32,
@@ -344,12 +351,40 @@ fn main() -> Result<()> {
             std::env::set_var("HOME", p);
         }
     }
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Cmd::Run { backend, .. } = &mut cli.cmd {
+        if let Some(mode) = backend.strip_prefix("llama-") {
+            anyhow::ensure!(matches!(mode, "auto" | "hip" | "cuda"), "unknown llama.cpp backend");
+            std::env::set_var("RAPTOR_LLAMA_BACKEND", mode);
+            *backend = "vk".into();
+        } else {
+            std::env::remove_var("RAPTOR_LLAMA_BACKEND");
+        }
+    }
     if let Some(gpu) = cli.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("RAPTOR_GPU", gpu);
     }
     // Apply before loading a model or spawning runtime workers. These overrides
     // belong to this one CLI process and never change saved desktop settings.
+    if let Cmd::Run {
+        dflash_model: Some(path),
+        dflash_sampling,
+        backend,
+        ..
+    } = &cli.cmd
+    {
+        anyhow::ensure!(
+            matches!(backend.as_str(), "vk" | "vulkan"),
+            "--dflash-model requires Vulkan or llama.cpp"
+        );
+        anyhow::ensure!(path.is_file(), "DFlash file missing: {}", path.display());
+        std::env::remove_var("RAPTOR_DRAFT_MODEL");
+        std::env::set_var("RAPTOR_DFLASH", "1");
+        std::env::set_var("RAPTOR_DFLASH_MODEL", path);
+        if let Some(mode) = dflash_sampling {
+            std::env::set_var("RAPTOR_DFLASH_SAMPLING", mode);
+        }
+    }
     if matches!(&cli.cmd, Cmd::Run { plain: true, .. }) {
         std::env::set_var("RAPTOR_DISABLE_MTP", "1");
         std::env::set_var("RAPTOR_DRAFT", "off");
@@ -453,7 +488,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     );
                 }
                 println!(
-                    "  Power: {:.1} W | Temp: {:.1} °C | Busy: {}%",
+                    "  Power: {:.1} W | Temp: {:.1} Â°C | Busy: {}%",
                     t.power_watts, t.temp_celsius, t.gpu_busy_percent
                 );
             }
@@ -529,6 +564,8 @@ async fn async_main(cli: Cli) -> Result<()> {
             model,
             drive_pack,
             plain: _,
+            dflash_model,
+            dflash_sampling: _,
             prompt,
             prompt_file,
             raw,
@@ -557,7 +594,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
             let max_ctx = max_ctx.unwrap_or_else(|| run::default_ctx(base_ctx, text.len(), reply));
             if let Some(id) = raptor_gguf::catalog::model_id(&model) {
-                eprintln!("RaptorLLM v{} · Model {id}", raptor_engine::release_version());
+                eprintln!("RaptorLLM v{} Â· Model {id}", raptor_engine::release_version());
             }
             let trace = CliTrace::start("run", &model);
             let t0 = Instant::now();
@@ -569,6 +606,9 @@ async fn async_main(cli: Cli) -> Result<()> {
                     kv_pages: 128,
                 },
             )?;
+            if let Some(path) = dflash_model {
+                anyhow::ensure!(eng.has_dflash(), "DFlash did not attach: {}", path.display());
+            }
             if let Some(pack) = drive_pack {
                 use sha2::{Digest, Sha256};
                 use std::io::Read;

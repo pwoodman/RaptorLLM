@@ -1,0 +1,227 @@
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -47,6 +47,10 @@
+ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+
+ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
++
++#define RAPTOR_LLAMA_DEVICE_GREEDY 1
++// One output per token. The result replaces raw logits for this decode only.
++LLAMA_API int32_t llama_process_greedy(llama_context * ctx, llama_batch_ext * batch, uint32_t * picks, int32_t count);
+
+ // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+ // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -162,10 +162,11 @@
+                 const llama_ubatch & ubatch,
+                     llm_graph_type   gtype,
+             llama_memory_context_i * mctx,
+-                       ggml_status & ret);
++                       ggml_status & ret,
++                              bool   greedy = false);
+
+     int encode(const llama_batch_ext & batch_inp);
+-    int decode(const llama_batch_ext & batch_inp);
++    int decode(const llama_batch_ext & batch_inp, uint32_t * picks = nullptr);
+
+     // compat version
+     int encode(const llama_batch & batch_inp);
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -17,6 +17,7 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <set>
+@@ -2351,7 +2352,7 @@
+     return res;
+ }
+
+-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool greedy) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+@@ -2366,7 +2367,10 @@
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+
+     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
++    // Identical token counts can request either full logits or verified token IDs.
++    const bool was_greedy = res->t_logits && res->t_logits->op == GGML_OP_ARGMAX;
++    if (!graph_reuse_disable && gf_res_prev_active == res && was_greedy == greedy &&
++            res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+
+         n_reused++;
+@@ -2381,6 +2385,18 @@
+
+         try {
+             gf = model.build_graph(gparams);
++            if (gf && greedy) {
++                auto * logits = res->t_logits;
++                if (!logits || logits->type != GGML_TYPE_F32 || !ggml_is_matrix(logits) ||
++                        logits->ne[1] != n_outputs) {
++                    throw std::runtime_error("invalid greedy target rows");
++                }
++                // One batched reduction, on the same stream as the output head.
++                res->t_logits = ggml_argmax(res->get_ctx(), logits);
++                res->t_logits->op_params[0] = 1; // first index wins ties, as in Blood
++                ggml_set_output(res->t_logits);
++                ggml_build_forward_expand(gf, res->t_logits);
++            }
+         } catch (const std::exception & err) {
+             LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
+             gf = nullptr;
+@@ -2701,7 +2717,10 @@
+     return false; // all sequences use backend sampling
+ }
+
+-int llama_context::decode(const llama_batch_ext & batch_inp) {
++int llama_context::decode(const llama_batch_ext & batch_inp, uint32_t * picks) {
++    if (picks && (!memory || !sampling.samplers.empty())) {
++        return -1;
++    }
+     if (!memory) {
+         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
+         return encode(batch_inp);
+@@ -2784,7 +2803,7 @@
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+-    if (output_all) {
++    if (output_all || picks) {
+         // require that all tokens are output
+         if (n_outputs_all != n_tokens_all) {
+             LLAMA_LOG_ERROR("%s: pooled embedding requires that all tokens are output (n_outputs_all = %d, n_tokens_all = %d)\n",
+@@ -2955,7 +2974,7 @@
+
+         ggml_status status;
+
+-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, picks != nullptr);
+
+         if (!res) {
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+@@ -3004,7 +3023,23 @@
+         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
++        if (picks) {
++            // Reuse the pinned output buffer. Caller-owned memory never escapes
++            // to an async copy, even if a later microbatch fails.
++            static_assert(sizeof(uint32_t) == sizeof(float));
++            if (!logits.data || !t_logits || t_logits->type != GGML_TYPE_I32 ||
++                    n_outputs_prev + n_outputs > logits.size) {
++                return -3;
++            }
++            auto * backend = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
++            const auto device = ggml_backend_get_device(backend);
++            if ((!device || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) &&
++                    std::getenv("RAPTOR_LLAMA_REQUIRE_DEVICE_GREEDY")) {
++                LLAMA_LOG_ERROR("%s: GPU argmax required but unavailable\n", __func__);
++                return -3;
++            }
++            ggml_backend_tensor_get_async(backend, t_logits, logits.data + n_outputs_prev, 0, n_outputs*sizeof(uint32_t));
++        } else if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -3196,6 +3231,14 @@
+             for (uint32_t i = 0; i < n_outputs; ++i) {
+                 output_ids[out_ids[i]] = i;
+             }
++        }
++    }
++
++    if (picks) {
++        synchronize();
++        std::memcpy(picks, logits.data, n_outputs*sizeof(uint32_t));
++        for (const auto & swap : output_swaps) {
++            std::swap(picks[swap.i0], picks[swap.i1]);
+         }
+     }
+
+@@ -5896,6 +5939,13 @@
+         callback_eval);
+ }
+
++int32_t llama_process_greedy(llama_context * ctx, llama_batch_ext * batch, uint32_t * picks, int32_t count) {
++    if (!ctx || !batch || !picks || count < 1 || batch->tokens.size() != size_t(count)) {
++        return -1;
++    }
++    return ctx->decode(*batch, picks);
++}
++
+ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
+     switch (type) {
+         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -8,11 +8,12 @@
+
+ static __global__ void argmax_f32(
+         const float * __restrict__ x, int32_t * __restrict__ dst,
+-        const int32_t ncols, const int64_t s00, const int64_t s01) {
++        const int32_t ncols, const int64_t s00, const int64_t s01, const bool first_index) {
+     const int64_t row = blockIdx.x;
+
+     float maxval = -INFINITY;
+-    int   argmax = -1;
++    // Blood starts at (-inf, 0). All-NaN and all-masked rows resolve to 0.
++    int   argmax = first_index ? 0 : -1;
+     const float * rowx = x + row * s01;
+
+     for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
+@@ -27,7 +28,7 @@
+     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+         const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+         const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+-        if (val > maxval) {
++        if (val > maxval || (first_index && val == maxval && col < argmax)) {
+             maxval = val;
+             argmax = col;
+         }
+@@ -56,7 +57,7 @@
+             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+                 const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                 const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+-                if (val > maxval) {
++                if (val > maxval || (first_index && val == maxval && col < argmax)) {
+                     maxval = val;
+                     argmax = col;
+                 }
+@@ -93,5 +94,5 @@
+     const dim3 blocks_num(num_blocks, 1, 1);
+
+     argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(
+-        src0_d, dst_d, ne00, src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float));
++        src0_d, dst_d, ne00, src0->nb[0] / sizeof(float), src0->nb[1] / sizeof(float), dst->op_params[0] == 1);
+ }
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -1623,7 +1623,18 @@
+         float * src = (float *) ((char *) src0->data + i1*nb01);
+         int32_t * dst_ = (int32_t *) ((char *)  dst->data + i1*nb0);
+         int v = 0;
+-        ggml_vec_argmax_f32(ne00, &v, src);
++        if (dst->op_params[0] == 1) {
++            // Preserve first-index tie breaking on a scheduler fallback.
++            float peak = -INFINITY;
++            for (int col = 0; col < ne00; ++col) {
++                if (src[col] > peak) {
++                    peak = src[col];
++                    v = col;
++                }
++            }
++        } else {
++            ggml_vec_argmax_f32(ne00, &v, src);
++        }
+         dst_[0] = v;
+     }
+ }

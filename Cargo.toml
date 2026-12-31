@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*"]
+members = ["crates/*", "crates/raptor-engine/blood"]
 
 [workspace.package]
 version = "0.19.0"
@@ -32,6 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustc-hash = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
+raptor-blood = { path = "crates/raptor-engine/blood", features = ["native"] }
 raptor-sysfs = { path = "crates/raptor-sysfs" }
 raptor-gguf = { path = "crates/raptor-gguf" }
 

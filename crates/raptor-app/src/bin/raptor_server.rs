@@ -30,7 +30,8 @@ struct Args {
     #[arg(long, env = "RAPTOR_KV_PAGES")]
     /// Number of 16-token KV pages; default is twice the requested context
     kv_pages: Option<usize>,
-    #[arg(long, default_value = "vk")]
+    #[arg(long, default_value = "llama-auto")]
+    /// llama-auto, vk, hip, cpu, llama-hip or llama-cuda
     backend: String,
     /// Select GPU by 0-based index (from `raptor-cli hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, env = "RAPTOR_GPU")]
@@ -68,7 +69,14 @@ fn main() -> anyhow::Result<()> {
             std::env::set_var("HOME", p);
         }
     }
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(mode) = args.backend.strip_prefix("llama-") {
+        anyhow::ensure!(matches!(mode, "auto" | "hip" | "cuda"), "unknown llama.cpp backend");
+        if mode != "auto" || std::env::var_os("RAPTOR_LLAMA_BACKEND").is_none() {
+            std::env::set_var("RAPTOR_LLAMA_BACKEND", mode);
+        }
+        args.backend = "vk".into();
+    }
     if let Some(gpu) = args.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("RAPTOR_GPU", gpu);
     }

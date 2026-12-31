@@ -1,5 +1,6 @@
 //! Decides when drafting with a model (DFlash, or a model's own draft heads) is worth its time.
 
+#[cfg(not(feature = "blood"))]
 /// Whether to draft the next step. Drafting costs a drafter pass and a verify of many rows, which is slow when either runs
 /// from host memory: on Muse Glimmer 30B at 12 GB code goes at 27 tok/s with drafts and 11.5 without, prose at 7 and 12.
 /// So both ways are timed, and the slower one is only tried again now and then, ever more rarely while it stays slower.
@@ -17,6 +18,7 @@ pub(crate) struct DraftGate {
     pause: u32,
 }
 
+#[cfg(not(feature = "blood"))]
 /// Seconds and tokens of recent steps, older ones counting less.
 #[derive(Debug, Default)]
 struct Pace {
@@ -24,6 +26,7 @@ struct Pace {
     tokens: f64,
 }
 
+#[cfg(not(feature = "blood"))]
 impl Pace {
     fn add(&mut self, secs: f64, tokens: usize, keep: f64) {
         self.secs = keep * self.secs + secs;
@@ -35,6 +38,7 @@ impl Pace {
     }
 }
 
+#[cfg(not(feature = "blood"))]
 impl DraftGate {
     const MIN_PAUSE: u32 = 12;
     const MAX_PAUSE: u32 = 96;
@@ -107,6 +111,7 @@ impl Default for DraftLength {
     }
 }
 
+#[cfg(not(feature = "blood"))]
 impl DraftLength {
     /// Drafts for the pass at `pos`, at most `cap`. How far `pos` has moved tells what became of the last ones.
     pub fn next(&mut self, pos: usize, cap: usize) -> usize {
@@ -141,6 +146,7 @@ pub(crate) fn fixed_depth() -> Option<usize> {
         .filter(|k| (1..=3).contains(k))
 }
 
+#[cfg(not(feature = "blood"))]
 /// Include the known input row. If there is no cache to bypass, allow a single
 /// prediction to compete with plain decode rather than assuming it will win.
 pub(crate) fn safe_depth(cap: usize, window: Option<(usize, usize)>) -> usize {
@@ -151,12 +157,14 @@ pub(crate) fn safe_depth(cap: usize, window: Option<(usize, usize)>) -> usize {
     }
 }
 
+#[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 struct Mean {
     count: usize,
     value: f64,
 }
 
+#[cfg(not(feature = "blood"))]
 impl Mean {
     fn observe(&mut self, value: f64) {
         self.count = (self.count + 1).min(16);
@@ -193,6 +201,7 @@ impl DepthGate {
         };
     }
 
+    #[cfg(not(feature = "blood"))]
     pub(crate) fn observe(&mut self, depth: usize, accepted: usize, secs: f64) {
         if depth >= self.cost.len() || accepted > depth || !secs.is_finite() || secs <= 0.0 {
             return;
@@ -214,6 +223,7 @@ impl DepthGate {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     fn rate(&self, k: usize) -> Option<f64> {
         let time = self.cost[k];
         if time.count < 3 {
@@ -247,6 +257,11 @@ impl DepthGate {
             self.selected = fallback.min(cap);
         }
         self.steps += 1;
+        self.choose_width(cap, fallback, native)
+    }
+
+    #[cfg(not(feature = "blood"))]
+    fn choose_width(&mut self, cap: usize, fallback: usize, native: bool) -> usize {
         if native && self.realized {
             // Include plain decode even when every proposal matches. A slow
             // verifier can lose at perfect acceptance. Three observations per
@@ -290,6 +305,12 @@ impl DepthGate {
         best
     }
 }
+
+#[cfg(feature = "blood")]
+#[path = "blood/gates.rs"]
+mod gates;
+#[cfg(feature = "blood")]
+pub(crate) use gates::{chain_depth, safe_depth, DraftGate, VendorWidths};
 
 #[cfg(test)]
 mod adaptive_tests {
@@ -409,6 +430,7 @@ mod adaptive_tests {
     }
 }
 
+#[cfg(not(feature = "blood"))]
 /// Keep a periodic full-depth probe to recover after changes in the answer.
 pub(crate) fn chain_depth(max: usize, accept: f32, threshold: f32, step: usize) -> usize {
     if step.is_multiple_of(16) || accept >= threshold {
@@ -504,6 +526,24 @@ mod tests {
 #[cfg(test)]
 mod time_tests {
     use super::DraftGate;
+
+    #[cfg(feature = "blood")]
+    #[test]
+    fn vendor_width_adapts_within_the_reserved_depth() {
+        let mut gate = DraftGate::default();
+        let mut widths = super::VendorWidths::default();
+        gate.vendor_turn();
+        for depth in [15, 15, 15, 7, 7, 7] {
+            assert!(gate.draft_now());
+            assert_eq!(widths.depth(15), depth);
+            let (secs, tokens) = if depth == 15 { (0.080, 5) } else { (0.045, 4) };
+            gate.drafted_step(secs, tokens);
+            widths.observe(&mut gate, depth, secs, tokens);
+        }
+        assert_eq!(widths.depth(15), 7);
+        assert_eq!(widths.depth(3), 3);
+        assert_eq!(super::VendorWidths::default().depth(15), 15);
+    }
 
     #[test]
     fn expensive_high_acceptance_pauses_then_retries() {

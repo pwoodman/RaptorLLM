@@ -1,6 +1,11 @@
 use raptor_gguf::GgufFile;
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(feature = "blood")]
+#[path = "blood.rs"]
+mod blood;
+#[cfg(any(not(feature = "blood"), test))]
 use std::cmp::{Ordering, Reverse};
+#[cfg(any(not(feature = "blood"), test))]
 use std::collections::BinaryHeap;
 use unicode_normalization::UnicodeNormalization;
 
@@ -30,14 +35,24 @@ pub struct Tokenizer {
     /// BPE merges keyed by the token ids of the two halves (`left << 32 | right`): value is
     /// (rank, id of the merged token). Merges whose halves or result are not vocabulary tokens
     /// can never produce a token and are left out.
+    #[cfg(any(not(feature = "blood"), test))]
     merge_ranks: FxHashMap<u64, (u32, u32)>,
+    #[cfg(feature = "blood")]
+    rules: Vec<blood::MergeRule>,
     /// Token id of each byte's GPT-2 character (`u32::MAX` when the vocabulary lacks it).
     byte_char_ids: [u32; 256],
+    #[cfg(feature = "blood")]
+    special_index: blood::SpecialIndex,
+    #[cfg(any(not(feature = "blood"), test))]
     specials: Vec<(String, u32)>,
     /// Bytes that start some special token (a special can only begin at such a byte, which is
     /// always a UTF-8 char boundary).
+    #[cfg(any(not(feature = "blood"), test))]
     special_first: [bool; 256],
+    #[cfg(any(not(feature = "blood"), test))]
     byte_tokens: [Option<u32>; 256],
+    #[cfg(feature = "blood")]
+    fallback: [u32; 256],
     bos: Option<u32>,
     eos: Option<u32>,
     eog: FxHashSet<u32>,
@@ -117,6 +132,7 @@ pub const LITERAL_CLOSE: char = '\u{E001}';
 
 /// Removes literal-span fences, returning the clean text and the byte ranges (in the clean text)
 /// that were fenced. Text without fences is borrowed unchanged.
+#[cfg(any(not(feature = "blood"), test))]
 fn strip_literal_fences(text: &str) -> (std::borrow::Cow<'_, str>, Vec<std::ops::Range<usize>>) {
     if !text.contains(LITERAL_OPEN) {
         return (std::borrow::Cow::Borrowed(text), Vec::new());
@@ -197,14 +213,22 @@ impl Tokenizer {
         }
         // Longest-first for greedy special-token matching
         specials.sort_by_key(|s| std::cmp::Reverse(s.0.len()));
+        #[cfg(any(not(feature = "blood"), test))]
         let mut special_first = [false; 256];
+        #[cfg(any(not(feature = "blood"), test))]
         for (sp, _) in &specials {
             special_first[sp.as_bytes()[0] as usize] = true;
         }
 
+        #[cfg(feature = "blood")]
+        let mut entries = Vec::new();
+        #[cfg(any(not(feature = "blood"), test))]
         let mut merge_ranks: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
         if let Some(ms) = g.strings("tokenizer.ggml.merges") {
+            #[cfg(any(not(feature = "blood"), test))]
             merge_ranks.reserve(ms.len());
+            #[cfg(feature = "blood")]
+            entries.reserve(ms.len());
             let mut cat = String::new();
             for (rank, m) in ms.iter().enumerate() {
                 let Some((a, b)) = m.split_once(' ') else { continue };
@@ -215,6 +239,9 @@ impl Tokenizer {
                 cat.push_str(a);
                 cat.push_str(b);
                 if let Some(&im) = tok_to_id.get(cat.as_str()) {
+                    #[cfg(feature = "blood")]
+                    entries.push(blood::MergeRule::new(ia, ib, rank as u32, im));
+                    #[cfg(any(not(feature = "blood"), test))]
                     merge_ranks.insert(merge_key(ia, ib), (rank as u32, im));
                 }
             }
@@ -343,11 +370,21 @@ impl Tokenizer {
             scores,
             token_types,
             tok_to_id,
+            #[cfg(any(not(feature = "blood"), test))]
             merge_ranks,
+            #[cfg(feature = "blood")]
+            rules: blood::build_rules(&entries),
             byte_char_ids,
+            #[cfg(feature = "blood")]
+            special_index: blood::SpecialIndex::new(&specials),
+            #[cfg(any(not(feature = "blood"), test))]
             specials,
+            #[cfg(any(not(feature = "blood"), test))]
             special_first,
+            #[cfg(any(not(feature = "blood"), test))]
             byte_tokens,
+            #[cfg(feature = "blood")]
+            fallback: byte_tokens.map(|id| id.unwrap_or(u32::MAX)),
             bos,
             eos,
             eog,
@@ -382,10 +419,16 @@ impl Tokenizer {
             token_types: vec![1; tokens.len()],
             tok_to_id: tokens.iter().enumerate().map(|(i, s)| ((*s).to_owned(), i as u32)).collect(),
             merge_ranks: FxHashMap::default(),
+            #[cfg(feature = "blood")]
+            rules: Vec::new(),
             byte_char_ids: [u32::MAX; 256],
+            #[cfg(feature = "blood")]
+            special_index: blood::SpecialIndex::new(&[]),
             specials: Vec::new(),
             special_first: [false; 256],
             byte_tokens: [None; 256],
+            #[cfg(feature = "blood")]
+            fallback: [u32::MAX; 256],
             bos: None,
             eos: eog.first().copied(),
             eog: eog.iter().copied().collect(),
@@ -446,6 +489,18 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
+        #[cfg(feature = "blood")]
+        {
+            self.encode_prompt(text, add_special, parse_special)
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            self.reference_encode(text, add_special, parse_special)
+        }
+    }
+
+    #[cfg(any(not(feature = "blood"), test))]
+    fn reference_encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
         if add_special && self.add_bos {
             if let Some(b) = self.bos {
@@ -510,14 +565,22 @@ impl Tokenizer {
     }
 
     fn encode_fragment(&self, text: &str, is_first: bool, out: &mut Vec<u32>) {
+        #[cfg(feature = "blood")]
         match self.kind {
             VocabKind::Spm => self.encode_spm(text, is_first, out),
             VocabKind::Bpe => self.encode_bpe(text, out),
             VocabKind::Gemma4 => self.encode_gemma4(text, out),
         }
+        #[cfg(not(feature = "blood"))]
+        match self.kind {
+            VocabKind::Spm => self.portable_spm(text, is_first, out),
+            VocabKind::Bpe => self.portable_bpe(text, out),
+            VocabKind::Gemma4 => self.portable_gemma4(text, out),
+        }
     }
 
-    fn encode_spm(&self, text: &str, is_first: bool, out: &mut Vec<u32>) {
+    #[cfg(any(not(feature = "blood"), test))]
+    fn portable_spm(&self, text: &str, is_first: bool, out: &mut Vec<u32>) {
         let mut norm = String::with_capacity(text.len() + 3);
         if is_first && self.add_space_prefix && !(self.spm_prepend_first && text.starts_with(' ')) {
             norm.push('\u{2581}');
@@ -647,7 +710,8 @@ impl Tokenizer {
 
     /// Gemma 4 tokenizer (llama.cpp `gemma4` pre-tokenizer): split into runs of non-newlines and runs of newlines,
     /// map spaces to `▁`, then BPE-merge UTF-8 characters. A newline-only run that is itself a token stays whole.
-    fn encode_gemma4(&self, text: &str, out: &mut Vec<u32>) {
+    #[cfg(any(not(feature = "blood"), test))]
+    fn portable_gemma4(&self, text: &str, out: &mut Vec<u32>) {
         struct Node {
             start: u32,
             end: u32,
@@ -759,7 +823,8 @@ impl Tokenizer {
         }
     }
 
-    fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
+    #[cfg(any(not(feature = "blood"), test))]
+    fn portable_bpe(&self, text: &str, out: &mut Vec<u32>) {
         struct Node {
             prev: u32,
             next: u32,
@@ -1049,6 +1114,7 @@ struct Cased {
     real_case: bool,
 }
 
+#[cfg(any(not(feature = "blood"), test))]
 /// Hand-written pre-tokenizer matching llama.cpp's adaptation of Mistral's tekken and of GPT-4o's regex:
 /// `[^\r\n\p{L}\p{N}]?U*L+ | [^\r\n\p{L}\p{N}]?U+L* | \p{N} | ' '?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+`,
 /// where U is a letter or mark that is not `a-z` and L one that is not `A-Z` (llama.cpp approximates `\p{Lu}` and
@@ -1460,6 +1526,7 @@ fn pre_tokenize_gpt2(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+#[cfg(any(not(feature = "blood"), test))]
 /// Hand-written pre-tokenizer matching the Qwen2 / Qwen3.5 / Llama-3 byte-level BPE regexes.
 fn pre_tokenize_bpe(text: &str, llama3: bool, marks_are_letters: bool, digits_first: bool) -> Vec<(usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
@@ -1574,6 +1641,18 @@ impl IncrementalDetokenizer {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> String {
+        #[cfg(feature = "blood")]
+        {
+            self.emit(bytes, false)
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            self.reference_push(bytes)
+        }
+    }
+
+    #[cfg(any(not(feature = "blood"), test))]
+    fn reference_push(&mut self, bytes: &[u8]) -> String {
         self.buf.extend_from_slice(bytes);
         let mut out = String::new();
         loop {
@@ -1603,6 +1682,18 @@ impl IncrementalDetokenizer {
     }
 
     pub fn flush(&mut self) -> String {
+        #[cfg(feature = "blood")]
+        {
+            self.emit(&[], true)
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            self.reference_flush()
+        }
+    }
+
+    #[cfg(any(not(feature = "blood"), test))]
+    fn reference_flush(&mut self) -> String {
         let s = String::from_utf8_lossy(&self.buf).into_owned();
         self.buf.clear();
         s

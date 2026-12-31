@@ -1055,6 +1055,17 @@ async fn catalog_groups_matching_components_only() {
     assert_eq!(matches[1].path, catalog[2].path);
     assert!(st.companions(&make("Other-7B"), &catalog).is_empty());
     assert!(st.companions(&catalog[1], &catalog).is_empty());
+    let mut target = make("Muse-Glimmer-1.5-30B-UD-IQ3_XXS");
+    target.embedding_length = Some(4096);
+    assert_eq!(st.companions(&target, &catalog[4..]).len(), 1);
+    let mut ambiguous = catalog[4].clone();
+    ambiguous.path = root.join("third").join(ambiguous.path.file_name().unwrap());
+    assert!(st.companions(&target, &[catalog[4].clone(), ambiguous]).is_empty());
+    target.path = root.join("Muse-Glimmer-1.5-7B-Q4_K.gguf");
+    assert!(st.companions(&target, &catalog[4..]).is_empty());
+    target.path = model.path.clone();
+    target.embedding_length = Some(2048);
+    assert!(st.companions(&target, &catalog[4..]).is_empty());
     let _ = std::fs::remove_dir_all(root);
 }
 

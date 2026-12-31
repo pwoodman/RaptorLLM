@@ -23,6 +23,19 @@ prompt: 47 tok (cache=0) 50.4 tok/s | decode: 96 tok 73.1 tok/s"""
 
 
 class BenchTest(unittest.TestCase):
+    def test_require_selected_vendor_and_reject_fallback(self):
+        for vendor, gpu in [("llama-hip", "AMD Radeon"), ("llama-cuda", "NVIDIA GeForce")]:
+            log = LOG.replace("Vulkan (qwen4exp)", f"{vendor} ({gpu})")
+            self.assertEqual(bench.parse_run(log, vendor)["backend"], f"{vendor} ({gpu})")
+            with self.assertRaises(ValueError):
+                bench.parse_run(log)
+            with self.assertRaises(ValueError):
+                bench.parse_run(LOG, vendor)
+            other = "llama-cuda" if vendor == "llama-hip" else "llama-hip"
+            with self.assertRaises(ValueError):
+                bench.parse_run(log, other)
+
+
     def setUp(self):
         # Synthetic commands must never contend with a real hardware run.
         folder = tempfile.TemporaryDirectory()
@@ -67,6 +80,29 @@ class BenchTest(unittest.TestCase):
             self.assertEqual(events[1]["medians"][1]["decode"], 73.1)
             self.assertEqual(len(events[1]["failures"]), 4)
             self.assertIn("code pair 2 decode below 2x", events[1]["failures"])
+
+    def test_gpu_reservation_covers_both_hardware_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            first.write_bytes(b"control")
+            second.write_bytes(b"candidate")
+            argv = ["bench", "--cli", str(first), "--candidate-cli", str(second),
+                    "--model", __file__, "--gpu", "RTX 5070", "--workloads", "code",
+                    "--out", str(Path(tmp) / "probe.jsonl")]
+            probes = []
+
+            def run(cmd, **kwargs):
+                if cmd[-1] == "hw":
+                    probes.append(Path(cmd[0]))
+                    with self.assertRaises(OSError), bench.control.reservation():
+                        self.fail("hardware probe ran outside GPU reservation")
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                return subprocess.CompletedProcess(cmd, 0, b"answer", LOG.encode())
+
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", run),
+                  patch.object(tempfile, "gettempdir", return_value=tmp), patch("sys.stdout")):
+                self.assertEqual(bench.main(), 0)
+            self.assertEqual(probes, [first.resolve(), second.resolve()])
 
     def test_lock_excludes_other_runners_and_releases(self):
         with bench.control.reservation():
@@ -270,6 +306,114 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(bench.WORKLOADS["prose"], "prose")
         with self.assertRaises(ValueError):
             bench.prompt("misspelled")
+
+    def test_isolate_dflash_keeps_backend_and_binary_fixed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cli = root / "cli.exe"
+            cli.write_bytes(b"fixture")
+            folder = root / "backends" / "llama-hip"
+            folder.mkdir(parents=True)
+            (folder / "raptor_llama.dll").write_bytes(b"fixture")
+            seen = []
+
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                self.assertEqual(Path(cmd[0]), cli.resolve())
+                self.assertEqual(cmd[cmd.index("--backend") + 1], "llama-hip")
+                on = "--dflash-model" in cmd
+                self.assertNotEqual("--plain" in cmd, on)
+                seen.append(on)
+                stats = {"dropped": 0, "drafting": {"dflash": {"proposed": 5 if on else 0}}}
+                log = LOG.replace("Vulkan (qwen4exp)", "llama-hip (AMD Radeon)")
+                if on:
+                    log = "DFlash-2 drafter attached\n" + log + " | drafts: 4/5"
+                return subprocess.CompletedProcess(cmd, 0, b"same", (log + "\n[runtime-measure] " + json.dumps(stats)).encode())
+
+            out = root / "check.jsonl"
+            argv = ["bench", "--cli", str(cli), "--model", __file__, "--candidate-dflash", __file__,
+                    "--candidate-backend", "llama-hip", "--isolate-dflash", "--gpu", "RTX", "--out", str(out)]
+            with patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake), patch("sys.stdout"):
+                self.assertEqual(bench.main(), 0)
+            self.assertEqual(seen, [False, True, True, False])
+            self.assertEqual(json.loads(out.read_text().splitlines()[0])["flags"]["backend"], "llama-hip")
+
+    def test_paired_vendor_builds_require_matching_libraries_and_proposals(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            binaries = []
+            for name in ("base", "new"):
+                folder = root / name / "backends" / "llama-hip"
+                folder.mkdir(parents=True)
+                (folder / "vendor.dll").write_bytes(b"shared")
+                cli = root / name / "cli.exe"
+                cli.write_bytes(name.encode())
+                cli.with_name("raptor_blood.dll").write_bytes(name.encode())
+                binaries.append(cli)
+            seen = []
+
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                self.assertIn("--dflash-model", cmd)
+                self.assertEqual(cmd[cmd.index("--backend") + 1], "llama-hip")
+                self.assertEqual(env["RAPTOR_DFLASH"], "1")
+                self.assertEqual(env["RAPTOR_DFLASH_SAMPLING"], "greedy")
+                seen.append(Path(cmd[0]))
+                stats = {"dropped": 0, "drafting": {"dflash": {"proposed": proposals}}}
+                log = "DFlash-2 drafter attached\n" + LOG.replace("Vulkan (qwen4exp)", "llama-hip (AMD Radeon)")
+                log += " | drafts: 4/5\n[runtime-measure] " + json.dumps(stats)
+                return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+            out = root / "check.jsonl"
+            argv = ["bench", "--cli", str(binaries[0]), "--candidate-cli", str(binaries[1]), "--model", __file__,
+                    "--candidate-dflash", __file__, "--candidate-backend", "llama-hip", "--paired-dflash",
+                    "--gpu", "RTX", "--out", str(out)]
+            with patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake), patch("sys.stdout"):
+                proposals = 5
+                self.assertEqual(bench.main(), 0)
+                self.assertEqual(seen, binaries + binaries[::-1])
+                meta = json.loads(out.read_text().splitlines()[0])
+                self.assertNotEqual(meta["control_blood_sha256"], meta["candidate_blood_sha256"])
+                argv[-1] = str(root / "failed.jsonl")
+                proposals = 0
+                with self.assertRaisesRegex(ValueError, "missing verified proposals"):
+                    bench.main()
+                (folder / "vendor.dll").write_bytes(b"different")
+                with self.assertRaisesRegex(ValueError, "identical native"):
+                    bench.main()
+
+    def test_dflash_b_only_requires_verified_proposals(self):
+        with tempfile.TemporaryDirectory() as d:
+            draft = Path(d) / "dflash-fixture.gguf"
+            draft.write_bytes(b"fixture")
+            seen = []
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                on = "--dflash-model" in cmd
+                self.assertEqual(env["RAPTOR_DFLASH"], "1" if on else "0")
+                self.assertEqual(env["RAPTOR_MEASURE"], "1")
+                seen.append(on)
+                runtime = {"dropped": 0, "drafting": {"dflash": {"proposed": count if on else 0}}}
+                log = ("DFlash-2 drafter attached\n" if on else "") + LOG + "\n[runtime-measure] " + json.dumps(runtime)
+                return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+            for count in (3, 0):
+                out = Path(d) / f"{count}.jsonl"
+                argv = ["bench", "--cli", __file__, "--candidate-dflash", str(draft), "--model", __file__,
+                        "--out", str(out), "--gpu", "RTX", "--workloads", "code"]
+                with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake), patch("sys.stdout")):
+                    if count:
+                        self.assertEqual(bench.main(), 0)
+                        self.assertEqual(seen, [False, True, True, False])
+                        header = json.loads(out.read_text().splitlines()[0])
+                        self.assertEqual(header["dflash"]["file"], draft.name)
+                        self.assertNotIn(d, str(header))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "missing verified proposals"):
+                            bench.main()
 
     def test_plain_compares_both_orders_and_rejects_drafts(self):
         with tempfile.TemporaryDirectory() as d:

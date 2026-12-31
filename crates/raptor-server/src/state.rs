@@ -18,6 +18,51 @@ use tokio::sync::Mutex;
 mod admission;
 pub use admission::{LoadChoice, LoadConflict};
 
+// A cross-folder draft must identify the complete model family, version
+// and size. Never choose between ambiguous candidates or scan outside the
+// configured catalog. Local companions keep their existing precedence.
+fn catalog_dflash<'a>(model: &CatalogEntry, catalog: &'a [CatalogEntry]) -> Option<&'a CatalogEntry> {
+    if model.is_mmproj || model.is_speech() {
+        return None;
+    }
+    let stem = model.path.file_stem()?.to_str()?.to_ascii_lowercase();
+    let width = model.embedding_length?;
+    let mut found = None;
+    for file in catalog
+        .iter()
+        .filter(|f| f.is_mmproj && f.arch == "dflash" && f.embedding_length == Some(width))
+    {
+        let Some(filename) = file.path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name = filename.to_ascii_lowercase();
+        if file.path.parent() == model.path.parent() {
+            if raptor_engine::dflash::drafter_fits(&name, &stem) {
+                return None;
+            }
+            continue;
+        }
+        let Some(base) = name.strip_prefix("dflash-") else { continue };
+        let Some((family, _)) = base.match_indices('-').find(|(i, _)| {
+            let suffix = &base[i + 1..];
+            ["int4-", "int8-", "q4_", "q5_", "q6_", "q8_", "bf16", "f16"]
+                .iter()
+                .any(|q| suffix.starts_with(q))
+        }) else {
+            continue;
+        };
+        let family = &base[..family];
+        if family.is_empty() || !stem.strip_prefix(family).is_some_and(|s| s.is_empty() || s.starts_with('-')) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(file);
+    }
+    found
+}
+
 const ESTIMATED_GPU_BYTES: u64 = 12 << 30;
 
 fn selected_device<'a>(
@@ -1179,6 +1224,7 @@ impl AppState {
                 .set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
         }
         let draft = self.draft_choice(entry);
+        let companion = catalog_dflash(entry, &self.catalog()).map(|f| f.path.clone());
         // A draft model takes VRAM of its own: count it when planning evictions.
         let draft_bytes = match &draft {
             raptor_engine::DraftChoice::Model { path, .. } => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
@@ -1215,7 +1261,7 @@ impl AppState {
         let drive_base = self.cfg.models_dirs.first().cloned();
         let drive_id = entry.id.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let mut engine = NativeEngine::load_with_progress(&path, opts, draft, &|done, total| {
+            let mut engine = NativeEngine::load_with_companion(&path, opts, draft, companion.as_deref(), &|done, total| {
                 let mut p = reporter.lock().unwrap();
                 p.layers_done = done;
                 p.layers_total = total;
@@ -1347,6 +1393,7 @@ impl AppState {
             return Vec::new();
         }
         let projector = self.vision_mmproj(model);
+        let companion = catalog_dflash(model, catalog);
         let stem = model.path.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
         let mtp = format!("mtp-{}.gguf", stem);
         catalog
@@ -1359,7 +1406,7 @@ impl AppState {
                     return true;
                 }
                 if file.path.parent() != model.path.parent() {
-                    return false;
+                    return companion.is_some_and(|d| d.path == file.path);
                 }
                 let name = file.path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
                 if file.arch == "dflash" {

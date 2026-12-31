@@ -1,0 +1,78 @@
+namespace raptor
+
+// One borrowed table per interleaved step. Decisions are consumed in slot
+// order, so an invalidated sequence cannot suppress an earlier emission.
+@repr(C) @derive(Copy)
+pub struct SlotPlan {
+    pub at: u64,
+    pub generated: u64,
+    pub limit: u64,
+    pub epoch: u64,
+    pub needed: u64,
+    pub done: bool,
+    pub invalid: bool,
+    pub sample: bool,
+    pub forward: bool,
+}
+
+@export("raptor_plan_slots")
+pub fn plan_slots(mut slots: [SlotPlan], capacity: u64, epoch: u64, page: u64) -> u64 {
+    let live = 0u64
+    for i in 0..slots.len() {
+        if slots[i].done { continue }
+        live += 1
+        slots[i].invalid = slots[i].epoch != epoch
+        let left = std.num.min(capacity.saturating_sub(slots[i].at),slots[i].limit.saturating_sub(slots[i].generated))
+        slots[i].sample = left > 0
+        slots[i].forward = left > 1
+        if left > 1 { slots[i].needed = slots[i].at / page + 1 }
+    }
+    live
+}
+
+@repr(C) @derive(Copy)
+pub struct SlotSegment {
+    pub index: u64,
+    pub end: u64,
+    pub hidden: u64,
+    pub snapshot: bool,
+    pub last: bool,
+}
+
+@export("raptor_next_segment")
+pub fn next_segment(bounds: [u64], at: u64, length: u64, budget: u64, mtp: bool, mut plan: SlotSegment) {
+    while plan.index < bounds.len() && bounds[plan.index] <= at { plan.index += 1 }
+    let stop = if plan.index < bounds.len() { bounds[plan.index] } else { length }
+    plan.end = std.num.min(stop,at.saturating_add(std.num.max(1,budget)))
+    plan.last = plan.end == length
+    plan.snapshot = !plan.last && plan.end == stop
+    plan.hidden = if mtp { plan.end.saturating_sub(std.num.max(at,length.saturating_sub(256))) } else { 0 }
+}
+
+@repr(C) @derive(Copy)
+pub struct SlotDraft {
+    pub step: u64,
+    pub depth: u64,
+    pub room: u64,
+    pub tune: bool,
+}
+
+@export("raptor_slot_draft")
+pub fn slot_draft(limit: u64, generated: u64, capacity: u64, length: u64, width: u64, ema: f32, gate: bool, mut plan: SlotDraft) {
+    let probe = plan.step % 16 == 0
+    plan.step += 1
+    plan.room = std.num.min(limit.saturating_sub(generated),capacity.saturating_sub(length)).saturating_sub(1)
+    plan.tune = gate && plan.room >= 3 && limit >= 16
+    plan.depth = if !gate && !probe && ema < 0.55 { 0 }
+        else if ema >= 0.80 { std.num.min(plan.room,std.num.min(width,3)) }
+        else { std.num.min(plan.room,1) }
+}
+
+test "snapshot fences and the MTP residual window" {
+    let fences: Vec<u64> = [32,256,500]
+    let p = SlotSegment { index: 0, end: 0, hidden: 0, snapshot: false, last: false }
+    next_segment(fences,230,500,64,true,mut p)
+    assert p.index == 1 && p.snapshot && !p.last && p.end == 256 && p.hidden == 12
+    next_segment(fences,256,500,std.u64.MAX,false,mut p)
+    assert p.last && p.hidden == 0 && !p.snapshot
+}

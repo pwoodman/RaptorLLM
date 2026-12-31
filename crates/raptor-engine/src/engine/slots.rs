@@ -75,6 +75,10 @@ fn slot_draft_prefix(ids: &mut Vec<u32>, cap: usize, mut is_eog: impl FnMut(u32)
     }
 }
 
+#[cfg(feature = "blood")]
+use crate::blood::prefix as slot_matching_prefix;
+
+#[cfg(not(feature = "blood"))]
 fn slot_matching_prefix(drafts: &[u32], targets: &[u32]) -> usize {
     drafts.iter().zip(targets).take_while(|(draft, target)| draft == target).count()
 }
@@ -492,23 +496,16 @@ impl NativeEngine {
         }
         // A vision slot stepped between chunks may have left a non-zero rope delta.
         let _ = self.exec.set_rope_delta(0);
-        while p.bounds.get(p.bound_idx).is_some_and(|&b| b <= p.next) {
-            p.bound_idx += 1;
-        }
-        let limit = p.bounds.get(p.bound_idx).copied().unwrap_or(prompt_len);
-        let end = (p.next + max_tokens.max(1)).min(limit);
-        let is_last = end == prompt_len;
+        let want_mtp = !p.prep.defer_mtp && self.slot_mtp_ok(&p.req);
+        let plan = batch_plan::segment(&p.bounds, p.bound_idx, p.next, prompt_len, max_tokens, want_mtp);
+        p.bound_idx = plan.index;
+        let end = plan.end;
+        let is_last = plan.last;
         let t0 = Instant::now();
         if let Some(l) = p.prep.swa_lease {
             self.exec.set_swa_lease(l);
         }
-        let want_mtp = !p.prep.defer_mtp && self.slot_mtp_ok(&p.req);
-        let win_start = prompt_len.saturating_sub(256);
-        let need_rows = if want_mtp && end > win_start {
-            end - p.next.max(win_start)
-        } else {
-            0
-        };
+        let need_rows = plan.hidden;
         let chunk_len = end - p.next;
         let r: Result<(), EngineError> = if need_rows > 0 {
             match self
@@ -537,7 +534,7 @@ impl NativeEngine {
         r?;
         p.req.control.check()?;
         p.next = end;
-        if !is_last && p.bounds.get(p.bound_idx) == Some(&end) {
+        if plan.snapshot {
             self.slot_snapshot(&mut p.prep, end)?;
             p.bound_idx += 1;
         }
@@ -716,16 +713,26 @@ impl NativeEngine {
     where
         F: FnMut(usize, u32, &str) -> bool,
     {
-        let n_slots = slots.iter().filter(|s| !s.done).count();
+        // The server admits up to eight slots. Larger direct engine calls
+        // use a spill buffer, preserving the public API's unbounded slice.
+        let mut local = [batch_plan::SlotPlan::default(); 8];
+        let mut spill;
+        let plans = if slots.len() <= local.len() {
+            &mut local[..slots.len()]
+        } else {
+            spill = vec![batch_plan::SlotPlan::default(); slots.len()];
+            &mut spill[..]
+        };
+        let n_slots = batch_plan::plan(slots, plans, self.max_ctx, self.pager_epoch);
         let mut need_fwd: Vec<usize> = Vec::with_capacity(slots.len());
-        for (i, s) in slots.iter_mut().enumerate() {
-            if s.done {
+        for (i, (s, plan)) in slots.iter_mut().zip(plans).enumerate() {
+            if plan.done {
                 continue;
             }
-            if s.pager_epoch != self.pager_epoch {
+            if plan.invalid {
                 return Err(EngineError::Context("active slot invalidated by clear_kv".into()));
             }
-            if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
+            if !plan.sample {
                 s.done = true;
                 let tail = s.drain_tail();
                 if !tail.is_empty() {
@@ -778,7 +785,7 @@ impl NativeEngine {
                 s.done = true;
                 continue;
             }
-            if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
+            if !plan.forward {
                 s.done = true;
                 let tail = s.drain_tail();
                 if !tail.is_empty() {
@@ -786,8 +793,7 @@ impl NativeEngine {
                 }
                 continue;
             }
-            let pos = s.tokens.len() - 1;
-            let need = pos / PAGE_TOKENS + 1;
+            let need = plan.needed;
             let mut exhausted = false;
             while s.pages.len() < need {
                 match self.pager.alloc_page() {
@@ -1192,22 +1198,22 @@ impl NativeEngine {
             return self.forward_one_slot(s);
         }
         let want_nd = self.verify_cap.min(3);
-        let probe = s.mtp_step.is_multiple_of(16);
-        s.mtp_step += 1;
-        // Skip drafting while recent accept-per-draft is too low to pay for the verify batch
-        // (a 2-token verify costs ~1.8x a single token); probe every 16 tokens to notice recovery.
-        if s.mtp_gate.is_none() && !probe && s.mtp_ema < 0.55 {
-            return self.forward_one_slot(s);
-        }
-        let mut nd = if s.mtp_ema >= 0.80 { want_nd } else { 1 };
-        let room = s
-            .max_tokens
-            .saturating_sub(s.gen_tokens.len() + 1)
-            .min(self.max_ctx.saturating_sub(s.tokens.len() + 1));
-        nd = nd.min(room);
+        let plan = batch_plan::draft(
+            s.mtp_step,
+            s.max_tokens,
+            s.gen_tokens.len(),
+            self.max_ctx,
+            s.tokens.len(),
+            want_nd,
+            s.mtp_ema,
+            s.mtp_gate.is_some(),
+        );
+        s.mtp_step = plan.step;
+        let mut nd = plan.depth;
+        let room = plan.room;
         if let Some(gate) = &mut s.mtp_gate {
             let limit = crate::draft_gate::safe_depth(want_nd.min(room), self.exec.expert_window());
-            nd = if room >= 3 && s.max_tokens >= 16 {
+            nd = if plan.tune {
                 gate.choose(limit, nd, pos, true)
             } else {
                 nd.min(limit)

@@ -592,16 +592,26 @@ fn inkling_kv_plan(g: &GgufFile, max_ctx: usize) -> (u64, u64) {
 }
 
 /// Available host RAM for f32/GTT KV caches, reserving a share of host RAM for the OS, weights and runtime.
-/// Keeps a 6 GiB margin on >=30 GiB desktops, scaling down to 1 GiB on 8–16 GiB laptops so small-RAM machines
+/// Keeps a 6 GiB margin on >=30 GiB desktops, scaling down to 1 GiB on 8â€“16 GiB laptops so small-RAM machines
 /// still get a usable host KV budget.
 fn host_kv_budget_from(total_bytes: u64, available_bytes: u64) -> u64 {
-    const GIB: u64 = 1 << 30;
-    let reserve = if total_bytes > 0 {
-        (total_bytes / 5).clamp(GIB, 6 * GIB)
-    } else {
-        GIB
-    };
-    available_bytes.saturating_sub(reserve)
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_host_kv(total: u64, available: u64) -> u64;
+        }
+        crate::blood::checked(unsafe { raptor_host_kv(total_bytes, available_bytes) })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        const GIB: u64 = 1 << 30;
+        let reserve = if total_bytes > 0 {
+            (total_bytes / 5).clamp(GIB, 6 * GIB)
+        } else {
+            GIB
+        };
+        available_bytes.saturating_sub(reserve)
+    }
 }
 
 fn host_kv_budget() -> Option<u64> {
@@ -623,14 +633,27 @@ pub(super) fn cap_kv_pages_for_vulkan(n_pages: usize, max_ctx: usize, page_bytes
 
 /// As `cap_kv_pages_for_vulkan`, with `fixed_bytes` of the same buffer already taken (the SWA ring pool).
 fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64, fixed_bytes: u64) -> (usize, usize) {
-    let cap = (VK_MAX_KV_BYTES.saturating_sub(fixed_bytes) / page_bytes.max(1)) as usize;
-    let mut max_ctx = max_ctx;
-    let min_pages = |ctx: usize| ctx.div_ceil(PAGE_TOKENS) + 16;
-    if cap < min_pages(max_ctx) {
-        let fit_ctx = (cap.saturating_sub(16) * PAGE_TOKENS) / 256 * 256;
-        max_ctx = fit_ctx.max(2048).min(max_ctx);
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_kv_pages(requested: usize, context: &mut usize, bytes: u64, fixed: u64, limit: u64, width: usize) -> usize;
+        }
+        let mut ctx = max_ctx;
+        let pages =
+            crate::blood::checked(unsafe { raptor_kv_pages(n_pages, &mut ctx, page_bytes, fixed_bytes, VK_MAX_KV_BYTES, PAGE_TOKENS) });
+        (pages, ctx)
     }
-    (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
+    #[cfg(not(feature = "blood"))]
+    {
+        let cap = (VK_MAX_KV_BYTES.saturating_sub(fixed_bytes) / page_bytes.max(1)) as usize;
+        let mut max_ctx = max_ctx;
+        let min_pages = |ctx: usize| ctx.div_ceil(PAGE_TOKENS) + 16;
+        if cap < min_pages(max_ctx) {
+            let fit_ctx = (cap.saturating_sub(16) * PAGE_TOKENS) / 256 * 256;
+            max_ctx = fit_ctx.max(2048).min(max_ctx);
+        }
+        (n_pages.min(cap).max(min_pages(max_ctx)), max_ctx)
+    }
 }
 
 /// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin (512 MiB on an AMD APU).

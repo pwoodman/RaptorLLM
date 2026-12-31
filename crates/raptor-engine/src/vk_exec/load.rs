@@ -5,6 +5,7 @@ use super::*;
 /// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
 /// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
 /// batch would overwrite keys that its first rows still attend to.
+#[cfg(any(test, not(feature = "blood")))]
 pub(super) fn moe_prefill_batch(free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
     let mut pb = ring_chunk.map_or(PREFILL_BATCH_MOE, |c| c.min(PREFILL_BATCH_MOE));
     while pb > PREFILL_BATCH_TIGHT && pb as u64 * row_bytes + PREFILL_BATCH_MARGIN > free {
@@ -1074,44 +1075,50 @@ impl VkExec {
         }
         let qd = cfg.n_head * cfg.head_dim;
         let max_hdmd_k = cfg.n_embd.max(cfg.n_ff).max(qd).max(max_v_dim);
-        // (experts, experts used per token, n_embd) of the MoE scratch buffers; zero for dense models.
-        let moe_dims = cfg.moe.map_or((0, 0, 0), |m| (m.n_expert, m.n_used, cfg.n_embd));
+        // (experts, experts used per token) of the MoE scratch buffers; zero for dense models.
+        let moe_dims = cfg.moe.map_or((0, 0), |m| (m.n_expert, m.n_used));
         let scratch_ff = cfg.moe.map_or(cfg.n_ff, |m| m.scratch_ff(cfg.n_ff));
         let canvas = match &cfg.canvas {
             Some(c) => Some(Canvas::load(&ctx, &g, &cfg, c.len, scratch_ff)?),
             None => None,
         };
         // Everything large is allocated by now, so the free VRAM is what the batch buffers below can use.
-        let pb = match crate::gpu_mem::free_vram(&ctx) {
-            Some(free) if cfg.moe.is_some() => {
-                let row_floats = (7 + cfg.n_deepstack.max(1)) * cfg.n_embd
-                    + 5 * qd
-                    + 2 * cfg.kv_dim()
-                    + 3 * scratch_ff
-                    + moe_dims.1 * moe_dims.2
-                    + 2 * (moe_dims.0 + moe_dims.1)
-                    + 3 * cfg.per_layer_dim * cfg.n_layer
-                    + 2 * max_conv_ch
-                    + 3 * max_v_dim
-                    + 2 * max_v_heads;
-                let pb = moe_prefill_batch(free, row_floats as u64 * 4, swa_plan.as_ref().map(|p| p.chunk));
-                // An integrated GPU copies no experts, and is slow enough for one layer over 2048 rows to take seconds.
-                if crate::gpu_mem::is_uma(&ctx) {
-                    pb.min(PREFILL_BATCH)
-                } else {
-                    pb
-                }
-            }
-            _ if g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512 => PREFILL_BATCH,
-            _ => PREFILL_BATCH_TIGHT,
-        };
-        let block_rows = if cfg.arch == "muse-glimmer" && !cfg.is_hybrid && swa_plan.is_none() {
-            crate::lookup::block_rows().min(pb)
-        } else {
-            0
-        };
-        let verify_rows = max_verify().max(block_rows);
-        let head_gate_buf = mk(pb * cfg.n_head)?;
+        let free = crate::gpu_mem::free_vram(&ctx);
+        let scratch = graph::Shape {
+            emb: cfg.n_embd,
+            heads: cfg.n_head,
+            dim: cfg.head_dim,
+            kv: cfg.kv_dim(),
+            ff: scratch_ff,
+            vocab: cfg.n_vocab,
+            experts: moe_dims.0,
+            used: moe_dims.1,
+            conv: max_conv_ch,
+            delta: max_v_dim,
+            delta_heads: max_v_heads,
+            layers: cfg.n_layer,
+            ple: cfg.per_layer_dim,
+            deep: cfg.n_deepstack,
+            verify: max_verify(),
+            lookup: if cfg.arch == "muse-glimmer" && !cfg.is_hybrid && swa_plan.is_none() {
+                crate::lookup::block_rows()
+            } else {
+                0
+            },
+            ring: swa_plan.as_ref().map_or(PREFILL_BATCH_MOE, |p| p.chunk),
+            free: free.unwrap_or_default(),
+            margin: PREFILL_BATCH_MARGIN,
+            normal: PREFILL_BATCH,
+            tight: PREFILL_BATCH_TIGHT,
+            maximum: PREFILL_BATCH_MOE,
+            measured: free.is_some() && cfg.moe.is_some(),
+            ample: g.file_len() <= ctx.vram_bytes() / 2 || moe_fits_512,
+            integrated: uma,
+        }
+        .plan()?;
+        let pb = scratch.batch;
+        let block_rows = scratch.lookup;
+        let head_gate_buf = mk(scratch.gate)?;
         let hdmd_buf = if hdmd.is_some() { mk(pb * max_hdmd_k)? } else { mk(4)? };
         // Gemma 4 per-layer embeddings: the model projection is split per layer (256 rows each) so every layer's
         // `[tok][256]` slice comes out of its own matmul.
@@ -1144,7 +1151,6 @@ impl VkExec {
             (None, Vec::new(), None)
         };
         let weight_bytes = weight_bytes + (ctx.device_buffer_bytes() - before_ple);
-        let ple_total = cfg.per_layer_dim * cfg.n_layer;
         let ones = {
             // Unit norm weights: per-head norms (<= 512) and the embedding norm (Muse Glimmer).
             let n1 = cfg.n_embd.max(512);
@@ -1238,48 +1244,48 @@ impl VkExec {
             pt_buf: mk((n_pages * 8).max(64))?,
             pt_last: Vec::new(),
             max_pages: (n_pages * 8).max(64),
-            x: mk(pb * cfg.n_embd)?,
-            xn: mk(pb * cfg.n_embd)?,
-            streams: mk(if cfg.mhc.is_some() { pb * 2 * cfg.n_embd } else { 1 })?,
+            x: mk(scratch.x)?,
+            xn: mk(scratch.x)?,
+            streams: mk(if cfg.mhc.is_some() { 2 * scratch.x } else { 1 })?,
             stream_coef: mk(if cfg.mhc.is_some() { pb * 8 } else { 1 })?,
-            qg: mk(pb * 2 * qd)?,
-            q: mk(pb * qd)?,
-            q_gate: mk(pb * qd)?,
-            k: mk(pb * cfg.kv_dim())?,
-            v: mk(pb * cfg.kv_dim())?,
-            attn: mk(pb * qd)?,
-            o: mk(pb * cfg.n_embd)?,
-            bcx: mk(pb * 3 * cfg.n_embd)?,
-            qkv_raw: mk(pb * max_conv_ch)?,
-            qkv_conv: mk(pb * max_conv_ch)?,
-            z_buf: mk(pb * max_v_dim)?,
-            alpha_buf: mk(pb * max_v_heads)?,
-            beta_buf: mk(pb * max_v_heads)?,
-            dn_out: mk(pb * max_v_dim)?,
-            dn_norm: mk(pb * max_v_dim)?,
-            gate: mk(pb * scratch_ff)?,
-            up: mk(pb * scratch_ff)?,
-            act: mk(pb * scratch_ff)?,
+            qg: mk(2 * scratch.query)?,
+            q: mk(scratch.query)?,
+            q_gate: mk(scratch.query)?,
+            k: mk(scratch.kv)?,
+            v: mk(scratch.kv)?,
+            attn: mk(scratch.query)?,
+            o: mk(scratch.x)?,
+            bcx: mk(3 * scratch.x)?,
+            qkv_raw: mk(scratch.conv)?,
+            qkv_conv: mk(scratch.conv)?,
+            z_buf: mk(scratch.delta)?,
+            alpha_buf: mk(scratch.delta_heads)?,
+            beta_buf: mk(scratch.delta_heads)?,
+            dn_out: mk(scratch.delta)?,
+            dn_norm: mk(scratch.delta)?,
+            gate: mk(scratch.ff)?,
+            up: mk(scratch.ff)?,
+            act: mk(scratch.ff)?,
             ple_tok,
             ple_proj,
             ple_proj_norm,
-            ple_raw: mk(pb * ple_total)?,
-            ple_tmp: mk(pb * ple_total)?,
-            ple_buf: mk(pb * ple_total)?,
+            ple_raw: mk(scratch.ple)?,
+            ple_tmp: mk(scratch.ple)?,
+            ple_buf: mk(scratch.ple)?,
             ones,
-            router_logits: mk(pb * moe_dims.0)?,
-            top_ids: mk(pb * moe_dims.1)?,
-            top_w: mk(pb * moe_dims.1)?,
-            moe_tmp: mk(pb * moe_dims.1 * moe_dims.2)?,
-            moe_list: mk(moe_dims.0 * (pb + 1))?,
+            router_logits: mk(scratch.router)?,
+            top_ids: mk(scratch.ids)?,
+            top_w: mk(scratch.ids)?,
+            moe_tmp: mk(scratch.routed)?,
+            moe_list: mk(scratch.groups)?,
             moe_stage,
             hidden_buf: mk(cfg.n_embd)?,
             logits_buf: mk(cfg.n_vocab)?,
             block_rows,
-            hidden_buf2: mk(verify_rows * cfg.n_embd)?,
-            logits_buf2: mk(verify_rows * cfg.n_vocab)?,
+            hidden_buf2: mk(scratch.hidden)?,
+            logits_buf2: mk(scratch.logits)?,
             multi_logits_buf: None,
-            argmax_buf: mk(verify_rows)?,
+            argmax_buf: mk(scratch.verify)?,
             hdmd_block_size,
             hdmd_signs,
             embd_inv_hadamard,
@@ -1294,8 +1300,8 @@ impl VkExec {
             embd,
             out_norm,
             rope_factors,
-            ds_buf: mk(cfg.n_deepstack.max(1) * cfg.n_embd)?,
-            ds_batch_buf: mk(cfg.n_deepstack.max(1) * pb * cfg.n_embd)?,
+            ds_buf: mk(scratch.deep)?,
+            ds_batch_buf: mk(scratch.images)?,
             img_pos_buf: mk(pb * 3)?,
             image_batch: None,
             slot_rows: Vec::new(),

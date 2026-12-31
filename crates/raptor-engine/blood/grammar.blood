@@ -1,0 +1,250 @@
+namespace raptor
+
+// A scalar describes the current lexical state. The enclosing containers
+// live in a separate stack, so speculative tokens need no heap allocation.
+priv const VALUE: u64 = 0
+priv const AFTER: u64 = 1
+priv const MINUS: u64 = 2
+priv const ZERO: u64 = 3
+priv const INTEGER: u64 = 4
+priv const DOT: u64 = 5
+priv const FRACTION: u64 = 6
+priv const EXPONENT: u64 = 7
+priv const SIGN: u64 = 8
+priv const POWER: u64 = 9
+priv const STRING: u64 = 16
+priv const KEY: u64 = 32
+priv const REJECT: u64 = std.u64.MAX
+
+priv const KEY_OR_END: u8 = 1
+priv const KEY_ONLY: u8 = 2
+priv const COLON: u8 = 3
+priv const OBJECT_END: u8 = 4
+priv const ARRAY_START: u8 = 5
+priv const ARRAY_END: u8 = 6
+
+priv fn space(c: u64) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+priv fn digit(c: u64) -> bool { c >= 48 && c <= 57 }
+
+// Offsets from STRING or KEY identify an escape, 1..4 remaining hex
+// digits, or a UTF-8 continuation with its first-byte range restriction.
+priv fn string_step(s: u64, c: u64) -> u64 {
+    let base = s & 48
+    let pending = s - base
+    if pending >= 6 {
+        if c < 128 || c > 191 { return REJECT }
+        if pending == 9 && c < 160 || pending == 10 && c > 159 { return REJECT }
+        if pending == 11 && c < 144 || pending == 12 && c > 143 { return REJECT }
+        if pending == 6 { return base }
+        if pending == 8 || pending >= 11 { return base + 7 }
+        return base + 6
+    }
+    if pending > 1 {
+        if !digit(c) && !(c >= 65 && c <= 70) && !(c >= 97 && c <= 102) { return REJECT }
+        return if pending == 2 { base } else { s - 1 }
+    }
+    if pending == 1 {
+        return match (c) {
+            117 => base + 5
+            34 | 92 | 47 | 98 | 102 | 110 | 114 | 116 => base
+            _ => REJECT
+        }
+    }
+    if c == 34 { return AFTER }
+    if c == 92 { return base + 1 }
+    if c < 32 || c >= 245 || c >= 128 && c < 194 { return REJECT }
+    if c < 128 { return base }
+    if c < 224 { return base + 6 }
+    if c == 224 { return base + 9 }
+    if c == 237 { return base + 10 }
+    if c < 240 { return base + 7 }
+    if c == 240 { return base + 11 }
+    if c == 244 { return base + 12 }
+    base + 8
+}
+
+priv fn numeric_end(s: u64) -> bool {
+    s == ZERO || s == INTEGER || s == FRACTION || s == POWER
+}
+
+@export("raptor_json_complete")
+pub fn json_complete(s: u64, depth: u64) -> bool {
+    depth == 0 && (s == AFTER || numeric_end(s))
+}
+
+// Only the top frame can change on rejection. A key's colon temporarily
+// occupies the one extra slot beyond the 128-container limit.
+priv fn json_step(state: u64, mut stack: [u8], mut depth: u64, object: bool, c: u64) -> u64 {
+    let s = state
+    if s >= 256 {
+        // Literal tail packed as ASCII bytes with a sentinel at the end.
+        if (s & 255) != c { return REJECT }
+        return s >> 8
+    }
+    if s >= STRING {
+        let next = string_step(s,c)
+        if next == AFTER && s == KEY {
+            stack[depth] = COLON
+            depth += 1
+        }
+        return next
+    }
+    if s >= MINUS {
+        if digit(c) {
+            if s == ZERO { return REJECT }
+            if s == MINUS && c == 48 { return ZERO }
+            if s >= EXPONENT { return POWER }
+            if s >= DOT { return FRACTION }
+            return INTEGER
+        }
+        if (s == INTEGER || s == ZERO) && c == 46 { return DOT }
+        if (s == INTEGER || s == ZERO || s == FRACTION) && (c == 69 || c == 101) { return EXPONENT }
+        if s == EXPONENT && (c == 43 || c == 45) { return SIGN }
+        if !numeric_end(s) { return REJECT }
+        s = AFTER
+    }
+    if space(c) { return s }
+    if s == VALUE {
+        if object && depth == 0 && c != 123 { return REJECT }
+        if depth > 0 && stack[depth - 1] == ARRAY_START {
+            if c == 93 {
+                depth -= 1
+                return AFTER
+            }
+            stack[depth - 1] = ARRAY_END
+        }
+        if c == 123 || c == 91 {
+            if depth >= 128 { return REJECT }
+            stack[depth] = if c == 123 { KEY_OR_END } else { ARRAY_START }
+            depth += 1
+            return if c == 123 { AFTER } else { VALUE }
+        }
+        if digit(c) { return if c == 48 { ZERO } else { INTEGER } }
+        return match (c) {
+            34 => STRING
+            45 => MINUS
+            116 => 0x01657572u64
+            102 => 0x0165736c61u64
+            110 => 0x016c6c75u64
+            _ => REJECT
+        }
+    }
+    if depth == 0 { return REJECT }
+    let frame = stack[depth - 1]
+    if (frame == KEY_OR_END || frame == OBJECT_END) && c == 125 || frame == ARRAY_END && c == 93 {
+        depth -= 1
+        return AFTER
+    }
+    if (frame == KEY_OR_END || frame == KEY_ONLY) && c == 34 {
+        stack[depth - 1] = OBJECT_END
+        return KEY
+    }
+    if frame == COLON && c == 58 {
+        depth -= 1
+        return VALUE
+    }
+    if frame == OBJECT_END && c == 44 {
+        stack[depth - 1] = KEY_ONLY
+        return AFTER
+    }
+    if frame == ARRAY_END && c == 44 { return VALUE }
+    REJECT
+}
+
+@export("raptor_json_byte")
+pub fn json_byte(state: u64, mut stack: [u8], mut depth: u64, object: bool, c: u8) -> u64 {
+    if depth > 129 || stack.len() <= depth { return REJECT }
+    let top = if depth == 0 { 0u8 } else { stack[depth - 1] }
+    let s = json_step(state,mut stack,mut depth,object,c.to_u64())
+    if s == REJECT && depth > 0 { stack[depth - 1] = top }
+    s
+}
+
+@export("raptor_json_mask")
+pub fn json_mask(state: u64, stack: [u8], object: bool, data: [u8], offsets: [u32], mut bits: [u64]) -> bool {
+    if stack.len() > 129 || offsets.len() > bits.len() * 64 + 1 { return false }
+    let copy = [0u8; 130]
+    let allowed = [false; 256]
+    for c in 0..256 {
+        let n = stack.len()
+        if n > 0 { copy[n - 1] = stack[n - 1] }
+        allowed[c] = json_step(state,mut copy,mut n,object,c) != REJECT
+    }
+    for j in 1..offsets.len() {
+        let start = offsets[j - 1].to_u64()
+        let end = offsets[j].to_u64()
+        if end < start || end > data.len() { return false }
+        if start == end || !allowed[data[start].to_u64()] { continue }
+        let s = state
+        let n = stack.len()
+        for i in 0..n { copy[i] = stack[i] }
+        for i in start..end {
+            s = json_step(s,mut copy,mut n,object,data[i].to_u64())
+            if s == REJECT { break }
+        }
+        if s != REJECT {
+            let id = j - 1
+            bits[id >> 6] |= 1u64 << (id & 63)
+        }
+    }
+    true
+}
+
+// Preserve the entire transition when an analysis budget expires. The
+// decoder consumes it one token at a time, including across probe clones.
+@repr(C) @derive(Copy)
+pub struct Reasoning {
+    pub used: u64,
+    pub seen: u64,
+    pub pending: u64,
+    pub active: bool,
+}
+
+@export("raptor_reasoning_observe")
+pub fn reasoning_observe(mut r: Reasoning, prefix: [u32], mut recent: [u32], token: u32, close: u32, alternate: u64) {
+    if token == close || token.to_u64() == alternate {
+        r.active = false
+        r.seen = 0
+    } else if r.active {
+        r.used += 1
+    } else if prefix.len() > 0 {
+        if r.seen == prefix.len() {
+            for j in 1..r.seen { recent[j - 1] = recent[j] }
+            r.seen -= 1
+        }
+        recent[r.seen] = token
+        r.seen += 1
+        if r.seen == prefix.len() {
+            for j in 0..r.seen { if prefix[j] != recent[j] { return } }
+            r.active = true
+            r.seen = 0
+        }
+    }
+}
+
+@export("raptor_reasoning_next")
+pub fn reasoning_next(mut r: Reasoning, transition: [u32], limit: u64) -> u64 {
+    if r.active && limit > 0 && r.used >= limit {
+        r.active = false
+        r.pending = transition.len()
+    }
+    if r.pending == 0 { return std.u64.MAX }
+    let next = transition[transition.len() - r.pending]
+    r.pending -= 1
+    next.to_u64()
+}
+
+test "json rejection preserves nesting and incomplete unicode" {
+    let stack = [0u8; 130]
+    let depth = 0u64
+    assert json_byte(VALUE,mut stack,mut depth,false,91) == VALUE
+    assert json_byte(VALUE,mut stack,mut depth,false,44) == REJECT
+    assert json_byte(VALUE,mut stack,mut depth,false,93) == AFTER
+    assert depth == 0
+    let first = string_step(STRING,237)
+    assert string_step(first,160) == REJECT
+    assert string_step(string_step(first,159),128) == STRING
+}

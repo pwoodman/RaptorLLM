@@ -1,3 +1,5 @@
+#[cfg(feature = "blood")]
+use crate::blood::pager::RadixPager;
 use crate::config::ModelConfig;
 use crate::cpu_exec::CpuExec;
 use crate::exec::{EngineError, Executor, Out, SlotStep};
@@ -9,7 +11,9 @@ use crate::stop::StopFilter;
 #[cfg(feature = "vulkan")]
 use crate::vk_exec::VkExec;
 use raptor_gguf::GgufFile;
-use raptor_kv::{KvFileCache, PagerStats, RadixPager, PAGE_TOKENS};
+#[cfg(not(feature = "blood"))]
+use raptor_kv::RadixPager;
+use raptor_kv::{KvFileCache, PagerStats, PAGE_TOKENS};
 use raptor_tok::{IncrementalDetokenizer, JsonGrammar, ThinkingGovernor, Tokenizer};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -25,6 +29,7 @@ macro_rules! note {
     };
 }
 
+mod batch_plan;
 mod canvas;
 #[cfg(test)]
 mod control_tests;
@@ -36,6 +41,7 @@ mod kv_file;
 mod memory;
 mod prefix;
 pub mod profile;
+mod round;
 mod slots;
 mod speculation_mask;
 
@@ -111,11 +117,20 @@ pub enum DraftChoice {
 /// Output room kept free when an over-long prompt has to be trimmed: the requested `max_tokens`,
 /// capped at 1/8 of the window so trimming does not throw away most of the conversation.
 fn trim_reserve(max_tokens: usize, max_ctx: usize) -> usize {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_reply_reserve(requested: usize, context: usize) -> usize;
+        }
+        crate::blood::checked(unsafe { raptor_reply_reserve(max_tokens, max_ctx) })
+    }
+    #[cfg(not(feature = "blood"))]
     max_tokens.clamp(1, (max_ctx / 8).max(1))
 }
 
 /// Keep a short head (system prompt / BOS) plus the most recent tokens when a prompt does not fit
 /// in `max_ctx - reserve` (`reserve` = output tokens to leave room for, at least 1).
+#[cfg(any(test, not(feature = "blood")))]
 fn fit_prompt_tokens(tokens: &[u32], max_ctx: usize, reserve: usize) -> (Vec<u32>, usize) {
     if tokens.len() < max_ctx {
         return (tokens.to_vec(), 0);
@@ -166,7 +181,7 @@ impl NativeEngine {
         let (mut tokens, dropped) = if tokens.len() < trim_ctx {
             (tokens, 0)
         } else {
-            self.fit_prompt_tokens_smart(&tokens, reserve, trim_ctx)
+            self.fit_prompt_tokens_smart(tokens, reserve, trim_ctx)
         };
         if dropped > 0 {
             eprintln!(
@@ -209,7 +224,7 @@ impl NativeEngine {
     /// Structure-aware trim: keep the system message (or first message) plus the most recent
     /// user turn, dropping whole older turns. Falls back to head+tail when no template markers
     /// are found in the token stream.
-    fn fit_prompt_tokens_smart(&self, tokens: &[u32], reserve: usize, ctx: usize) -> (Vec<u32>, usize) {
+    fn fit_prompt_tokens_smart(&self, tokens: Vec<u32>, reserve: usize, ctx: usize) -> (Vec<u32>, usize) {
         const START_MARKERS: &[&str] = &[
             "<|im_start|>",
             "<|start_header_id|>",
@@ -222,13 +237,6 @@ impl NativeEngine {
             "<|system|>",
             "[INST]",
         ];
-        // Prompts that fit are left alone; once trimming is unavoidable, also free `reserve` tokens
-        // for the reply (trimming to max_ctx-1 left room for a single token, so every later turn
-        // of an over-long chat ended after one token with finish=length).
-        if tokens.len() < ctx {
-            return (tokens.to_vec(), 0);
-        }
-        let limit = ctx.saturating_sub(reserve.max(1)).max(1);
         let mut starts = Vec::new();
         for marker in START_MARKERS {
             let ids = self.tokenizer.encode(marker, false, true);
@@ -236,43 +244,108 @@ impl NativeEngine {
                 starts.push(ids[0]);
             }
         }
-        if starts.is_empty() {
-            return fit_prompt_tokens(tokens, ctx, reserve);
+        trim_turns(tokens, &starts, ctx, reserve)
+    }
+}
+
+fn trim_turns(tokens: Vec<u32>, starts: &[u32], ctx: usize, reserve: usize) -> (Vec<u32>, usize) {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_trim_prompt(
+                ids: *const u32,
+                n: usize,
+                markers: *const u32,
+                count: usize,
+                ctx: usize,
+                reserve: usize,
+                head: &mut usize,
+            ) -> usize;
         }
-        let at: Vec<usize> = tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| starts.contains(t))
-            .map(|(i, _)| i)
-            .collect();
-        if at.len() < 3 {
-            return fit_prompt_tokens(tokens, ctx, reserve);
+        let mut head = 0;
+        // Borrow both slices only until Blood has selected the range to erase.
+        let tail = crate::blood::checked(unsafe {
+            raptor_trim_prompt(
+                tokens.as_ptr(),
+                tokens.len(),
+                starts.as_ptr(),
+                starts.len(),
+                ctx,
+                reserve,
+                &mut head,
+            )
+        });
+        let mut tokens = tokens;
+        tokens.drain(head..tail);
+        (tokens, tail - head)
+    }
+    #[cfg(not(feature = "blood"))]
+    trim_reference(&tokens, starts, ctx, reserve)
+}
+
+#[cfg(any(test, not(feature = "blood")))]
+fn trim_reference(tokens: &[u32], starts: &[u32], ctx: usize, reserve: usize) -> (Vec<u32>, usize) {
+    // Prompts that fit are left alone; once trimming is unavoidable, also free `reserve` tokens
+    // for the reply (trimming to max_ctx-1 left room for a single token, so every later turn
+    // of an over-long chat ended after one token with finish=length).
+    if tokens.len() < ctx {
+        return (tokens.to_vec(), 0);
+    }
+    let limit = ctx.saturating_sub(reserve.max(1)).max(1);
+    if starts.is_empty() {
+        return fit_prompt_tokens(tokens, ctx, reserve);
+    }
+    let at: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| starts.contains(t))
+        .map(|(i, _)| i)
+        .collect();
+    if at.len() < 3 {
+        return fit_prompt_tokens(tokens, ctx, reserve);
+    }
+    // at[0]=system, at[1]=first user, at[last]=generation prompt, so at[last-1] starts the
+    // most recent user turn. Keep the full system/tools turn up to half the context budget.
+    let head_cap = (limit / 2).max(1);
+    let head_end = at[1].min(head_cap);
+    let mut tail_start = at[at.len() - 2];
+    if tail_start <= head_end {
+        return fit_prompt_tokens(tokens, ctx, reserve);
+    }
+    let room = limit - head_end;
+    if tokens.len() - tail_start > room {
+        if let Some(p) = at.iter().copied().find(|&p| p >= tokens.len() - room && p < at[at.len() - 1]) {
+            tail_start = p;
         }
-        // at[0]=system, at[1]=first user, at[last]=generation prompt, so at[last-1] starts the
-        // most recent user turn. Keep the full system/tools turn up to half the context budget.
-        let head_cap = (limit / 2).max(1);
-        let head_end = at[1].min(head_cap);
-        let mut tail_start = at[at.len() - 2];
-        if tail_start <= head_end {
-            return fit_prompt_tokens(tokens, ctx, reserve);
-        }
-        let room = limit - head_end;
-        if tokens.len() - tail_start > room {
-            if let Some(p) = at.iter().copied().find(|&p| p >= tokens.len() - room && p < at[at.len() - 1]) {
-                tail_start = p;
+    } else if let Some(p) = at.iter().copied().find(|&p| p > head_end && tokens.len() - p <= room) {
+        // Keep as many recent whole turns as fit, not just the latest one.
+        tail_start = p.min(tail_start);
+    }
+    if tokens.len() - tail_start > room {
+        tail_start = tokens.len() - room;
+    }
+    let mut kept = Vec::with_capacity(limit);
+    kept.extend_from_slice(&tokens[..head_end]);
+    kept.extend_from_slice(&tokens[tail_start..]);
+    let trimmed = tokens.len() - kept.len();
+    (kept, trimmed)
+}
+
+#[cfg(all(test, feature = "blood"))]
+#[test]
+fn turn_trimming_matches_reference() {
+    for n in 0..=48 {
+        for step in [1, 2, 3, 7, 19, 99] {
+            let ids: Vec<_> = (0..n).map(|i| if i % step == 0 { 7 } else { 2 }).collect();
+            for ctx in [0, 1, 2, 5, 12, 23, 40, 48, 49] {
+                for reserve in [0, 1, 3, 10, usize::MAX] {
+                    assert_eq!(
+                        trim_turns(ids.clone(), &[6, 7], ctx, reserve),
+                        trim_reference(&ids, &[6, 7], ctx, reserve)
+                    );
+                }
             }
-        } else if let Some(p) = at.iter().copied().find(|&p| p > head_end && tokens.len() - p <= room) {
-            // Keep as many recent whole turns as fit, not just the latest one.
-            tail_start = p.min(tail_start);
         }
-        if tokens.len() - tail_start > room {
-            tail_start = tokens.len() - room;
-        }
-        let mut kept = Vec::with_capacity(limit);
-        kept.extend_from_slice(&tokens[..head_end]);
-        kept.extend_from_slice(&tokens[tail_start..]);
-        let trimmed = tokens.len() - kept.len();
-        (kept, trimmed)
     }
 }
 
@@ -629,6 +702,20 @@ impl NativeEngine {
         draft_choice: DraftChoice,
         progress: &dyn Fn(usize, usize),
     ) -> Result<Self, EngineError> {
+        Self::load_with_companion(path, opts, draft_choice, None, progress)
+    }
+
+    /// A server catalog can supply a unique DFlash companion from a different
+    /// model folder. Keep this per-load, never in process-global mutable state.
+    pub fn load_with_companion(
+        path: impl AsRef<Path>,
+        opts: EngineOptions,
+        draft_choice: DraftChoice,
+        catalog_dflash: Option<&Path>,
+        progress: &dyn Fn(usize, usize),
+    ) -> Result<Self, EngineError> {
+        #[cfg(not(feature = "vulkan"))]
+        let _ = catalog_dflash;
         let start = Instant::now();
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let model_revision = raptor_gguf::digest::model_revision(path.as_ref()).map_err(|e| EngineError::Gguf(e.to_string()))?;
@@ -673,10 +760,13 @@ impl NativeEngine {
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         #[cfg(feature = "vulkan")]
-        let has_dflash = draft.is_none()
-            && (!cfg.is_hybrid || cfg.arch == "lfm3")
-            && matches!(opts.backend, BackendKind::Vulkan)
-            && crate::dflash::has_dflash_for(&model_path);
+        let dflash_path = if draft.is_none() && (!cfg.is_hybrid || cfg.arch == "lfm3") && matches!(opts.backend, BackendKind::Vulkan) {
+            crate::dflash::resolve(&model_path, catalog_dflash)
+        } else {
+            None
+        };
+        #[cfg(feature = "vulkan")]
+        let has_dflash = dflash_path.is_some();
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
         #[cfg(feature = "vulkan")]
@@ -732,7 +822,22 @@ impl NativeEngine {
             }
         }
         let planned_at = Instant::now();
-        let mut exec: Box<dyn Executor> = if cfg.arch.starts_with("nemotron_h") {
+        let mut alternate: Option<Box<dyn Executor>> = None;
+        if let Ok(mode) = std::env::var("RAPTOR_LLAMA_BACKEND") {
+            if matches!(opts.backend, BackendKind::Vulkan) && !mode.is_empty() {
+                #[cfg(all(feature = "blood", feature = "vulkan"))]
+                {
+                    alternate = crate::llama::select(&mode, &model_path, &cfg, max_ctx, wants_draft, dflash_path.as_deref())?;
+                }
+                #[cfg(not(all(feature = "blood", feature = "vulkan")))]
+                if mode != "auto" {
+                    return Err(EngineError::Backend("llama.cpp requires a Blood + Vulkan build".into()));
+                }
+            }
+        }
+        let mut exec: Box<dyn Executor> = if let Some(backend) = alternate.take() {
+            backend
+        } else if cfg.arch.starts_with("nemotron_h") {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
                 BackendKind::Vulkan => match crate::nemotron_h_vk::NemotronHVkExec::new(Arc::clone(&g), max_ctx) {
@@ -878,6 +983,8 @@ impl NativeEngine {
         };
         let built = Instant::now();
         let backend_name = exec.name();
+        let contiguous = exec.contiguous_kv();
+        let kv_format = if contiguous { "f16" } else { kv_format };
         let cpu = backend_name.starts_with("cpu") || matches!(opts.backend, BackendKind::CpuAvx2);
         let planned = Allocation {
             weights: if cpu { g.file_len() } else { weight_bytes },
@@ -891,7 +998,9 @@ impl NativeEngine {
             let leases = crate::swa_pool::SwaLeases::new(p.n_leases);
             (p, leases)
         });
-        let allow_mtp = std::env::var_os("RAPTOR_DISABLE_MTP").is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
+        let allow_mtp = !exec.contiguous_kv()
+            && std::env::var_os("RAPTOR_DISABLE_MTP").is_none()
+            && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
         let mut mtp = if allow_mtp {
             crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx)
                 .ok()
@@ -982,9 +1091,9 @@ impl NativeEngine {
             }
         }
         #[cfg(feature = "vulkan")]
-        let dflash = if mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
+        let dflash = if !exec.contiguous_kv() && mtp.is_none() && !native_mtp && draft.is_none() && has_dflash {
             exec.dflash_gpu_shared().and_then(|shared| {
-                let mut df = crate::dflash::DFlashDrafter::try_load(&model_path, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
+                let mut df = crate::dflash::DFlashDrafter::try_load(dflash_path.as_deref()?, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
                 if cfg.is_hybrid {
                     df.short_drafts(HYBRID_DFLASH_DRAFTS);
                 }
@@ -996,7 +1105,8 @@ impl NativeEngine {
         } else {
             None
         };
-        let raptor = if crate::raptor::available()
+        let raptor = if !exec.contiguous_kv()
+            && crate::raptor::available()
             && !cpu
             && matches!(opts.backend, BackendKind::Vulkan)
             && (cfg.arch == "qwen4exp" || !cfg.is_hybrid)
@@ -1064,6 +1174,7 @@ impl NativeEngine {
             planned,
             kv_cache_path: std::env::var("RAPTOR_KV_CACHE_FILE")
                 .ok()
+                .filter(|_| !contiguous)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
             kv_cache_loaded: false,
@@ -1138,7 +1249,9 @@ impl NativeEngine {
             if let Some(m) = &self.mtp {
                 memory.mtp_device_bytes = m.device_bytes;
             }
-            memory.dflash_device_bytes = self.dflash.as_ref().map(|d| d.device_bytes);
+            if let Some(d) = &self.dflash {
+                memory.dflash_device_bytes = Some(d.device_bytes);
+            }
         }
         memory
     }
@@ -1148,14 +1261,14 @@ impl NativeEngine {
     }
     /// Overrides `RAPTOR_KV_CACHE_FILE` (disk-backed prefix cache) for this engine.
     pub fn set_kv_cache_file(&mut self, path: Option<PathBuf>) {
-        self.kv_cache_path = path;
+        self.kv_cache_path = path.filter(|_| !self.exec.contiguous_kv());
         self.kv_cache_loaded = false;
         self.kv_file = None;
     }
     /// Whether several requests can be decoded together (dense models; hybrid models when the
     /// executor keeps per-sequence recurrent state).
     pub fn supports_multi_slot(&self) -> bool {
-        self.cfg.canvas.is_none() && (!self.cfg.is_hybrid || self.exec.supports_hybrid_slots())
+        !self.exec.contiguous_kv() && self.cfg.canvas.is_none() && (!self.cfg.is_hybrid || self.exec.supports_hybrid_slots())
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent. So do dense ones if `req` can use drafts.
@@ -1178,9 +1291,10 @@ impl NativeEngine {
         (self.cfg.is_hybrid || drafter || lookup) && solo
     }
 
-    fn has_dflash(&self) -> bool {
+    /// Whether a DFlash drafter successfully attached to this model.
+    pub fn has_dflash(&self) -> bool {
         #[cfg(feature = "vulkan")]
-        return self.dflash.is_some();
+        return self.dflash.is_some() || (self.exec.contiguous_kv() && self.exec.self_drafts() > 0);
         #[cfg(not(feature = "vulkan"))]
         false
     }
@@ -1251,6 +1365,7 @@ impl NativeEngine {
     }
 
     pub fn clear_kv(&mut self) {
+        self.exec.invalidate_contiguous_turn();
         #[cfg(feature = "vulkan")]
         if let Some(df) = self.dflash.as_mut() {
             df.reset();
@@ -1276,6 +1391,7 @@ impl NativeEngine {
     }
 
     fn invalidate_interrupted_solo(&mut self) {
+        self.exec.invalidate_contiguous_turn();
         #[cfg(feature = "vulkan")]
         if let Some(df) = self.dflash.as_mut() {
             df.reset();

@@ -345,7 +345,7 @@ fn smart_trim_keeps_system_and_last_turn() {
         "filler ".repeat(300)
     );
     let ids = eng.tokenizer.encode(&prompt, true, true);
-    let (kept, _) = eng.fit_prompt_tokens_smart(&ids, 1, eng.max_ctx);
+    let (kept, _) = eng.fit_prompt_tokens_smart(ids, 1, eng.max_ctx);
     let text = eng.tokenizer.decode(&kept);
     assert!(kept.len() <= 63, "kept {} tokens", kept.len());
     assert!(text.contains("SYS"), "system message lost: {text}");

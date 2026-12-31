@@ -1,0 +1,102 @@
+namespace raptor
+
+// Root and missing edges both use zero. Every non-root node has a
+// single incoming edge, so this trie requires no per-node allocation.
+@repr(C) @derive(Copy)
+pub struct StopNode {
+    pub first: u64,
+    pub sibling: u64,
+    pub fail: u64,
+    pub depth: u64,
+    pub bytes: u64,
+    pub hit: u64,
+    pub label: u64,
+}
+
+priv fn edge(nodes: [StopNode], state: u64, byte: u64) -> u64 {
+    let child = nodes[state].first
+    while child != 0 && nodes[child].label != byte { child = nodes[child].sibling }
+    child
+}
+
+priv fn advance(nodes: [StopNode], from_state: u64, byte: u64) -> u64 {
+    let state = from_state
+    loop {
+        let next = edge(nodes, state, byte)
+        if next != 0 || state == 0 { return next }
+        state = nodes[state].fail
+    }
+}
+
+// The longest output at each terminal is the one with the earliest start.
+// For identical patterns retain the first index in request order.
+@export("raptor_stop_build")
+pub fn stop_build(mut nodes: [StopNode], patterns: [u8], lengths: [u64], mut queue: [u64]) -> u64 {
+    if nodes.len() <= patterns.len() || queue.len() < patterns.len() { return 0 }
+    let next: u64 = 1
+    let pos: u64 = 0
+    for i in 0..lengths.len() {
+        let size = lengths[i]
+        if size == 0 || size > patterns.len() - pos { return 0 }
+        let state: u64 = 0
+        for j in pos..pos + size {
+            let label = patterns[j].to_u64()
+            let dest = edge(nodes, state, label)
+            if dest == 0 {
+                dest = next
+                next += 1
+                nodes[dest].depth = nodes[state].depth + 1
+                nodes[dest].sibling = nodes[state].first
+                nodes[dest].label = label
+                nodes[state].first = dest
+            }
+            state = dest
+        }
+        if nodes[state].bytes == 0 {
+            nodes[state].bytes = size
+            nodes[state].hit = i
+        }
+        pos += size
+    }
+    let read: u64 = 0
+    let end: u64 = 0
+    let state: u64 = 0
+    loop {
+        let child = nodes[state].first
+        while child != 0 {
+            if state != 0 {
+                let fail = advance(nodes, nodes[state].fail, nodes[child].label)
+                nodes[child].fail = fail
+                if nodes[child].bytes == 0 {
+                    nodes[child].bytes = nodes[fail].bytes
+                    nodes[child].hit = nodes[fail].hit
+                }
+            }
+            queue[end] = child
+            end += 1
+            child = nodes[child].sibling
+        }
+        if read == end { break }
+        state = queue[read]
+        read += 1
+    }
+    next
+}
+
+@export("raptor_stop_push")
+pub fn stop_push(nodes: [StopNode], mut state: u64, prior: u64, piece: [u8], mut matched: u64) -> u64 {
+    let cut = prior + piece.len()
+    matched = std.u64.MAX
+    for i in 0..piece.len() {
+        state = advance(nodes, state, piece[i].to_u64())
+        let node = nodes[state]
+        if node.bytes > 0 {
+            let start = prior + i + 1 - node.bytes
+            if start < cut || (start == cut && node.hit < matched) {
+                cut = start
+                matched = node.hit
+            }
+        }
+    }
+    if matched == std.u64.MAX { cut - nodes[state].depth } else { cut }
+}

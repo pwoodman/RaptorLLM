@@ -12,23 +12,29 @@ pub fn prompt_text(prompt: Option<String>, file: Option<&Path>) -> Result<String
         std::io::stdin().read_to_string(&mut s).context("reading the prompt from stdin")?;
         Ok(s)
     };
-    let text = match (file, prompt) {
-        (Some(f), p) => {
-            let mut t = if f == Path::new("-") {
+    use raptor_engine::request::{prompt_source, PromptSource};
+    let source = prompt_source(
+        file,
+        prompt.is_some(),
+        file.is_none() && prompt.is_none() && std::io::stdin().is_terminal(),
+    );
+    let text = match source {
+        PromptSource::Inline => prompt.context("missing inline prompt")?,
+        PromptSource::Missing => bail!("no prompt: use --prompt, --prompt-file, or pipe text in"),
+        PromptSource::File | PromptSource::Stdin => {
+            let mut t = if source == PromptSource::Stdin {
                 stdin()?
             } else {
+                let f = file.context("missing prompt file")?;
                 std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?
             };
-            if let Some(p) = p {
+            if let Some(p) = prompt {
                 t.truncate(t.trim_end().len());
                 t.push_str("\n\n");
                 t.push_str(&p);
             }
             t
         }
-        (None, Some(p)) => p,
-        (None, None) if !std::io::stdin().is_terminal() => stdin()?,
-        (None, None) => bail!("no prompt: use --prompt, --prompt-file, or pipe text in"),
     };
     if text.trim().is_empty() {
         bail!("the prompt is empty");
@@ -39,7 +45,7 @@ pub fn prompt_text(prompt: Option<String>, file: Option<&Path>) -> Result<String
 /// Context when `--max-ctx` is not given: `base`, or more for a long prompt (3 bytes a token is on the safe side for
 /// prose and code) plus room for the reply.
 pub fn default_ctx(base: usize, prompt_bytes: usize, reply: usize) -> usize {
-    base.max((prompt_bytes / 3 + reply).next_multiple_of(1024))
+    raptor_engine::request::default_context(base, prompt_bytes, reply)
 }
 
 /// Prints the reply as it comes: the answer to stdout, the model's reasoning to stderr (dim on a terminal).

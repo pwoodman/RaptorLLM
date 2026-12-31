@@ -1,5 +1,7 @@
 # RaptorLLM desktop GPU testing
 
+For the in-process Blood build, see the [paired commands](BLOOD.md#compare-two-packaged-blood-builds), [migration experiments](DECODE-EXPERIMENTS.md) and [forced-token diagnostic](BLOOD-HARDWARE.md#diagnose-a-verification-mismatch). The HIP comparison keeps the same DFlash2 checkpoint and vendor DLLs in both packages. The Vulkan comparison requires the native Qwen4 prediction head.
+
 The [latest RX 9060 XT placement trials](RDNA4-PLACEMENT.md) cover automatic expert placement, CPU overflow, compact cache use, cooperative matrix changes and paired input and output measurements on both GGUFs.
 
 See [single-request output speed on the RX 9060 XT](DECODE-RX9060XT.md) for the 256-row verification experiment, separate fresh-generation and file-edit results, and Q8 controls.

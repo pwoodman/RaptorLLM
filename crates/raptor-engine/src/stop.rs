@@ -5,6 +5,43 @@
 //! output: it releases text as soon as it can no longer be the start of a stop string, holds back
 //! a suffix that still could be, and cuts the output right before the first stop occurrence.
 
+#[cfg(feature = "blood")]
+#[derive(Debug, Default, Clone)]
+#[repr(C)]
+struct Node {
+    first: usize,
+    sibling: usize,
+    fail: usize,
+    depth: usize,
+    bytes: usize,
+    hit: usize,
+    label: usize,
+}
+
+#[cfg(feature = "blood")]
+unsafe extern "C" {
+    fn raptor_stop_build(
+        nodes: *mut Node,
+        capacity: usize,
+        patterns: *const u8,
+        len: usize,
+        lengths: *const usize,
+        count: usize,
+        queue: *mut usize,
+        slots: usize,
+    ) -> usize;
+    fn raptor_stop_push(
+        nodes: *const Node,
+        n: usize,
+        state: &mut usize,
+        prior: usize,
+        piece: *const u8,
+        len: usize,
+        matched: &mut usize,
+    ) -> usize;
+}
+
+#[cfg(not(feature = "blood"))]
 #[derive(Debug, Default)]
 struct Node {
     edges: Vec<(u8, usize)>,
@@ -27,42 +64,69 @@ pub struct StopFilter {
 impl StopFilter {
     pub fn new(stops: &[String]) -> Self {
         let stops: Vec<String> = stops.iter().filter(|s| !s.is_empty()).cloned().collect();
-        let mut nodes = vec![Node::default()];
-        for (i, stop) in stops.iter().enumerate() {
-            let mut state = 0;
-            for &byte in stop.as_bytes() {
-                let next = nodes[state].edges.iter().find(|&&(b, _)| b == byte).map(|&(_, n)| n);
-                state = match next {
-                    Some(n) => n,
-                    None => {
-                        let n = nodes.len();
-                        let depth = nodes[state].depth + 1;
-                        nodes.push(Node { depth, ..Node::default() });
-                        nodes[state].edges.push((byte, n));
-                        n
-                    }
-                };
+        #[cfg(feature = "blood")]
+        let nodes = {
+            let lengths: Vec<_> = stops.iter().map(String::len).collect();
+            let bytes = stops.concat();
+            let mut nodes = vec![Node::default(); bytes.len() + 1];
+            let mut queue = vec![0usize; bytes.len()];
+            // All buffers are independently owned and the trie starts zeroed.
+            let used = crate::blood::checked(unsafe {
+                raptor_stop_build(
+                    nodes.as_mut_ptr(),
+                    nodes.len(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    lengths.as_ptr(),
+                    lengths.len(),
+                    queue.as_mut_ptr(),
+                    queue.len(),
+                )
+            });
+            assert!((1..=nodes.len()).contains(&used));
+            nodes.truncate(used);
+            nodes
+        };
+        #[cfg(not(feature = "blood"))]
+        let nodes = {
+            let mut nodes = vec![Node::default()];
+            for (i, stop) in stops.iter().enumerate() {
+                let mut state = 0;
+                for &byte in stop.as_bytes() {
+                    let next = nodes[state].edges.iter().find(|&&(b, _)| b == byte).map(|&(_, n)| n);
+                    state = match next {
+                        Some(n) => n,
+                        None => {
+                            let n = nodes.len();
+                            let depth = nodes[state].depth + 1;
+                            nodes.push(Node { depth, ..Node::default() });
+                            nodes[state].edges.push((byte, n));
+                            n
+                        }
+                    };
+                }
+                nodes[state].outputs.push(i);
             }
-            nodes[state].outputs.push(i);
-        }
-        let mut queue = std::collections::VecDeque::new();
-        for &(_, child) in &nodes[0].edges {
-            queue.push_back(child);
-        }
-        while let Some(state) = queue.pop_front() {
-            for (byte, child) in nodes[state].edges.clone() {
-                let mut fail = nodes[state].fail;
-                while fail != 0 && !nodes[fail].edges.iter().any(|&(b, _)| b == byte) {
-                    fail = nodes[fail].fail;
-                }
-                if let Some(next) = nodes[fail].edges.iter().find(|&&(b, _)| b == byte).map(|&(_, n)| n) {
-                    nodes[child].fail = next;
-                }
-                let inherited = nodes[nodes[child].fail].outputs.clone();
-                nodes[child].outputs.extend(inherited);
+            let mut queue = std::collections::VecDeque::new();
+            for &(_, child) in &nodes[0].edges {
                 queue.push_back(child);
             }
-        }
+            while let Some(state) = queue.pop_front() {
+                for (byte, child) in nodes[state].edges.clone() {
+                    let mut fail = nodes[state].fail;
+                    while fail != 0 && !nodes[fail].edges.iter().any(|&(b, _)| b == byte) {
+                        fail = nodes[fail].fail;
+                    }
+                    if let Some(next) = nodes[fail].edges.iter().find(|&&(b, _)| b == byte).map(|&(_, n)| n) {
+                        nodes[child].fail = next;
+                    }
+                    let inherited = nodes[nodes[child].fail].outputs.clone();
+                    nodes[child].outputs.extend(inherited);
+                    queue.push_back(child);
+                }
+            }
+            nodes
+        };
         Self {
             stops,
             nodes,
@@ -93,21 +157,41 @@ impl StopFilter {
         }
         let prior = self.pending.len();
         self.pending.push_str(piece);
-        let mut best = None;
-        for (offset, &byte) in piece.as_bytes().iter().enumerate() {
-            while self.state != 0 && !self.nodes[self.state].edges.iter().any(|&(b, _)| b == byte) {
-                self.state = self.nodes[self.state].fail;
+        #[cfg(feature = "blood")]
+        let (best, split) = {
+            let mut hit = usize::MAX;
+            let split = crate::blood::checked(unsafe {
+                raptor_stop_push(
+                    self.nodes.as_ptr(),
+                    self.nodes.len(),
+                    &mut self.state,
+                    prior,
+                    piece.as_ptr(),
+                    piece.len(),
+                    &mut hit,
+                )
+            });
+            ((hit != usize::MAX).then_some((split, hit)), split)
+        };
+        #[cfg(not(feature = "blood"))]
+        let (best, split) = {
+            let mut best = None;
+            for (offset, &byte) in piece.as_bytes().iter().enumerate() {
+                while self.state != 0 && !self.nodes[self.state].edges.iter().any(|&(b, _)| b == byte) {
+                    self.state = self.nodes[self.state].fail;
+                }
+                self.state = self.nodes[self.state]
+                    .edges
+                    .iter()
+                    .find(|&&(b, _)| b == byte)
+                    .map_or(0, |&(_, next)| next);
+                for &i in &self.nodes[self.state].outputs {
+                    let cut = prior + offset + 1 - self.stops[i].len();
+                    best = Some(best.map_or((cut, i), |old: (usize, usize)| old.min((cut, i))));
+                }
             }
-            self.state = self.nodes[self.state]
-                .edges
-                .iter()
-                .find(|&&(b, _)| b == byte)
-                .map_or(0, |&(_, next)| next);
-            for &i in &self.nodes[self.state].outputs {
-                let cut = prior + offset + 1 - self.stops[i].len();
-                best = Some(best.map_or((cut, i), |old: (usize, usize)| old.min((cut, i))));
-            }
-        }
+            (best, self.pending.len() - self.nodes[self.state].depth)
+        };
         if let Some((cut, i)) = best {
             self.stopped = true;
             self.matched = Some(self.stops[i].clone());
@@ -115,7 +199,7 @@ impl StopFilter {
             self.pending.clear();
             return true;
         }
-        let split = self.pending.len() - self.nodes[self.state].depth;
+
         debug_assert!(self.pending.is_char_boundary(split));
         emit(&self.pending[..split]);
         self.pending.drain(..split);
@@ -183,8 +267,8 @@ mod tests {
 
     #[test]
     fn earliest_of_several_stops_wins_and_unicode_is_safe() {
-        assert_eq!(run(&["b", "çö"], &["aaçöxb"]), ("aa".into(), true));
-        assert_eq!(run(&["öx"], &["ğö", "y"]), ("ğöy".into(), false));
+        assert_eq!(run(&["b", "Ã§Ã¶"], &["aaÃ§Ã¶xb"]), ("aa".into(), true));
+        assert_eq!(run(&["Ã¶x"], &["ÄŸÃ¶", "y"]), ("ÄŸÃ¶y".into(), false));
     }
 
     #[test]
@@ -228,7 +312,7 @@ mod tests {
             (&["abcd", "bc", "b"], &["abc", "d"]),
             (&["abc", "bc", "ab"], &["zabcx"]),
             (&["aaa", "aab"], &["a", "a", "b"]),
-            (&["çö", "öx"], &["ğö", "x"]),
+            (&["Ã§Ã¶", "Ã¶x"], &["ÄŸÃ¶", "x"]),
             (&["", "END", "END"], &["xE", "N", "Dtail"]),
             (&["END"], &["aE", "x", "E"]),
         ];
@@ -258,8 +342,8 @@ mod tests {
 
     #[test]
     fn borrowed_callback_matches_owned_api() {
-        let stops = vec!["abcd".into(), "bc".into(), "çö".into()];
-        for pieces in [&["a", "bc", "d"][..], &["x", "ç", "ötail"], &["none", " here"]] {
+        let stops = vec!["abcd".into(), "bc".into(), "Ã§Ã¶".into()];
+        for pieces in [&["a", "bc", "d"][..], &["x", "Ã§", "Ã¶tail"], &["none", " here"]] {
             let mut owned = StopFilter::new(&stops);
             let mut borrowed = StopFilter::new(&stops);
             for piece in pieces {

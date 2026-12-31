@@ -1,17 +1,30 @@
 use crate::tokenizer::Tokenizer;
 
+#[cfg(feature = "blood")]
+#[path = "blood_grammar.rs"]
+mod blood;
+#[cfg(feature = "blood")]
+type Frame = u8;
+#[cfg(feature = "blood")]
+type State = u64;
+
 /// A cumulative reasoning budget for a reply, including models whose reasoning
 /// and answer are separate messages. Forced transitions are decoded normally so
 /// the KV cache, stream, logprobs and total output count stay consistent.
 #[derive(Clone)]
 pub struct ThinkingGovernor {
+    #[cfg(feature = "blood")]
+    reasoning: blood::Reasoning,
     open: Vec<u32>,
     recent: Vec<u32>,
     transition: Vec<u32>,
+    #[cfg(not(feature = "blood"))]
     pending: std::ops::Range<usize>,
     alternate_end: Option<u32>,
     max_tokens: usize,
+    #[cfg(not(feature = "blood"))]
     in_thinking: bool,
+    #[cfg(not(feature = "blood"))]
     used: usize,
 }
 
@@ -22,13 +35,21 @@ impl ThinkingGovernor {
 
     fn sequence(open: Vec<u32>, transition: Vec<u32>, max_tokens: usize) -> Self {
         Self {
+            #[cfg(not(feature = "blood"))]
             recent: Vec::with_capacity(open.len()),
+            #[cfg(feature = "blood")]
+            recent: vec![0; open.len()],
+            #[cfg(feature = "blood")]
+            reasoning: Default::default(),
             open,
             transition,
+            #[cfg(not(feature = "blood"))]
             pending: 0..0,
             alternate_end: None,
             max_tokens,
+            #[cfg(not(feature = "blood"))]
             in_thinking: false,
+            #[cfg(not(feature = "blood"))]
             used: 0,
         }
     }
@@ -60,8 +81,8 @@ impl ThinkingGovernor {
             if open == "<|content_thinking|>" {
                 gov.alternate_end = tok.token_id("<|end_message|>");
             }
-            gov.in_thinking = prompt.iter().rev().find(|&&t| t == a || t == b || Some(t) == gov.alternate_end) == Some(&a);
-            return Some(gov);
+            let active = prompt.iter().rev().find(|&&t| t == a || t == b || Some(t) == gov.alternate_end) == Some(&a);
+            return Some(gov.starting_in_thinking(active));
         };
         // Refuse a transition that this tokenizer cannot represent faithfully.
         let ids = tok.encode(transition, false, true);
@@ -79,10 +100,18 @@ impl ThinkingGovernor {
     }
 
     pub fn starting_in_thinking(mut self, in_thinking: bool) -> Self {
-        self.in_thinking = in_thinking;
+        #[cfg(not(feature = "blood"))]
+        {
+            self.in_thinking = in_thinking;
+        }
+        #[cfg(feature = "blood")]
+        {
+            self.reasoning.active = in_thinking;
+        }
         self
     }
 
+    #[cfg(not(feature = "blood"))]
     pub fn observe(&mut self, tok: u32) {
         if tok == self.transition[0] || self.alternate_end == Some(tok) {
             self.in_thinking = false;
@@ -101,6 +130,7 @@ impl ThinkingGovernor {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     pub fn forced_next(&mut self) -> Option<u32> {
         if self.in_thinking && self.max_tokens > 0 && self.used >= self.max_tokens {
             self.in_thinking = false;
@@ -109,6 +139,7 @@ impl ThinkingGovernor {
         self.pending.next().map(|i| self.transition[i])
     }
 
+    #[cfg(not(feature = "blood"))]
     pub fn in_thinking(&self) -> bool {
         self.in_thinking
     }
@@ -187,9 +218,11 @@ struct MaskCache {
     bits: Vec<u64>,
 }
 
+#[cfg(not(feature = "blood"))]
 /// Deepest bracket nesting `json_object` mode accepts (stack frames; an object level briefly holds two).
 const MAX_STACK: usize = 128;
 
+#[cfg(not(feature = "blood"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Frame {
     ObjectKeyOrEnd,
@@ -200,6 +233,7 @@ enum Frame {
     ArrayCommaOrEnd,
 }
 
+#[cfg(not(feature = "blood"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     ExpectValue,
@@ -235,6 +269,9 @@ impl JsonGrammar {
     pub fn new() -> Self {
         Self {
             stack: Vec::new(),
+            #[cfg(feature = "blood")]
+            state: 0,
+            #[cfg(not(feature = "blood"))]
             state: State::ExpectValue,
             mask_cache: Default::default(),
             top_object: false,
@@ -251,6 +288,7 @@ impl JsonGrammar {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     pub fn is_complete(&self) -> bool {
         if !self.stack.is_empty() {
             return false;
@@ -258,6 +296,7 @@ impl JsonGrammar {
         matches!(self.state, State::AfterValue | State::InNumber { need_digit: false, .. })
     }
 
+    #[cfg(not(feature = "blood"))]
     pub fn feed_byte(&mut self, b: u8) -> bool {
         // Roll back on rejection in O(1) without cloning `self.stack` (`step` performs at most
         // one push, pop, or top-element overwrite).
@@ -280,6 +319,7 @@ impl JsonGrammar {
         }
     }
 
+    #[cfg(not(feature = "blood"))]
     fn step(&mut self, b: u8) -> bool {
         match self.state {
             State::InString {
@@ -643,6 +683,12 @@ impl JsonGrammar {
             }
         }
         let bits = &cache[0].bits;
+        #[cfg(feature = "blood")]
+        {
+            unsafe { blood::raptor_mask(logits.as_mut_ptr(), n, bits.as_ptr(), bits.len()) };
+            raptor_blood::check_trap();
+        }
+        #[cfg(not(feature = "blood"))]
         for (wi, &word) in bits.iter().enumerate() {
             let base = wi << 6;
             if word == u64::MAX {
@@ -667,6 +713,7 @@ impl JsonGrammar {
     }
 
     /// Allowed-token bitset for the current state over a vocabulary of `n` ids.
+    #[cfg(not(feature = "blood"))]
     pub(crate) fn build_mask(&self, tok: &Tokenizer, n: usize) -> Vec<u64> {
         let mut bits = vec![0u64; n.div_ceil(64)];
         let complete = self.is_complete();
@@ -912,6 +959,36 @@ mod tests {
     fn accepts(doc: &[u8]) -> bool {
         let mut g = JsonGrammar::new();
         doc.iter().all(|&b| g.feed_byte(b)) && g.is_complete()
+    }
+
+    #[test]
+    fn json_all_byte_probes_preserve_rejected_prefixes() {
+        // Includes every branch of the UTF-8 lead-byte restrictions, nested
+        // objects and arrays, escapes, incomplete exponents and literal tails.
+        let doc = r#"{"s":"éࠀ한日퟿𐀀􏿽\"\\\/\b\f\n\r\t\u00a1","a":[0,-0.3E-2,42e+5,true,false,null,{}]}"#;
+        for mut g in [JsonGrammar::new(), JsonGrammar::new_object()] {
+            for pos in 0..=doc.len() {
+                for byte in 0..=u8::MAX {
+                    let mut probe = g.clone();
+                    let accepted = probe.feed_byte(byte);
+                    if !accepted {
+                        assert_eq!(probe.state, g.state);
+                        assert_eq!(probe.stack, g.stack);
+                    }
+                    let mut candidate = doc.as_bytes()[..pos].to_vec();
+                    candidate.push(byte);
+                    assert_eq!(
+                        accepted && probe.is_complete(),
+                        serde_json::from_slice::<serde_json::Value>(&candidate).is_ok_and(|v| !g.top_object || v.is_object()),
+                        "position {pos}, byte {byte}"
+                    );
+                }
+                if pos < doc.len() {
+                    assert!(g.feed_byte(doc.as_bytes()[pos]), "position {pos}");
+                }
+            }
+            assert!(g.is_complete());
+        }
     }
 
     #[test]

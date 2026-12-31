@@ -57,6 +57,9 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let args = Args::parse();
+    if std::env::var_os("RAPTOR_LLAMA_BACKEND").is_none() {
+        std::env::set_var("RAPTOR_LLAMA_BACKEND", "auto");
+    }
     if let Some(gpu) = &args.gpu {
         std::env::set_var("RAPTOR_GPU", gpu);
     }

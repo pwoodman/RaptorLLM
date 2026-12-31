@@ -7,6 +7,11 @@ flowchart TD
     Server --> Fed["raptor-federation: llama-server bridge, fleet bridge, parity oracle"]
     Server --> Sysfs["raptor-sysfs: amdgpu telemetry, VRAM budget, idle sleep"]
     Engine --> Tok["raptor-tok: tokenizers, chat templates, JSON grammar"]
+    Engine --> Blood["raptor-blood (optional)"]
+    Blood --> Vendor["Borrowed HIP or CUDA function table"]
+    Vendor --> Bridge["llama.cpp and ggml"]
+    Tok --> Blood
+    GGUF --> Blood
     Engine --> KV["raptor-kv: paged KV allocator, radix prefix tree, disk cache"]
     Engine --> VK["raptor-vk: Vulkan compute runtime + GLSL kernels"]
     Engine --> HIP["raptor-hip: optional HIP backend (hiprtc kernels, HIP graphs)"]
@@ -18,6 +23,7 @@ flowchart TD
 
 | Crate | Responsibility |
 | :--- | :--- |
+| `raptor-blood` | Shared [Blood library](BLOOD.md#execution-boundaries) for the single-request generation loop, sampling, prefix paging, stop filtering, placement, JSON parsing, reasoning limits, token merging and GGUF validation. Blood compiles Qwen4 chunk schedules, plans attention and rollback, sizes Vulkan scratch, drives vendor calls and selects streaming and queue transitions. See the [hardware contract](BLOOD-HARDWARE.md) and [migration inventory](BLOOD-MIGRATION.md). |
 | `raptor-gguf` | Zero-copy `mmap` GGUF v2/v3 parsing (validated against malformed files), reference dequantization for all formats, the model catalog and `models-preset.ini`. |
 | `raptor-tok` | SentencePiece and byte-level BPE tokenizers (pre-tokenizers matching llama.cpp's), chat templates (built-in plus the model's own Jinja template), the reasoning-budget governor and the JSON grammar used for JSON mode. |
 | `raptor-kv` | The paged KV allocator (16-token pages), the radix tree that shares prompt prefixes between requests, and the disk-backed prefix cache. |
@@ -138,12 +144,36 @@ so greedy output is exactly the same with MTP on or off (`ci/mtp_lossless.sh` ch
 recurrent layers, the state after each drafted token is snapshotted so rejected drafts can be
 rolled back.
 
-Models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` for Muse Glimmer 1.5 30B,
-`LFM3-1.7B-DFlash2-*.gguf` for LFM3 1.7B) use lossless greedy verification and exact rejection sampling at
-`temperature > 0`, and dense models that spill to host memory can also use a small same-family draft model
+On Vulkan, models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` for Muse Glimmer 1.5 30B,
+`LFM3-1.7B-DFlash2-*.gguf` for LFM3 1.7B) use greedy target verification and exact rejection sampling at
+`temperature > 0` by default. With [greedy proposals](BLOOD.md), the verifier samples from the target and accepts matching tokens.
+The GPU reads the DFlash matrices that exceed the VRAM budget from host memory. With Blood enabled, the selector
+reads the mapped BF16 predecessor and successor tables and scores the GPU top-k rows in one call.
+Dense models that spill to host memory can also use a small same-family draft model
 (`RAPTOR_DRAFT_MODEL`). On LFM3 the verify also keeps the short-conv state after every token for the rollback, and drafts
 are short (7 tokens, ended early where the drafter is unsure): its plain steps are so fast that verifying unlikely
 tokens costs more than it saves.
+
+With Blood enabled, the [request policies](../crates/raptor-engine/blood/requests.blood) select CLI input and context size.
+The API estimator and chat route use the same output policy for structured answers, forced tools and reasoning markers.
+The host supplies the selected template and model flags, performs file and network I/O and compiles the schema.
+[Log probability reporting](../crates/raptor-engine/blood/logprobs.blood) computes the normalizer and top alternatives
+over the original unpenalized row, with caller storage bounded by the requested number of alternatives.
+Sampling masks and penalties affect the draw separately.
+
+The optional [llama.cpp backend](BLOOD.md) uses Blood dispatch to choose a vendor runtime for the selected
+Vulkan adapter. The C++ bridge runs HIP or CUDA in the same process. It owns a single contiguous sequence
+and paired DFlash2 context. At the next position it trims rejected rows from both caches. By default a new request
+clears both contexts. An opt-in prefix mode requires coverage in both live caches. Blood drives text prefill,
+single-request phases, prefix acceptance, rollback decisions and stop matching. Rust polls cancellation,
+owns native handles and delivers emitted text. Batched HIP logits can differ from serial logits on the
+same token prefix. See the [forced-prefix checks](DECODE-EXPERIMENTS.md#forced-prefix-comparison). The target
+sampler verifies greedy proposals against the target logits even when target sampling is enabled.
+For unconstrained requests it borrows contiguous verification rows from llama.cpp and stops at the first mismatch.
+Blood applies repetition, presence and frequency penalties to each visited row using the tail of committed
+history followed by the matching proposals. Only emission commits tokens. The next selected token is
+carried into the regular emission loop. The [timing gate](../crates/raptor-engine/blood/pace.blood) can
+pause expensive speculative passes after a run of poor matches and retry later.
 
 Models without an MTP or DFlash drafter use **prompt lookup** instead: the most recent earlier occurrence of the
 current n-gram in the prompt and output so far proposes following tokens (3 on recurrent/hybrid models including

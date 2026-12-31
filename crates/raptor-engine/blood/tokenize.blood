@@ -1,0 +1,325 @@
+namespace raptor
+
+// Use the host Unicode tables for exact version parity. The flags encode
+// letter (including marks for Qwen 3.5/4), numeric, whitespace and CR/LF.
+// Each scalar carries its exclusive UTF-8 byte offset in the original text.
+@repr(C) @derive(Copy)
+pub struct ScalarClass {
+    pub end: u64,
+    pub code: u32,
+    pub flags: u32,
+}
+
+priv fn has_class(chars: [ScalarClass], i: u64, mask: u32) -> bool {
+    i < chars.len() && (chars[i].flags & mask) != 0
+}
+
+priv fn contraction(chars: [ScalarClass], i: u64) -> u64 {
+    if chars[i].code != 39 || i + 1 >= chars.len() { return 0 }
+    let c1 = chars[i + 1].code
+    if c1 > 127 { return 0 }
+    let first = std.text.ascii_lower(c1.to_u8())
+    if first == 115 || first == 116 || first == 109 || first == 100 { return 2 }
+    if i + 2 >= chars.len() || chars[i + 2].code > 127 { return 0 }
+    let last = std.text.ascii_lower(chars[i + 2].code.to_u8())
+    if ((first == 114 || first == 118) && last == 101) || (first == 108 && last == 108) { return 3 }
+    0
+}
+
+// Tekken and GPT-4o try U*L+ before U+L*, giving the first alternative
+// back as many upper/uncased characters as needed to begin a lower run.
+priv fn cased_word(chars: [ScalarClass], start: u64, lower_required: bool) -> u64 {
+    let i = start
+    while has_class(chars,i,16) { i += 1 }
+    if lower_required {
+        while i > start && !has_class(chars,i,32) { i -= 1 }
+        if !has_class(chars,i,32) { return 0 }
+    } else if i == start { return 0 }
+    while has_class(chars,i,32) { i += 1 }
+    i
+}
+
+// Ordered alternatives of the Qwen and Llama byte-BPE pre-tokenizers.
+// MiniCPM5 splits off numbers before matching words and whitespace.
+priv fn piece_end(chars: [ScalarClass], start: u64, mode: u32, mut number_end: u64) -> u64 {
+    let triples = (mode & 1) != 0
+    let digits_first = (mode & 2) != 0
+    let cased = (mode & 4) != 0
+    let i = start
+    if cased {
+        let prefix = !has_class(chars,i,11)
+        let end: u64 = 0
+        for alt in 0..2 {
+            if prefix { end = cased_word(chars,i+1,alt == 0) }
+            if end == 0 { end = cased_word(chars,i,alt == 0) }
+            if end != 0 {
+                if (mode & 8) != 0 && end < chars.len() { end += contraction(chars,end) }
+                return end
+            }
+        }
+    }
+    let c = if cased { 0u64 } else { contraction(chars,i) }
+    if c != 0 { return i + c }
+    if has_class(chars,i,1) || (!has_class(chars,i,10) && has_class(chars,i+1,1)) {
+        i += 1
+        while has_class(chars,i,1) { i += 1 }
+        return i
+    }
+    if has_class(chars,i,2) {
+        // Right-aligned digit groups need only one scan per full run.
+        if (mode & 16) != 0 {
+            if number_end <= i {
+                number_end = i
+                while has_class(chars,number_end,2) { number_end += 1 }
+            }
+            return i + ((number_end - i - 1) % 3) + 1
+        }
+        i += 1
+        if triples {
+            while i - start < 3 && has_class(chars,i,2) { i += 1 }
+        }
+        return i
+    }
+    if chars[i].code == 32 && i+1 < chars.len() && !has_class(chars,i+1,7) { i += 1 }
+    if !has_class(chars,i,4) {
+        while i < chars.len() && !has_class(chars,i,7) { i += 1 }
+        while has_class(chars,i,8) || (cased && i < chars.len() && chars[i].code == 47) { i += 1 }
+        return i
+    }
+    let newline: u64 = 0
+    while has_class(chars,i,4) {
+        i += 1
+        if has_class(chars,i-1,8) { newline = i }
+    }
+    if newline != 0 { return newline }
+    if i < chars.len() && i - start > 1 && !(digits_first && has_class(chars,i,2)) { return i-1 }
+    i
+}
+
+@export("raptor_bpe_pieces")
+pub fn bpe_pieces(chars: [ScalarClass], mode: u32, mut pieces: [Piece]) -> u64 {
+    let number_end: u64 = 0
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < chars.len() {
+        if n >= pieces.len() { return std.u64.MAX }
+        let next = piece_end(chars,i,mode,mut number_end)
+        if next <= i { return std.u64.MAX }
+        pieces[n] = Piece { end:chars[next-1].end, whole:std.u64.MAX }
+        n += 1
+        i = next
+    }
+    n
+}
+
+// With a complete ASCII fragment the only classification required is
+// the fixed ASCII set, including vertical tab and form feed as whitespace.
+@export("raptor_ascii_bpe_pieces")
+pub fn ascii_pieces(text: [u8], mode: u32, mut chars: [ScalarClass], mut pieces: [Piece]) -> u64 {
+    if chars.len() != text.len() { return std.u64.MAX }
+    for i in 0..text.len() {
+        let c = text[i]
+        let flags = if c >= 65 && c <= 90 { 17u32 }
+            else if c >= 97 && c <= 122 { 33u32 }
+            else if c >= 48 && c <= 57 { 2u32 }
+            else if c == 10 || c == 13 { 12u32 }
+            else if c == 32 || (c >= 9 && c <= 12) { 4u32 }
+            else { 0u32 }
+        chars[i] = ScalarClass { end:i+1, code:c.to_u32(), flags:flags }
+    }
+    bpe_pieces(chars,mode,mut pieces)
+}
+
+// Metaspace preserves each input byte except ASCII space. The prepend-first
+// variant avoids an extra marker when the first user fragment starts with one.
+@export("raptor_metaspace")
+pub fn metaspace(bytes: [u8], mode: u32, mut out: [u8]) -> u64 {
+    let prepend = (mode & 1) != 0
+    let first_only = (mode & 2) != 0
+    let at: u64 = 0
+    let prefix = prepend && !(first_only && bytes.len() > 0 && bytes[0] == 32)
+    for i in 0..bytes.len()+1 {
+        if i == 0 && !prefix { continue }
+        if i == 0 || bytes[i-1] == 32 {
+            if out.len() - at < 3 { return std.u64.MAX }
+            out[at] = 226
+            out[at+1] = 150
+            out[at+2] = 129
+            at += 3
+        } else {
+            if at >= out.len() { return std.u64.MAX }
+            out[at] = bytes[i-1]
+            at += 1
+        }
+    }
+    at
+}
+
+@export("raptor_unicode_ids")
+pub fn unicode_ids(bytes: [u8], nodes: [Symbol], fallback: [u32], mut ids: [u32]) -> u64 {
+    if fallback.len() != 256 { return std.u64.MAX }
+    let n: u64 = 0
+    for node in nodes {
+        if node.id != std.u32.MAX {
+            if n >= ids.len() { return std.u64.MAX }
+            ids[n] = node.id
+            n += 1
+        } else {
+            if node.end.to_u64() > bytes.len() { return std.u64.MAX }
+            for i in node.begin.to_u64()..node.end.to_u64() {
+                let id = fallback[bytes[i].to_u64()]
+                if id != std.u32.MAX {
+                    if n >= ids.len() { return std.u64.MAX }
+                    ids[n] = id
+                    n += 1
+                }
+            }
+        }
+    }
+    n
+}
+
+// Return a borrowed UTF-8 prefix if possible. The caller stores the
+// incomplete suffix. Malformed bytes require the lossy path below.
+@export("raptor_text_prefix")
+pub fn text_prefix(bytes: [u8]) -> u64 {
+    let ascii = for b in bytes {
+        if b > 127 { break false }
+    } else { true }
+    if ascii { return bytes.len() }
+    let end = std.bytes.utf8_safe_prefix_len(bytes,bytes.len())
+    if std.bytes.is_valid_utf8(bytes[0..end]) { end } else { std.u64.MAX }
+}
+
+// Keep only a valid incomplete scalar (at most three bytes) across pushes.
+// Flush treats an incomplete tail as malformed. The common valid path uses
+// only the caller's buffers, with no allocator shared across the ABI.
+@export("raptor_emit_text")
+pub fn emit_text(bytes: [u8], flush: bool, mut out: [u8], mut consumed: u64) -> u64 {
+    consumed = if flush { bytes.len() } else { std.bytes.utf8_safe_prefix_len(bytes,bytes.len()) }
+    let ready = bytes[0..consumed]
+    if std.bytes.is_valid_utf8(ready) {
+        if out.len() < consumed { return std.u64.MAX }
+        for i in 0..consumed { out[i] = ready[i] }
+        return consumed
+    }
+    let fixed = std.text.from_utf8_lossy(ready)
+    if out.len() < fixed.len() { return std.u64.MAX }
+    for i in 0..fixed.len() { out[i] = fixed.byte(i) }
+    fixed.len()
+}
+
+test "incremental UTF-8 waits for incomplete sequences and rejects invalid ones" {
+    let out = Vec.filled(12,0u8)
+    let n: u64 = 0
+    assert emit_text([65,240,159,154],false,mut out,mut n) == 1
+    assert n == 1 && out[0] == 65
+    assert emit_text([240,159,154],true,mut out,mut n) == 3
+    assert n == 3 && out[0] == 239 && out[1] == 191 && out[2] == 189
+    assert emit_text([237,160],false,mut out,mut n) == 6
+    assert n == 2
+}
+
+test "metaspace honors first-only and bounded destinations" {
+    let out = Vec.filled(4,0u8)
+    assert metaspace(" a",3,mut out) == 4
+    assert out[0] == 226 && out[3] == 97
+    assert metaspace(" a",1,mut out) == std.u64.MAX
+}
+
+// Special token text and ranges are borrowed for this call. A table of
+// first-byte buckets limits probes to plausible candidates. Entries retain
+// the stable longest-first ordering within a bucket, including tied spellings.
+@repr(C) @derive(Copy)
+pub struct TextRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct SpecialToken {
+    pub start: u64,
+    pub end: u64,
+    pub id: u64,
+}
+
+// Literal spans refer to the cleaned byte offsets. Preserve non-nesting,
+// unmatched open markers, and the historical no-open-marker fast path.
+@export("raptor_clean_prompt")
+pub fn clean_prompt(text: [u8], mut clean: [u8], mut spans: [TextRange], mut count: u64) -> u64 {
+    if clean.len() < text.len() { return std.u64.MAX }
+    count = 0
+    let open = std.u64.MAX
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == 238 && i+2 < text.len() && text[i+1] == 128 && (text[i+2] == 128 || text[i+2] == 129) {
+            if text[i+2] == 128 {
+                if open == std.u64.MAX { open = at }
+            } else {
+                if open < at {
+                    if count >= spans.len() { return std.u64.MAX }
+                    spans[count] = TextRange { start:open, end:at }
+                    count += 1
+                }
+                open = std.u64.MAX
+            }
+            i += 3
+        } else {
+            clean[at] = text[i]
+            i += 1
+            at += 1
+        }
+    }
+    if open < at {
+        if count >= spans.len() { return std.u64.MAX }
+        spans[count] = TextRange { start:open,end:at }
+        count += 1
+    }
+    at
+}
+
+// Resume only at the end of a complete matched token. An ordinary fragment
+// must never be split just because the fixed-size match buffer filled.
+@export("raptor_specials")
+pub fn special_tokens(text: [u8], spans: [TextRange], tokens: [SpecialToken], data: [u8],
+                      bucket: [u64], mut pos: u64, mut lit: u64, mut matches: [SpecialToken]) -> u64 {
+    if bucket.len() != 257 || matches.len() == 0 { return std.u64.MAX }
+    let n: u64 = 0
+    while pos < text.len() && n < matches.len() {
+        while lit < spans.len() && spans[lit].end <= pos { lit += 1 }
+        if lit < spans.len() && spans[lit].start <= pos {
+            pos = spans[lit].end
+            continue
+        }
+        let b = text[pos].to_u64()
+        let start = pos
+        for j in bucket[b]..bucket[b+1] {
+            let t = tokens[j]
+            let len = t.end - t.start
+            if len != 0 && std.bytes.starts_with(text[pos..text.len()],data[t.start..t.end]) {
+                pos += len
+                matches[n] = SpecialToken { start:start,end:pos,id:t.id }
+                n += 1
+                break
+            }
+        }
+        if start == pos { pos += 1 }
+    }
+    n
+}
+
+test "fenced prompt removes delimiters and retains literal byte ranges" {
+    let clean = Vec.filled(16,0u8)
+    let ranges = [TextRange {start:0,end:0}]
+    let count: u64 = 0
+    assert clean_prompt([65,238,128,128,66,238,128,129,67],mut clean,mut ranges,mut count) == 3
+    assert count == 1 && ranges[0].start == 1 && ranges[0].end == 2
+}
+
+test "borrowed text prefix retains an incomplete scalar and rejects malformed bytes" {
+    assert text_prefix("ordinary words") == 14
+    assert text_prefix([65,240,159,154]) == 1
+    assert text_prefix([65,237,160]) == std.u64.MAX
+    assert text_prefix([226,130,172]) == 3
+}

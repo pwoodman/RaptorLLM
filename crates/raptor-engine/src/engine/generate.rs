@@ -44,35 +44,28 @@ pub(super) struct SoloState {
     pending_snap: Option<(Vec<u32>, Vec<u8>)>,
 }
 
-/// Free VRAM (bytes) left for the KV cache after loading `weight_bytes` of weights, from the
-/// amdgpu sysfs counters. Keeps a margin for activations, staging, scratch and other apps.
-/// Returns None when no AMD GPU telemetry is available (no clamping is applied then).
-/// MTP drafter from another GGUF (`RAPTOR_MTP_FROM`): same architecture, width, layer count and
-/// vocabulary as the loaded model, with a NextN layer.
-/// Log-softmax data for `tok` and the `k` most likely tokens of `raw` logits.
+/// Log-softmax data for the selected token and its most likely alternatives.
 pub(super) fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usize) -> TokenLogprob {
-    let max = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let sum: f64 = raw.iter().map(|&x| ((x - max) as f64).exp()).sum();
-    let lse = max as f64 + sum.ln();
-    let lp = |i: usize| (raw[i] as f64 - lse) as f32;
-    let mut top: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
-    if k > 0 {
-        for (i, &x) in raw.iter().enumerate() {
-            if top.len() == k && x <= top[k - 1].1 {
-                continue;
-            }
-            let pos = top.iter().position(|&(_, v)| x > v).unwrap_or(top.len());
-            top.insert(pos, (i, x));
-            top.truncate(k);
-        }
-    }
+    use crate::sampler::{logprobs, Logprob};
+    // OpenAI requests allow at most 20 alternatives. Direct engine callers
+    // may ask for more. Neither path needs a separate copy of the vocabulary.
+    let k = k.min(raw.len());
+    let mut small = [Logprob::default(); 20];
+    let mut large;
+    let top = if k <= small.len() {
+        &mut small[..k]
+    } else {
+        large = vec![Logprob::default(); k];
+        large.as_mut_slice()
+    };
+    let logprob = logprobs(raw, tok, top);
     TokenLogprob {
         token: tok,
         bytes: tokenizer.token_bytes(tok),
-        logprob: raw.get(tok as usize).map_or(f32::NEG_INFINITY, |_| lp(tok as usize)),
+        logprob,
         top: top
-            .into_iter()
-            .map(|(i, _)| (i as u32, tokenizer.token_bytes(i as u32), lp(i)))
+            .iter()
+            .map(|entry| (entry.token, tokenizer.token_bytes(entry.token), entry.value))
             .collect(),
     }
 }
@@ -121,12 +114,11 @@ impl DecodeProgress {
 
 /// Prefer a long exact match, then a learned proposal with measured headroom.
 /// None leaves the native head or the ordinary prompt lookup in control.
-fn choose_span(copy: Option<&[u32]>, room: usize, predict: impl FnOnce(usize) -> Option<Vec<u32>>, cap: usize) -> Option<(Vec<u32>, bool)> {
+fn choose_span(copy: Option<&[u32]>, cap: usize, predict: impl FnOnce(usize) -> Option<Vec<u32>>) -> Option<(Vec<u32>, bool)> {
     if let Some(span) = copy {
         return Some((span.to_vec(), false));
     }
-    let n = cap.min(room.saturating_sub(1));
-    predict(n).map(|draft| (draft, true))
+    predict(cap).map(|draft| (draft, true))
 }
 
 fn emit_token(
@@ -431,9 +423,19 @@ impl NativeEngine {
             dropped,
         } = self.prepare_prompt(req, prompt_tokens)?;
         let has_images = !spans.is_empty();
+        if self.exec.contiguous_kv() {
+            if has_images {
+                return Err(EngineError::Unsupported("llama.cpp backend supports text only".into()));
+            }
+            // The contiguous executor validates its own paired history. Pager
+            // entries from another turn cannot describe this single live KV.
+            self.pager.clear();
+        }
         // Prefix match via RadixPager: never match the very last token so we always get fresh logits for it.
         // Hybrid models can only resume at a page boundary where a recurrent-state snapshot exists.
-        let (mut cache_n, mut pages) = if has_images && self.cfg.is_hybrid {
+        let (mut cache_n, mut pages) = if self.exec.contiguous_kv() {
+            (self.exec.begin_contiguous_turn(&tokens, &req.prompt), Vec::new())
+        } else if has_images && self.cfg.is_hybrid {
             // Hybrid executors keep one sequence's state: nothing of an earlier prompt is reusable here (the live one
             // is parked first where the executor can).
             if !self.rec_ok {
@@ -538,54 +540,35 @@ impl NativeEngine {
             let snap_points = self.plan_snap_points(&tokens, cache_n);
             // Warm the drafter on the evaluated suffix only: a prefix-cache hit has no hidden rows for the
             // cached part, but the drafter's window is the last 256 tokens anyway.
-            let collect_mtp = use_mtp && prompt_len >= 2 && prompt_len - cache_n >= 2;
-            let win_start = prompt_len.saturating_sub(256).max(cache_n);
             let mut tail_rows: Vec<Vec<f32>> = Vec::new();
-            let mut rows_ok = collect_mtp;
-            let mut seg_start = cache_n;
-            let mut bounds = snap_points.clone();
+            let mut rows_ok = true;
+            let mut win_start = None;
             // Linear-state models without recurrent snapshots (Qwen4) keep one state per request, taken just before
             // the final assistant turn: the next chat turn re-renders that turn, but not the text before it.
             let linear_snap_at = self.linear_snap_point(&tokens, cache_n, has_images);
             let edit_at = linear_snap_at
                 .filter(|_| self.cfg.arch == "qwen4exp")
                 .and_then(|k| prefix::edit_checkpoint(k, cache_n, self.exec.prefill_chunk_tokens()));
-            if let Some(k) = edit_at {
-                bounds.push(k);
-            }
-            if let Some(k) = linear_snap_at {
-                bounds.push(k);
-                bounds.sort_unstable();
-                bounds.dedup();
-            }
-            bounds.push(prompt_len);
-            if !self.exec.has_interruptible_prefill() {
-                let chunk = self.exec.prefill_chunk_tokens().clamp(1, 64);
-                let mut bounded = Vec::new();
-                let mut start = cache_n;
-                for end in bounds {
-                    while end.saturating_sub(start) > chunk {
-                        start += chunk;
-                        bounded.push(start);
-                    }
-                    bounded.push(end);
-                    start = end;
-                }
-                bounds = bounded;
-            }
-            for &seg_end in &bounds {
-                if let Err(e) = req.control.check() {
-                    self.pager.release(&pages);
-                    return Err(e);
-                }
-                let is_last = seg_end == prompt_len;
+            let request = round::Prefill {
+                cached: cache_n,
+                length: prompt_len,
+                linear: linear_snap_at.unwrap_or(0),
+                edit: edit_at.unwrap_or(0),
+                native_chunk: self.exec.prefill_chunk_tokens(),
+                interruptible: self.exec.has_interruptible_prefill(),
+                mtp: use_mtp,
+            };
+            round::prefill(request, &snap_points, |segment| {
+                req.control.check()?;
+                let (seg_start, seg_end) = (segment.start, segment.end);
                 let seg = &tokens[seg_start..seg_end];
                 req.control.set_prefill_boundary(true);
-                let res: Result<(), EngineError> = if collect_mtp && seg_end > win_start {
+                let res: Result<(), EngineError> = if segment.collect {
+                    win_start = Some(segment.tail);
                     match self.exec.forward_batch_collect_hiddens_tail(seg, seg_start, &pages, 256) {
                         Ok(h) => {
                             if h.len() == seg.len() {
-                                let skip = win_start.saturating_sub(seg_start);
+                                let skip = segment.tail.saturating_sub(seg_start);
                                 tail_rows.extend(h.into_iter().skip(skip));
                             } else {
                                 rows_ok = false;
@@ -595,7 +578,7 @@ impl NativeEngine {
                         Err(e) => Err(e),
                     }
                 } else {
-                    let out = if is_last {
+                    let out = if segment.last {
                         Out {
                             logits: true,
                             hidden: use_mtp,
@@ -614,39 +597,23 @@ impl NativeEngine {
                     r
                 };
                 req.control.set_prefill_boundary(false);
-                if let Err(e) = res {
-                    self.pager.release(&pages);
-                    return Err(e);
+                res?;
+                req.control.check()?;
+                if segment.recurrent {
+                    self.store_snapshot(&tokens, seg_end);
                 }
-                if let Err(e) = req.control.check() {
-                    self.pager.release(&pages);
-                    return Err(e);
-                }
-                if !is_last {
-                    // Recurrent snapshots are keyed by page; the Qwen4 linear-state point need not be page-aligned.
-                    if snap_points.contains(&seg_end) {
-                        self.store_snapshot(&tokens, seg_end);
-                    }
-                    if linear_snap_at == Some(seg_end) || edit_at == Some(seg_end) {
-                        match self.exec.export_linear_state() {
-                            Ok(b) => {
-                                let snap = b.map(|b| (tokens[..seg_end].to_vec(), b));
-                                if edit_at == Some(seg_end) {
-                                    self.linear_edit = snap;
-                                } else {
-                                    mid_snap = snap;
-                                }
-                            }
-                            Err(e) => {
-                                self.pager.release(&pages);
-                                return Err(e);
-                            }
-                        }
+                if segment.linear || segment.edit {
+                    let snap = self.exec.export_linear_state()?.map(|b| (tokens[..seg_end].to_vec(), b));
+                    if segment.edit {
+                        self.linear_edit = snap;
+                    } else {
+                        mid_snap = snap;
                     }
                 }
-                seg_start = seg_end;
-            }
-            if collect_mtp && rows_ok && tail_rows.len() == prompt_len - win_start {
+                Ok(true)
+            })
+            .inspect_err(|_| self.pager.release(&pages))?;
+            if let Some(win_start) = win_start.filter(|&start| rows_ok && tail_rows.len() == prompt_len - start) {
                 let warm_start = drafting.trace.as_ref().map(|_| Instant::now());
                 let n_rows = prompt_len - 1 - win_start;
                 if let Some(m) = self.mtp.as_mut() {
@@ -865,7 +832,7 @@ impl NativeEngine {
         let prof_mtp = std::env::var("RAPTOR_MTP_PROFILE").is_ok();
         let mtp_fill_gaps = std::env::var("RAPTOR_MTP_NOFILL").is_err();
         // Greedy MTP drafts per step (chained through the drafter's own hidden state).
-        let (mut chain_ema, mut mtp_step) = (0.6f32, 0usize);
+        let mut chain_ema = 0.6f32;
         let n_drafts = if self.native_mtp || self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
             super::mtp_draft_depth().min(self.verify_cap.max(1))
         } else {
@@ -917,7 +884,6 @@ impl NativeEngine {
         } else {
             Vec::new()
         };
-        let mut block_retry = 0;
         // Keep the existing sampler, grammar, external drafter and image contracts.
         // The recurrent checkpoint path can only return argmax rows.
         let route = self.raptor.as_ref().and_then(|d| d.route(&req.prompt, &self.tokenizer));
@@ -942,7 +908,6 @@ impl NativeEngine {
         } else {
             0
         };
-        let (mut drive_wait, mut drive_misses) = (0usize, 0u32);
         let mut drive_gate = crate::draft_gate::DraftGate::default();
         drive_gate.new_turn();
         let (mut drive_proposed, mut drive_kept) = (0usize, 0usize);
@@ -951,6 +916,15 @@ impl NativeEngine {
             .iter()
             .any(|k| std::env::var(k).is_ok_and(|v| v == "always"));
         let lookup_cap = self.draft_cap.min(self.verify_cap);
+        #[cfg(feature = "blood")]
+        // A smaller batch can select a slower matmul and change greedy IDs.
+        // Compare widths only when explicitly studying that model/device pair.
+        let mut vendor_widths = (use_self
+            && self.exec.contiguous_kv()
+            && !self_always
+            && crate::draft_gate::automatic()
+            && std::env::var("RAPTOR_VERIFY_WIDTHS").is_ok_and(|s| s == "1"))
+        .then(crate::draft_gate::VendorWidths::default);
         // Experiments are bounded by the already reserved verifier. Never allocate
         // more snapshots or activate a source that the request disabled.
         let fixed = crate::draft_gate::fixed_depth()
@@ -976,10 +950,15 @@ impl NativeEngine {
         let mut lookup_cost = crate::draft_gate::DepthGate::default();
         let mut drive_cost = crate::draft_gate::DepthGate::configured();
         let mut previous: Option<(Instant, DraftBreakdown)> = None;
-        let (mut lk_miss, mut lk_cool) = (0u32, 0u32);
         self.lookup_gate.new_turn();
+        #[cfg(feature = "blood")]
+        if self.exec.contiguous_kv() {
+            self.self_gate.vendor_turn();
+        } else {
+            self.self_gate.new_turn();
+        }
+        #[cfg(not(feature = "blood"))]
         self.self_gate.new_turn();
-        let mut lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
         // Set when the run moves to a slot, with the recurrent-state slot of a hybrid model.
@@ -998,142 +977,156 @@ impl NativeEngine {
             }};
         }
 
-        'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
-            if let Err(e) = req.control.check() {
-                fail_decode!(e);
-            }
-            if let Some(trace) = &mut drafting.trace {
-                trace.finish(counts, false);
-            }
-            // A completed nonterminal step advanced one anchor plus its emitted prefix.
-            // Measure only once, after all rollback and catch-up work.
-            if let Some((started, before)) = previous.take() {
-                let secs = started.elapsed().as_secs_f64();
-                if counts.native.proposed > before.native.proposed {
-                    let emitted = counts.native.emitted - before.native.emitted;
-                    native_cost.observe(counts.native.proposed - before.native.proposed, emitted, secs);
-                    // The competing path for a pack is native prediction when available.
-                    drive_cost.observe(0, 0, secs / (1 + emitted) as f64);
-                } else if counts.lookup.proposed > before.lookup.proposed {
-                    lookup_cost.observe(
-                        counts.lookup.proposed - before.lookup.proposed,
-                        counts.lookup.emitted - before.lookup.emitted,
-                        secs,
-                    );
-                } else if counts.drive.proposed > before.drive.proposed {
-                    drive_cost.observe(
-                        counts.drive.proposed - before.drive.proposed,
-                        counts.drive.emitted - before.drive.emitted,
-                        secs,
-                    );
-                } else if counts.other.proposed == before.other.proposed {
-                    native_cost.observe(0, 0, secs);
-                    lookup_cost.observe(0, 0, secs);
-                    drive_cost.observe(0, 0, secs);
-                }
-            }
-            // Not before the first token: the request that waits would only delay it.
-            if !gen_tokens.is_empty() && yield_now.is_some_and(|y| y()) {
-                if !self.cfg.is_hybrid {
-                    handed_over = Some(None);
-                    break;
-                }
-                let moved = match self.acquire_rec_slot() {
-                    Ok(Some(id)) => self
-                        .exec
-                        .slot_state_save(id)
-                        .map(|()| Some(id))
-                        .inspect_err(|_| self.release_rec_slot(id)),
-                    other => other,
-                };
-                match moved {
-                    Ok(Some(id)) => {
-                        handed_over = Some(Some(id));
-                        break;
-                    }
-                    // No memory for another sequence: the waiting request gets its turn after this one.
-                    Ok(None) => yield_now = None,
-                    Err(e) => {
-                        fail_decode!(e);
-                    }
-                }
-            }
-            // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
-            let raw_logits = req.logprobs.map(|_| logits_buf.clone());
-            let validate_device_sample = std::mem::take(&mut device_sample_pending);
-            let next_tok = if let Some(ft) = forced_tok.take() {
-                ft
-            } else if let Some(forced) = think_gov.as_mut().and_then(|g| g.forced_next()) {
-                forced
-            } else {
-                let device = if validate_device_sample {
-                    match self.exec.validate_device_sample(sampler.params(), sampler.peek_draw()) {
-                        Ok(token) => token,
-                        Err(e) if e.is_device_lost() => fail_decode!(e),
-                        Err(e) => {
-                            eprintln!("raptor: experimental device sampler unavailable: {e}");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                if let Some(jg) = &json_g {
-                    jg.mask_logits(&self.tokenizer, &mut logits_buf);
-                }
-                let reference = sampler.sample(&mut logits_buf);
-                if let Some(device) = device {
-                    if device != reference {
-                        eprintln!("raptor: experimental device sampler disagreed with reference");
-                    }
-                }
-                reference
-            };
-            if let (Some(k), Some(raw)) = (req.logprobs, &raw_logits) {
-                lp_out.push(token_logprob(&self.tokenizer, raw, next_tok, k));
+        let lookup_min = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
+        let mut pre_draft: Option<u32> = None;
+        let mut t_step = Instant::now();
+        let mut tracing_pair = false;
+        let mut vtoks = Vec::new();
+        round::drive(gen_tokens.len(), tokens.len(), req.max_tokens, self.max_ctx, lookup_min, |round| {
+            macro_rules! next_round {
+                () => {{
+                    round.generated = gen_tokens.len();
+                    round.context = tokens.len();
+                    return Ok(true);
+                }};
             }
 
-            if self.tokenizer.is_eog(next_tok) {
-                finish = FinishReason::Stop;
-                break;
-            }
-            sampler.accept(next_tok);
-            if let Some(tg) = &mut think_gov {
-                tg.observe(next_tok);
-            }
-            let bytes = self.tokenizer.token_bytes_ref(next_tok);
-            if let Some(jg) = &mut json_g {
-                jg.observe(next_tok, bytes);
-            }
-            let piece = detok.push(bytes);
-            first_token_at.get_or_insert_with(Instant::now);
-            if let Some(trace) = &mut drafting.trace {
-                trace.emitted_target();
-            }
-            gen_tokens.push(next_tok);
-            if let Some(progress) = &mut progress {
-                progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
-            }
-            tokens.push(next_tok);
-            if let Some(reason) = emit_token(&mut stopf, &mut full_text, next_tok, &piece, &mut on_chunk) {
-                finish = reason;
-                break;
-            }
-            if gen_tokens.len() >= req.max_tokens {
-                break;
-            }
-            if tokens.len() >= self.max_ctx {
-                let shift_on = std::env::var("RAPTOR_CONTEXT_SHIFT").map(|v| v != "0").unwrap_or(true);
-                // A server reply ends where a slot would end it, except with a drafter of its own.
-                let as_slot = yield_now.is_some() && self.draft.is_none() && !self.has_dflash();
-                if !shift_on || as_slot || self.cfg.is_hybrid || has_images || self.max_ctx < 64 {
-                    break;
+            if round.phase == round::ANCHOR {
+                if let Err(e) = req.control.check() {
+                    fail_decode!(e);
                 }
+                if let Some(trace) = &mut drafting.trace {
+                    trace.finish(counts, false);
+                }
+                // A completed nonterminal step advanced one anchor plus its emitted prefix.
+                // Measure only once, after all rollback and catch-up work.
+                if let Some((started, before)) = previous.take() {
+                    let secs = started.elapsed().as_secs_f64();
+                    if counts.native.proposed > before.native.proposed {
+                        let emitted = counts.native.emitted - before.native.emitted;
+                        native_cost.observe(counts.native.proposed - before.native.proposed, emitted, secs);
+                        // The competing path for a pack is native prediction when available.
+                        drive_cost.observe(0, 0, secs / (1 + emitted) as f64);
+                    } else if counts.lookup.proposed > before.lookup.proposed {
+                        lookup_cost.observe(
+                            counts.lookup.proposed - before.lookup.proposed,
+                            counts.lookup.emitted - before.lookup.emitted,
+                            secs,
+                        );
+                    } else if counts.drive.proposed > before.drive.proposed {
+                        drive_cost.observe(
+                            counts.drive.proposed - before.drive.proposed,
+                            counts.drive.emitted - before.drive.emitted,
+                            secs,
+                        );
+                    } else if counts.other.proposed == before.other.proposed {
+                        native_cost.observe(0, 0, secs);
+                        lookup_cost.observe(0, 0, secs);
+                        drive_cost.observe(0, 0, secs);
+                    }
+                }
+                // Not before the first token: the request that waits would only delay it.
+                if !gen_tokens.is_empty() && yield_now.is_some_and(|y| y()) {
+                    if !self.cfg.is_hybrid {
+                        handed_over = Some(None);
+                        return Ok(false);
+                    }
+                    let moved = match self.acquire_rec_slot() {
+                        Ok(Some(id)) => self
+                            .exec
+                            .slot_state_save(id)
+                            .map(|()| Some(id))
+                            .inspect_err(|_| self.release_rec_slot(id)),
+                        other => other,
+                    };
+                    match moved {
+                        Ok(Some(id)) => {
+                            handed_over = Some(Some(id));
+                            return Ok(false);
+                        }
+                        // No memory for another sequence: the waiting request gets its turn after this one.
+                        Ok(None) => yield_now = None,
+                        Err(e) => {
+                            fail_decode!(e);
+                        }
+                    }
+                }
+                // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
+                let raw_logits = req.logprobs.map(|_| logits_buf.clone());
+                let validate_device_sample = std::mem::take(&mut device_sample_pending);
+                let next_tok = if let Some(ft) = forced_tok.take() {
+                    ft
+                } else if let Some(forced) = think_gov.as_mut().and_then(|g| g.forced_next()) {
+                    forced
+                } else {
+                    let device = if validate_device_sample {
+                        match self.exec.validate_device_sample(sampler.params(), sampler.peek_draw()) {
+                            Ok(token) => token,
+                            Err(e) if e.is_device_lost() => fail_decode!(e),
+                            Err(e) => {
+                                eprintln!("raptor: experimental device sampler unavailable: {e}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(jg) = &json_g {
+                        jg.mask_logits(&self.tokenizer, &mut logits_buf);
+                    }
+                    let reference = sampler.sample(&mut logits_buf);
+                    if let Some(device) = device {
+                        if device != reference {
+                            eprintln!("raptor: experimental device sampler disagreed with reference");
+                        }
+                    }
+                    reference
+                };
+                if let (Some(k), Some(raw)) = (req.logprobs, &raw_logits) {
+                    lp_out.push(token_logprob(&self.tokenizer, raw, next_tok, k));
+                }
+
+                if self.tokenizer.is_eog(next_tok) {
+                    finish = FinishReason::Stop;
+                    return Ok(false);
+                }
+                sampler.accept(next_tok);
+                if let Some(tg) = &mut think_gov {
+                    tg.observe(next_tok);
+                }
+                let bytes = self.tokenizer.token_bytes_ref(next_tok);
+                if let Some(jg) = &mut json_g {
+                    jg.observe(next_tok, bytes);
+                }
+                let piece = detok.push(bytes);
+                first_token_at.get_or_insert_with(Instant::now);
+                if let Some(trace) = &mut drafting.trace {
+                    trace.emitted_target();
+                }
+                gen_tokens.push(next_tok);
+                if let Some(progress) = &mut progress {
+                    progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
+                }
+                tokens.push(next_tok);
+                if let Some(reason) = emit_token(&mut stopf, &mut full_text, next_tok, &piece, &mut on_chunk) {
+                    finish = reason;
+                    return Ok(false);
+                }
+                if round.head != 0 {
+                    let as_slot = yield_now.is_some() && self.draft.is_none() && !self.has_dflash();
+                    round.shift = !as_slot
+                        && !self.cfg.is_hybrid
+                        && !has_images
+                        && std::env::var("RAPTOR_CONTEXT_SHIFT").map(|v| v != "0").unwrap_or(true);
+                }
+                next_round!();
+            }
+            if round.phase == round::SHIFT {
                 // Only an unchanged, page-aligned head can retain its original KV; the moved tail
                 // depends on both the removed history and its new positions and must be evaluated again.
-                let keep_head = (self.max_ctx / 8).clamp(4, 256);
-                let drop_n = (self.max_ctx / 4).max(16);
-                let tail_start = (keep_head + drop_n).min(tokens.len().saturating_sub(1));
+                let keep_head = round.head;
+
+                let tail_start = round.tail;
                 let mut shifted = Vec::with_capacity(self.max_ctx);
                 shifted.extend_from_slice(&tokens[..keep_head]);
                 shifted.extend_from_slice(&tokens[tail_start..]);
@@ -1182,117 +1175,116 @@ impl NativeEngine {
                 numbered_sources.clear();
                 successors = None;
                 tokens = shifted;
-                continue 'gen;
+                next_round!();
             }
 
             let pos = tokens.len() - 1;
-            // Multi-draft greedy MTP: draft n tokens (chained), verify all in one batch, accept the
-            // longest prefix the target model agrees with, roll recurrent state back to it.
-            // Adaptive: a chained draft costs a drafter pass plus a verify row, so it is only used
-            // while later drafts are being accepted often enough (EMA of P(draft k+1 | draft k)),
-            // with a periodic probe to notice when acceptance recovers.
-            mtp_step += 1;
-            let ema_thresh = if self.native_mtp { 0.65 } else { 0.5 };
-            let t_step = Instant::now();
-            if auto {
-                previous = Some((t_step, counts));
-            }
-            let room = req
-                .max_tokens
-                .saturating_sub(gen_tokens.len() + 1)
-                .min(self.max_ctx.saturating_sub(tokens.len() + 1));
-            let fallback = fixed.unwrap_or_else(|| crate::draft_gate::chain_depth(n_drafts, chain_ema, ema_thresh, mtp_step));
-            let window = if auto && self.native_mtp { self.exec.expert_window() } else { None };
-            let limit = crate::draft_gate::safe_depth(n_drafts.min(room), window);
-            let nd = if auto && self.native_mtp && use_mtp && !no_hidden && room >= 3 && req.max_tokens >= 16 {
-                native_cost.choose(limit, fallback, pos, true)
-            } else {
-                fallback.min(limit)
-            };
-            // A first draft already written to the drafter KV by the multi-draft path when that path
-            // falls through (chain or verify unavailable): the 2-token path reuses it instead of
-            // drafting the same pair again at the next slot.
-            let mut pre_draft: Option<u32> = None;
-            // Drafting with DFlash only while it is faster than going without (`DraftGate`).
-            #[cfg(feature = "vulkan")]
-            let dflash_now = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
-            #[cfg(not(feature = "vulkan"))]
-            let dflash_now = false;
-            let self_now = use_self && (self_always || self.self_gate.draft_now());
-            let drafter_now = dflash_now || self_now;
-            let lookup_now = use_lookup && !use_mtp && (self.prompt_lookup || use_draft || drafter_now) && {
-                if drafter_now {
-                    true
-                } else if lk_cool > 0 {
-                    lk_cool -= 1;
-                    false
+            let next_tok = tokens[pos];
+            if round.phase == round::PROPOSE {
+                // Multi-draft greedy MTP: draft n tokens (chained), verify all in one batch, accept the
+                // longest prefix the target model agrees with, roll recurrent state back to it.
+                // Adaptive: a chained draft costs a drafter pass plus a verify row, so it is only used
+                // while later drafts are being accepted often enough (EMA of P(draft k+1 | draft k)),
+                // with a periodic probe to notice when acceptance recovers.
+                let ema_thresh = if self.native_mtp { 0.65 } else { 0.5 };
+                t_step = Instant::now();
+                if auto {
+                    previous = Some((t_step, counts));
+                }
+                let room = round.room;
+                let fallback = fixed.unwrap_or_else(|| crate::draft_gate::chain_depth(n_drafts, chain_ema, ema_thresh, round.step));
+                let window = if auto && self.native_mtp { self.exec.expert_window() } else { None };
+                let limit = crate::draft_gate::safe_depth(n_drafts.min(room), window);
+                let nd = if auto && self.native_mtp && use_mtp && !no_hidden && room >= 3 && req.max_tokens >= 16 {
+                    native_cost.choose(limit, fallback, pos, true)
                 } else {
-                    true
-                }
-            };
-            let mtp_now = use_mtp && !std::mem::take(&mut no_hidden);
-            let mut decision = drafting.trace.as_mut().and_then(|trace| trace.begin(t_step, tokens.len(), counts));
-            if let Some(d) = &mut decision {
-                if mtp_now && nd > 0 {
-                    d.eligible.push(if self.native_mtp { "native" } else { "other" });
-                    d.requested = nd;
-                    d.reason = "unavailable";
-                } else if use_mtp {
-                    d.reason = if !mtp_now {
-                        "no_hidden"
-                    } else if room == 0 {
-                        "budget"
-                    } else if limit == 0 {
-                        "expert_cache"
-                    } else {
-                        "cost_gate"
-                    };
-                }
-                if lookup_now {
-                    d.eligible.push(if use_draft || drafter_now { "other" } else { "lookup" });
-                } else if use_lookup {
-                    d.reason = "cooldown";
-                }
-            }
-            let mut drive_attribution = None;
-            let mut drive_scan_ms = 0.0;
-            let mut drive_abstain = None;
-            let constrained_drive = drive_cap >= 2 && (req.thinking.is_some() || req.logprobs.is_some());
-            let mut span = if (mtp_now || use_lookup || constrained || constrained_drive) && (block_rows > 0 || drive_cap >= 2) {
-                let room = (req.max_tokens - gen_tokens.len()).min(self.max_ctx - tokens.len());
-                let rows = if gen_tokens.len() >= block_retry { block_rows } else { 0 };
-                let copy = crate::lookup::block_draft(&tokens, prompt_len, rows.min(room));
-                let numbered = if copy.is_none() && dropped == 0 {
-                    crate::lookup::numbered_block_draft(&numbered_sources, &gen_tokens, rows.min(room))
-                } else {
-                    None
+                    fallback.min(limit)
                 };
-                let drive = self
-                    .raptor
-                    .as_ref()
-                    .filter(|_| drive_cap >= 2 && gen_tokens.len() >= drive_wait && drive_gate.draft_now());
+                // A first draft already written to the drafter KV by the multi-draft path when that path
+                // falls through (chain or verify unavailable): the 2-token path reuses it instead of
+                // drafting the same pair again at the next slot.
+                pre_draft = None;
+                // Drafting with DFlash only while it is faster than going without (`DraftGate`).
+                #[cfg(feature = "vulkan")]
+                let dflash_now = use_dflash && self.dflash.as_ref().is_some_and(|d| d.gate.draft_now());
+                #[cfg(not(feature = "vulkan"))]
+                let dflash_now = false;
+                let self_now = use_self && (self_always || self.self_gate.draft_now());
+                let drafter_now = dflash_now || self_now;
+                let plan = round.plan(round::DraftInputs {
+                    depth: nd,
+                    cap: lookup_cap,
+                    block: block_rows,
+                    drive: drive_cap,
+                    native_hits: counts.native.accepted,
+                    native_trials: counts.native.proposed,
+                    enabled: use_lookup,
+                    mtp: use_mtp,
+                    hidden: !std::mem::take(&mut no_hidden),
+                    lookup: self.prompt_lookup,
+                    draft: use_draft,
+                    active: drafter_now,
+                    constrained,
+                    limited: req.thinking.is_some() || req.logprobs.is_some(),
+                    route: route.is_some(),
+                });
+                let mtp_now = plan.mtp;
+                let lookup_now = plan.lookup;
+                let mut decision = drafting.trace.as_mut().and_then(|trace| trace.begin(t_step, tokens.len(), counts));
+                tracing_pair = decision.is_some();
                 if let Some(d) = &mut decision {
-                    if rows >= 64 && room >= 64 && !d.eligible.contains(&"lookup") {
-                        d.eligible.push("lookup");
+                    if mtp_now && nd > 0 {
+                        d.eligible.push(if self.native_mtp { "native" } else { "other" });
+                        d.requested = nd;
+                        d.reason = "unavailable";
+                    } else if use_mtp {
+                        d.reason = if !mtp_now {
+                            "no_hidden"
+                        } else if room == 0 {
+                            "budget"
+                        } else if limit == 0 {
+                            "expert_cache"
+                        } else {
+                            "cost_gate"
+                        };
                     }
-                    if numbered.is_some() {
-                        d.eligible.push("numbered_lookup");
-                    }
-                    if drive.is_some() && room > 1 {
-                        d.eligible.push("drive");
+                    if lookup_now {
+                        d.eligible.push(if use_draft || drafter_now { "other" } else { "lookup" });
+                    } else if use_lookup {
+                        d.reason = "cooldown";
                     }
                 }
-                choose_span(
-                    copy.or(numbered),
-                    room,
-                    |cap| {
+                let mut drive_attribution = None;
+                let mut drive_scan_ms = 0.0;
+                let mut drive_abstain = None;
+                let mut span = if plan.scan {
+                    let rows = plan.block;
+                    let copy = crate::lookup::block_draft(&tokens, prompt_len, rows);
+                    let numbered = if copy.is_none() && dropped == 0 {
+                        crate::lookup::numbered_block_draft(&numbered_sources, &gen_tokens, rows)
+                    } else {
+                        None
+                    };
+                    let drive = self.raptor.as_ref().filter(|_| plan.drive_ready && drive_gate.draft_now());
+                    if let Some(d) = &mut decision {
+                        if rows >= 64 && !d.eligible.contains(&"lookup") {
+                            d.eligible.push("lookup");
+                        }
+                        if numbered.is_some() {
+                            d.eligible.push("numbered_lookup");
+                        }
+                        if drive.is_some() && plan.drive > 0 {
+                            d.eligible.push("drive");
+                        }
+                    }
+                    choose_span(copy.or(numbered), plan.drive, |cap| {
                         let d = drive?;
                         let native = mtp_now.then_some((counts.native.accepted, counts.native.proposed));
-                        if cap == 0 || (route.is_none() && cap < 2) {
+                        if plan.no_capacity {
                             drive_abstain = Some(profile::DriveAbstainReason::NoVerifyCapacity);
                             return None;
                         }
-                        if native.is_some_and(|(hits, trials)| trials < 4 || hits * 4 >= trials * 3) {
+                        if plan.prefer_native {
                             drive_abstain = Some(profile::DriveAbstainReason::NativePreferred);
                             return None;
                         }
@@ -1314,484 +1306,459 @@ impl NativeEngine {
                             drive_attribution = Some(proposal.attribution);
                             (!proposal.tokens.is_empty()).then_some(proposal.tokens)
                         })
-                    },
-                    drive_cap,
-                )
-            } else {
-                None
-            };
-            drafting.drive_scan_ms += drive_scan_ms;
-            if auto {
-                if let Some((ids, true)) = &mut span {
-                    let cap = crate::draft_gate::safe_depth(ids.len(), window);
-                    ids.truncate(drive_cost.choose(cap, cap, pos, false));
-                    if ids.is_empty() {
-                        span = None;
-                        drive_abstain = Some(profile::DriveAbstainReason::CostGate);
-                    }
-                }
-            }
-            if let Some(reason) = drive_abstain {
-                let mut observed = profile::DraftProfile::default();
-                observed.record_drive_abstain(reason);
-                for (reason, count) in observed.drive_abstain_reasons {
-                    *drafting.drive_abstain_reasons.entry(reason).or_default() += count;
-                }
-            }
-            if let Some(d) = &mut decision {
-                if block_rows > 0 || drive_cap >= 2 {
-                    d.lookup_ms = t_step.elapsed().as_secs_f64() * 1000.;
-                }
-                if let Some((ids, drive)) = &span {
-                    d.requested = if *drive {
-                        drive_cap.min(
-                            (req.max_tokens - gen_tokens.len())
-                                .min(self.max_ctx - tokens.len())
-                                .saturating_sub(1),
-                        )
-                    } else {
-                        ids.len()
-                    };
-                }
-            }
-            let from_drive = matches!(span, Some((_, true)));
-            let wide = span.is_some();
-            let lookup_now = lookup_now || wide;
-            use crate::raptor::policy::Source;
-            let selected = crate::raptor::policy::select(&[
-                (Source::Lookup, wide && !from_drive),
-                (Source::Drive, from_drive),
-                (Source::Native, mtp_now && nd >= 2 && !wide),
-                (Source::Dflash, lookup_now && !wide && dflash_now),
-                (Source::DraftModel, lookup_now && !wide && !drafter_now && use_draft),
-                (Source::Lookup, lookup_now && !wide),
-            ]);
-            if selected.is_some() {
-                let t0 = Instant::now();
-                let mut drafts: Vec<u32> = if lookup_now { Vec::new() } else { Vec::with_capacity(nd) };
-                let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
-                if let Some((proposal, _)) = span {
-                    drafts = proposal;
-                    // Flush pending MTP pairs and record the current pair before switching to lookup.
-                    if mtp_now && self.dr_draft(&hidden_buf, next_tok, mtp_pos).is_some() {
-                        mtp_pos += 1;
-                    }
-                } else if lookup_now {
-                    let eff_cap = if !drafter_now && !use_draft { lk_k } else { lookup_cap };
-                    let k = eff_cap
-                        .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
-                        .min(self.max_ctx.saturating_sub(tokens.len() + 1));
-                    #[cfg(feature = "vulkan")]
-                    if dflash_now {
-                        if let Some(df) = self.dflash.as_mut() {
-                            // Steps without drafts since the last one: the drafter catches up.
-                            let taps = self.exec.take_layer_taps();
-                            let n = (taps.len() / (df.target_layers().len() * self.cfg.n_embd)).min(pos);
-                            if let Err(e) = df.inject(&taps, &tokens[pos - n..pos], pos - n, n) {
-                                eprintln!("raptor: dflash inject failed ({e}); disabling for this turn");
-                                use_dflash = false;
-                            }
-                            let dtemp = if verify_greedy { 0.0 } else { req.sampler.temperature };
-                            match df.draft_sampled(next_tok, pos, k, dtemp) {
-                                Ok((d, dists)) => {
-                                    drafts = d;
-                                    draft_dists = dists;
-                                }
-                                Err(e) => {
-                                    eprintln!("raptor: dflash draft failed ({e}); disabling for this turn");
-                                    use_dflash = false;
-                                }
-                            }
-                        }
-                    }
-                    if self_now {
-                        // Near a full KV cache the drafting pass makes do with the pages there are.
-                        let reach = (pos + self.exec.self_draft_reach()).min(self.max_ctx - 1);
-                        let _ = ensure_page(&mut self.pager, &mut pages, reach);
-                        match self.exec.self_draft(next_tok, pos, k, &pages) {
-                            Ok(d) => drafts = d,
-                            Err(e) => {
-                                eprintln!("raptor: drafting failed ({e}); disabling for this turn");
-                                use_self = false;
-                            }
-                        }
-                    }
-                    if !drafter_now {
-                        drafts = match self.draft.as_mut() {
-                            Some(d) => d.draft_tokens(&tokens, k),
-                            None => {
-                                let (mut ids, len) = if ranked && k > 0 {
-                                    suffix.get_or_insert_with(crate::lookup::SuffixIndex::new).propose(&tokens, k)
-                                } else if recycle && k > 0 {
-                                    successors.get_or_insert_with(crate::lookup::Successors::new).propose(&tokens, k)
-                                } else {
-                                    lookup_draft(&tokens, k)
-                                };
-                                // A recycled singleton must clear the same gate as the weakest
-                                // ordinary match. It still goes through full target verification.
-                                let recycled = recycle && len == 0 && !ids.is_empty();
-                                let mut worth = self.lookup_gate.worth(if recycled { 3 } else { len });
-                                if auto && worth && !ids.is_empty() {
-                                    let keep = lookup_cost.choose(ids.len(), ids.len(), pos, false);
-                                    worth = keep > 0;
-                                    if worth {
-                                        ids.truncate(keep);
-                                    }
-                                }
-                                if let Some(d) = &mut decision {
-                                    d.requested = k;
-                                    d.recycled = recycled;
-                                    d.lookup_ms += t0.elapsed().as_secs_f64() * 1000.;
-                                    d.reason = if k == 0 {
-                                        "budget"
-                                    } else if ids.is_empty() {
-                                        "no_match"
-                                    } else if !worth {
-                                        "cost_gate"
-                                    } else {
-                                        "unavailable"
-                                    };
-                                }
-                                if worth {
-                                    ids
-                                } else {
-                                    Vec::new()
-                                }
-                            }
-                        };
-                    }
-                } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
-                    mtp_pos += 1;
-                    drafts.push(d);
-                    if let Some(event) = &mut decision {
-                        event.position_ms.push(t0.elapsed().as_secs_f64() * 1000.);
-                    }
-                    while drafts.len() < nd {
-                        let start = decision.as_ref().map(|_| Instant::now());
-                        // Speculative drafter KV slot (overwritten by the true pair if accepted).
-                        match self.dr_chain(*drafts.last().unwrap(), mtp_pos + drafts.len() - 1) {
-                            Some(d) => {
-                                if let (Some(event), Some(start)) = (&mut decision, start) {
-                                    event.position_ms.push(start.elapsed().as_secs_f64() * 1000.);
-                                }
-                                drafts.push(d)
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
-                if let Some(governor) = &think_gov {
-                    drafts.truncate(super::speculation_mask::thinking_prefix(governor, &drafts));
-                }
-                let masks = if let Some(gate) = &json_g {
-                    match gate.draft_masks(&self.tokenizer, &drafts, logits_buf.len()) {
-                        Some((eligible, masks)) => {
-                            drafts.truncate(eligible);
-                            Some(masks)
-                        }
-                        None => {
-                            drafts.clear();
-                            None
-                        }
-                    }
+                    })
                 } else {
                     None
                 };
-                if drafts.len() >= if lookup_now { 1 } else { 2 } {
-                    let nd = drafts.len();
-                    if let Err(e) = ensure_page(&mut self.pager, &mut pages, pos + nd) {
-                        self.pager.release(&pages);
-                        return Err(e);
+                drafting.drive_scan_ms += drive_scan_ms;
+                if auto {
+                    if let Some((ids, true)) = &mut span {
+                        let cap = crate::draft_gate::safe_depth(ids.len(), window);
+                        ids.truncate(drive_cost.choose(cap, cap, pos, false));
+                        if ids.is_empty() {
+                            span = None;
+                            drive_abstain = Some(profile::DriveAbstainReason::CostGate);
+                        }
                     }
-                    let mut vtoks = Vec::with_capacity(nd + 1);
-                    vtoks.push(next_tok);
-                    vtoks.extend_from_slice(&drafts);
-                    let t2 = Instant::now();
-                    // Greedy: device argmax per position. Sampled: full logits per position; each
-                    // position's token is sampled from the target model's own logits (one draw per
-                    // token, as without MTP) and the draft is kept while it equals that sample.
-                    let res = if verify_greedy {
-                        self.exec
-                            .forward_verify_argmax(&vtoks, pos, &pages)
-                            .map(|o| o.map(|(v, hs)| (v, Vec::new(), hs)))
+                }
+                if let Some(reason) = drive_abstain {
+                    let mut observed = profile::DraftProfile::default();
+                    observed.record_drive_abstain(reason);
+                    for (reason, count) in observed.drive_abstain_reasons {
+                        *drafting.drive_abstain_reasons.entry(reason).or_default() += count;
+                    }
+                }
+                if let Some(d) = &mut decision {
+                    if block_rows > 0 || drive_cap >= 2 {
+                        d.lookup_ms = t_step.elapsed().as_secs_f64() * 1000.;
+                    }
+                    if let Some((ids, drive)) = &span {
+                        d.requested = if *drive { plan.drive } else { ids.len() };
+                    }
+                }
+                let from_drive = matches!(span, Some((_, true)));
+                let wide = span.is_some();
+                let lookup_now = lookup_now || wide;
+                if lookup_now || plan.chain {
+                    let t0 = Instant::now();
+                    let mut drafts: Vec<u32> = if lookup_now { Vec::new() } else { Vec::with_capacity(nd) };
+                    let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
+                    if let Some((proposal, _)) = span {
+                        drafts = proposal;
+                        // Flush pending MTP pairs and record the current pair before switching to lookup.
+                        if mtp_now && self.dr_draft(&hidden_buf, next_tok, mtp_pos).is_some() {
+                            mtp_pos += 1;
+                        }
+                    } else if lookup_now {
+                        let k = plan.width;
+                        #[cfg(feature = "vulkan")]
+                        if dflash_now {
+                            if let Some(df) = self.dflash.as_mut() {
+                                // Steps without drafts since the last one: the drafter catches up.
+                                let taps = self.exec.take_layer_taps();
+                                let n = (taps.len() / (df.target_layers().len() * self.cfg.n_embd)).min(pos);
+                                if let Err(e) = df.inject(&taps, &tokens[pos - n..pos], pos - n, n) {
+                                    eprintln!("raptor: dflash inject failed ({e}); disabling for this turn");
+                                    use_dflash = false;
+                                }
+                                let dtemp = if verify_greedy { 0.0 } else { req.sampler.temperature };
+                                match df.draft_sampled(next_tok, pos, k, dtemp) {
+                                    Ok((d, dists)) => {
+                                        drafts = d;
+                                        draft_dists = dists;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("raptor: dflash draft failed ({e}); disabling for this turn");
+                                        use_dflash = false;
+                                    }
+                                }
+                            }
+                        }
+                        if self_now {
+                            #[cfg(feature = "blood")]
+                            let k = vendor_widths.as_ref().map_or(k, |w| w.depth(k));
+                            // Near a full KV cache the drafting pass makes do with the pages there are.
+                            let reach = (pos + self.exec.self_draft_reach()).min(self.max_ctx - 1);
+                            let _ = ensure_page(&mut self.pager, &mut pages, reach);
+                            match self.exec.self_draft(next_tok, pos, k, &pages) {
+                                Ok(d) => drafts = d,
+                                Err(e) if self.exec.contiguous_kv() => fail_decode!(e),
+                                Err(e) => {
+                                    eprintln!("raptor: drafting failed ({e}); disabling for this turn");
+                                    use_self = false;
+                                }
+                            }
+                        }
+                        if !drafter_now {
+                            drafts = match self.draft.as_mut() {
+                                Some(d) => d.draft_tokens(&tokens, k),
+                                None => {
+                                    let (mut ids, len) = if ranked && k > 0 {
+                                        suffix.get_or_insert_with(crate::lookup::SuffixIndex::new).propose(&tokens, k)
+                                    } else if recycle && k > 0 {
+                                        successors.get_or_insert_with(crate::lookup::Successors::new).propose(&tokens, k)
+                                    } else {
+                                        lookup_draft(&tokens, k)
+                                    };
+                                    // A recycled singleton must clear the same gate as the weakest
+                                    // ordinary match. It still goes through full target verification.
+                                    let recycled = recycle && len == 0 && !ids.is_empty();
+                                    let mut worth = self.lookup_gate.worth(if recycled { 3 } else { len });
+                                    if auto && worth && !ids.is_empty() {
+                                        let keep = lookup_cost.choose(ids.len(), ids.len(), pos, false);
+                                        worth = keep > 0;
+                                        if worth {
+                                            ids.truncate(keep);
+                                        }
+                                    }
+                                    if let Some(d) = &mut decision {
+                                        d.requested = k;
+                                        d.recycled = recycled;
+                                        d.lookup_ms += t0.elapsed().as_secs_f64() * 1000.;
+                                        d.reason = if k == 0 {
+                                            "budget"
+                                        } else if ids.is_empty() {
+                                            "no_match"
+                                        } else if !worth {
+                                            "cost_gate"
+                                        } else {
+                                            "unavailable"
+                                        };
+                                    }
+                                    if worth {
+                                        ids
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                            };
+                        }
+                    } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
+                        mtp_pos += 1;
+                        drafts.push(d);
+                        if let Some(event) = &mut decision {
+                            event.position_ms.push(t0.elapsed().as_secs_f64() * 1000.);
+                        }
+                        while drafts.len() < nd {
+                            let start = decision.as_ref().map(|_| Instant::now());
+                            // Speculative drafter KV slot (overwritten by the true pair if accepted).
+                            match self.dr_chain(*drafts.last().unwrap(), mtp_pos + drafts.len() - 1) {
+                                Some(d) => {
+                                    if let (Some(event), Some(start)) = (&mut decision, start) {
+                                        event.position_ms.push(start.elapsed().as_secs_f64() * 1000.);
+                                    }
+                                    drafts.push(d)
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                    ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(governor) = &think_gov {
+                        drafts.truncate(super::speculation_mask::thinking_prefix(governor, &drafts));
+                    }
+                    let masks = if let Some(gate) = &json_g {
+                        match gate.draft_masks(&self.tokenizer, &drafts, logits_buf.len()) {
+                            Some((eligible, masks)) => {
+                                drafts.truncate(eligible);
+                                Some(masks)
+                            }
+                            None => {
+                                drafts.clear();
+                                None
+                            }
+                        }
                     } else {
-                        self.exec
-                            .forward_verify_logits(&vtoks, pos, &pages)
-                            .map(|o| o.map(|(ls, hs)| (Vec::new(), ls, hs)))
+                        None
                     };
-                    let res = res.and_then(|rows| req.control.check().map(|()| rows));
-                    match res {
-                        Ok(Some((v, mut ls, mut hs))) => {
-                            let raw_rows = req.logprobs.map(|_| ls.clone());
-                            if let Some(masks) = &masks {
-                                if !super::speculation_mask::apply_target_masks(&mut ls, masks) {
-                                    fail_decode!(EngineError::Backend("invalid grammar verification rows".into()));
-                                }
-                            }
-                            let source = if from_drive {
-                                &mut counts.drive
-                            } else if wide || (lookup_now && !drafter_now && !use_draft) {
-                                &mut counts.lookup
-                            } else {
-                                counts.mtp(!lookup_now && self.native_mtp)
-                            };
-                            ms_v2 += source.verified(nd, t2);
-                            let profile_source = if from_drive {
-                                &mut drafting.drive
-                            } else if wide {
-                                &mut drafting.lookup
-                            } else if !lookup_now {
-                                &mut drafting.mtp
-                            } else if self_now {
-                                &mut drafting.self_draft
-                            } else if dflash_now {
-                                &mut drafting.dflash
-                            } else if use_draft {
-                                &mut drafting.model
-                            } else {
-                                &mut drafting.lookup
-                            };
-                            let mut step = profile_source.verified(t_step, t2, nd);
-                            mtp_drafted += nd;
-                            if from_drive {
-                                drive_proposed += nd;
-                                self.raptor.as_mut().unwrap().stats.proposed += nd as u64;
-                            }
-                            if lookup_now && !from_drive && !drafter_now && !use_draft {
-                                lk_total_drafted += nd;
-                            }
-                            let mut acc = 0usize;
-                            // Token chosen at position acc (argmax, rejection-sampled against DFlash Q, or target sample).
-                            let pick = |ls: &mut Vec<Vec<f32>>, i: usize, sampler: &mut crate::sampler::Sampler| -> (u32, bool) {
-                                if verify_greedy {
-                                    (v[i], v[i] == drafts[i])
-                                } else if i < draft_dists.len() {
-                                    sampler.verify_draft(&mut ls[i], drafts[i], &draft_dists[i])
-                                } else {
-                                    let tok = sampler.sample(&mut ls[i]);
-                                    (tok, tok == drafts[i])
-                                }
-                            };
-                            let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler);
-                            while acc < nd && accepted {
-                                if acc >= 1 && !wide {
-                                    chain_ema = 0.9 * chain_ema + 0.1;
-                                }
-                                let dt = drafts[acc];
-                                if let (Some(k), Some(raw)) = (req.logprobs, &raw_rows) {
-                                    lp_out.push(token_logprob(&self.tokenizer, &raw[acc], dt, k));
-                                }
-                                mtp_accepted += 1;
-                                source.accepted += 1;
-                                if from_drive {
-                                    drive_kept += 1;
-                                    self.raptor.as_mut().unwrap().stats.accepted += 1;
-                                }
-                                eval_len = pos + 2 + acc;
-                                if self.tokenizer.is_eog(dt) {
-                                    if from_drive {
-                                        if let Some(prior) = &mut drive_prior {
-                                            prior.verified(nd, acc + 1);
-                                        }
-                                        let _ = drafting.drive_positions.observe(nd, acc + 1);
-                                        if let Some(attribution) = drive_attribution {
-                                            let _ = drafting.drive_attribution.observe(attribution, nd, acc + 1);
-                                        }
-                                    }
-                                    // The verify ran the EOG (row acc + 1) but it is not kept: back to row acc.
-                                    let restore = Instant::now();
-                                    linear_dirty |= !self.rollback_verify(acc);
-                                    source.restored(restore);
-                                    finish = FinishReason::Stop;
-                                    break 'gen;
-                                }
-                                sampler.accept(dt);
-                                if let Some(g) = &mut think_gov {
-                                    g.observe(dt);
-                                }
-                                let b2 = self.tokenizer.token_bytes_ref(dt);
-                                if let Some(g) = &mut json_g {
-                                    g.observe(dt, b2);
-                                }
-                                let p2 = detok.push(b2);
-                                step.accept();
-                                gen_tokens.push(dt);
-                                source.emitted += 1;
-                                if !wide {
-                                    if let Some(progress) = &mut progress {
-                                        progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
-                                    }
-                                }
-                                tokens.push(dt);
-                                let early = emit_token(&mut stopf, &mut full_text, dt, &p2, &mut on_chunk);
-                                if let Some(f) = early {
-                                    if from_drive {
-                                        if let Some(prior) = &mut drive_prior {
-                                            prior.verified(nd, acc + 1);
-                                        }
-                                        let _ = drafting.drive_positions.observe(nd, acc + 1);
-                                        if let Some(attribution) = drive_attribution {
-                                            let _ = drafting.drive_attribution.observe(attribution, nd, acc + 1);
-                                        }
-                                    }
-                                    // Rows after this draft (acc + 1) were verified but are not kept.
-                                    if acc + 1 < nd {
-                                        let restore = Instant::now();
-                                        linear_dirty |= !self.rollback_verify(acc + 1);
-                                        source.restored(restore);
-                                    }
-                                    finish = f;
-                                    break 'gen;
-                                }
-                                if !wide && mtp_fill_gaps && self.dr_warm(&hs[acc], dt, mtp_pos) {
-                                    mtp_pos += 1;
-                                }
-                                acc += 1;
-                                if acc < nd {
-                                    (chosen, accepted) = pick(&mut ls, acc, &mut sampler);
-                                }
-                            }
-                            if from_drive {
-                                if let Some(prior) = &mut drive_prior {
-                                    prior.verified(nd, acc);
-                                }
-                                let _ = drafting.drive_positions.observe(nd, acc);
-                                if let Some(attribution) = drive_attribution {
-                                    let _ = drafting.drive_attribution.observe(attribution, nd, acc);
-                                }
-                            }
-                            if lookup_now {
-                                if !from_drive && !drafter_now && !use_draft {
-                                    lk_total_accepted += acc;
-                                }
-                                if from_drive {
-                                    // Bad matches cost more on MoE because rejection may need replay.
-                                    if acc * 2 < nd {
-                                        drive_misses = (drive_misses + 1).min(5);
-                                        let delay = if self.raptor.as_ref().unwrap().target.moe { 16 } else { 4 };
-                                        drive_wait = gen_tokens.len() + (delay << drive_misses);
-                                    } else {
-                                        drive_misses = 0;
-                                    }
-                                } else if wide {
-                                    if acc < nd / 2 {
-                                        block_retry = gen_tokens.len() + 32;
-                                    }
-                                    if prof_mtp {
-                                        eprintln!("[mtp-profile] block accepted={acc}/{nd}");
-                                    }
-                                } else if !drafter_now {
-                                    if acc == 0 {
-                                        // A rejected proposal turned a fast decode step into a verify
-                                        // step: back off exponentially (4..32 steps) while they keep missing.
-                                        lk_miss += 1;
-                                        lk_cool = 2u32 << lk_miss.min(4);
-                                        lk_k = LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1);
-                                    } else {
-                                        lk_miss = 0;
-                                        lk_cool = 0;
-                                        if !use_draft {
-                                            if acc == nd {
-                                                lk_k = (lk_k + 2).min(lookup_cap);
-                                            } else {
-                                                lk_k = (acc + 1).clamp(LOOKUP_MAX_DRAFTS.min(lookup_cap).max(1), lookup_cap);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            #[cfg(feature = "vulkan")]
-                            if use_dflash {
-                                if let Some(df) = self.dflash.as_mut() {
-                                    let taps = self.exec.take_layer_taps();
-                                    let feat_dim = df.target_layers().len() * self.cfg.n_embd;
-                                    // Rows of earlier steps without drafts, then the verified ones, of which the first
-                                    // `acc + 1` stay.
-                                    let rows = taps.len() / feat_dim;
-                                    if let Some(before) = rows.checked_sub(vtoks.len()).map(|n| n.min(pos)) {
-                                        let n = before + acc + 1;
-                                        let mut toks = tokens[pos - before..pos].to_vec();
-                                        toks.extend_from_slice(&vtoks[..acc + 1]);
-                                        if let Err(e) = df.inject(&taps[..n * feat_dim], &toks, pos - before, n) {
-                                            eprintln!("raptor: dflash inject failed ({e}); disabling");
-                                            use_dflash = false;
-                                        }
-                                    }
-                                    let secs = t_step.elapsed().as_secs_f64();
-                                    if dflash_now {
-                                        df.gate.drafted_step(secs, acc + 1);
-                                    } else {
-                                        df.gate.plain_step(secs, acc + 1);
-                                    }
-                                }
-                            }
-                            if use_self {
-                                let secs = t_step.elapsed().as_secs_f64();
-                                if self_now {
-                                    self.self_gate.drafted_step(secs, acc + 1);
-                                } else {
-                                    self.self_gate.plain_step(secs, acc + 1);
-                                }
-                            }
-                            if !wide && acc >= 1 && acc < nd {
-                                chain_ema *= 0.9; // a chained draft after an accepted one was rejected
-                            }
-                            if acc < nd {
-                                eval_len = pos + 1 + acc;
-                                let t3 = Instant::now();
-                                if let Err(e) = self.exec.restore_recurrent_to(acc) {
-                                    self.pager.release(&pages);
-                                    return Err(e);
-                                }
-                                ms_rej += source.restored(t3);
-                            }
-                            if wide && mtp_now && mtp_fill_gaps && acc > 0 {
-                                if let Ok(n) = self.exec.mtp_warm(&hs[..acc], &drafts[..acc], mtp_pos) {
-                                    mtp_pos += n;
-                                }
-                            }
-                            if acc < nd || verify_greedy {
-                                // Rejected draft (its position's token was already chosen), or
-                                // greedy with all drafts accepted (argmax of the last row).
-                                if let Some(raw) = &raw_rows {
-                                    logits_buf.clone_from(&raw[acc]);
-                                }
-                                forced_tok = Some(if acc < nd { chosen } else { v[nd] });
-                            } else {
-                                // Sampled, all drafts accepted: sample the last row next iteration.
-                                logits_buf = raw_rows.map_or_else(|| std::mem::take(&mut ls[nd]), |mut raw| std::mem::take(&mut raw[nd]));
-                            }
-                            hidden_buf = std::mem::take(&mut hs[acc]);
-                            // Include rejection, restore and MTP catch-up in the price of a pack step.
-                            if from_drive {
-                                drive_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
-                            } else {
-                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), acc + 1);
-                            }
-                            if lookup_now && !wide && !drafter_now && !use_draft {
-                                self.lookup_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
-                            }
-                            continue;
-                        }
-                        Ok(None) => {
-                            drive_cap = 0;
-                            use_lookup = false;
-                        }
-                        Err(e) => {
+                    if drafts.len() >= if lookup_now { 1 } else { 2 } {
+                        let nd = drafts.len();
+                        if let Err(e) = ensure_page(&mut self.pager, &mut pages, pos + nd) {
                             self.pager.release(&pages);
                             return Err(e);
                         }
+                        vtoks.clear();
+                        vtoks.push(next_tok);
+                        vtoks.extend_from_slice(&drafts);
+                        let t2 = Instant::now();
+                        // Greedy: device argmax per position. Sampled: full logits per position; each
+                        // position's token is sampled from the target model's own logits (one draw per
+                        // token, as without MTP) and the draft is kept while it equals that sample.
+                        // llama.cpp owns all verification logits already. Draw only through
+                        // the first mismatch, without copying the full vocabulary twice.
+                        // Blood applies penalties over history plus only the matched prefix.
+                        let direct = self_now
+                            && self.exec.contiguous_kv()
+                            && req.logprobs.is_none()
+                            && json_g.is_none()
+                            && think_gov.is_none()
+                            && draft_dists.is_empty();
+                        let token_picks = direct || verify_greedy;
+                        let res = if direct {
+                            self.exec
+                                .forward_verify_picks(&vtoks, pos, &mut sampler)
+                                .map(|o| o.map(|v| (v, Vec::new(), Vec::new())))
+                        } else if verify_greedy {
+                            self.exec
+                                .forward_verify_argmax(&vtoks, pos, &pages)
+                                .map(|o| o.map(|(v, hs)| (v, Vec::new(), hs)))
+                        } else {
+                            self.exec
+                                .forward_verify_logits(&vtoks, pos, &pages)
+                                .map(|o| o.map(|(ls, hs)| (Vec::new(), ls, hs)))
+                        };
+                        let res = res.and_then(|rows| req.control.check().map(|()| rows));
+                        match res {
+                            Ok(Some((v, mut ls, mut hs))) => {
+                                let raw_rows = req.logprobs.map(|_| ls.clone());
+                                if let Some(masks) = &masks {
+                                    if !super::speculation_mask::apply_target_masks(&mut ls, masks) {
+                                        fail_decode!(EngineError::Backend("invalid grammar verification rows".into()));
+                                    }
+                                }
+                                let source = if from_drive {
+                                    &mut counts.drive
+                                } else if wide || (lookup_now && !drafter_now && !use_draft) {
+                                    &mut counts.lookup
+                                } else {
+                                    counts.mtp(!lookup_now && self.native_mtp)
+                                };
+                                ms_v2 += source.verified(nd, t2);
+                                let profile_source = if from_drive {
+                                    &mut drafting.drive
+                                } else if wide {
+                                    &mut drafting.lookup
+                                } else if !lookup_now {
+                                    &mut drafting.mtp
+                                } else if self_now && self.exec.contiguous_kv() {
+                                    &mut drafting.dflash
+                                } else if self_now {
+                                    &mut drafting.self_draft
+                                } else if dflash_now {
+                                    &mut drafting.dflash
+                                } else if use_draft {
+                                    &mut drafting.model
+                                } else {
+                                    &mut drafting.lookup
+                                };
+                                let mut step = profile_source.verified(t_step, t2, nd);
+                                mtp_drafted += nd;
+                                if from_drive {
+                                    drive_proposed += nd;
+                                    self.raptor.as_mut().unwrap().stats.proposed += nd as u64;
+                                }
+                                if lookup_now && !from_drive && !drafter_now && !use_draft {
+                                    lk_total_drafted += nd;
+                                }
+                                use round::{Observation, Operation};
+                                let commit =
+                                    round::verify(
+                                        &drafts,
+                                        token_picks.then_some(v.as_slice()),
+                                        wide,
+                                        chain_ema,
+                                        |operation| match operation {
+                                            Operation::Draw(i) => {
+                                                let (chosen, keep) = if i < draft_dists.len() {
+                                                    sampler.verify_draft(&mut ls[i], drafts[i], &draft_dists[i])
+                                                } else {
+                                                    let tok = sampler.sample(&mut ls[i]);
+                                                    (tok, tok == drafts[i])
+                                                };
+                                                Observation::Drawn(chosen, keep)
+                                            }
+                                            Operation::Emit(indices) => {
+                                                for acc in indices {
+                                                    let dt = drafts[acc];
+                                                    if let (Some(k), Some(raw)) = (req.logprobs, &raw_rows) {
+                                                        lp_out.push(token_logprob(&self.tokenizer, &raw[acc], dt, k));
+                                                    }
+                                                    mtp_accepted += 1;
+                                                    source.accepted += 1;
+                                                    if from_drive {
+                                                        drive_kept += 1;
+                                                        self.raptor.as_mut().unwrap().stats.accepted += 1;
+                                                    }
+                                                    eval_len = pos + 2 + acc;
+                                                    if self.tokenizer.is_eog(dt) {
+                                                        finish = FinishReason::Stop;
+                                                        return Observation::EndOfGeneration(acc);
+                                                    }
+                                                    sampler.accept(dt);
+                                                    if let Some(g) = &mut think_gov {
+                                                        g.observe(dt);
+                                                    }
+                                                    let b2 = self.tokenizer.token_bytes_ref(dt);
+                                                    if let Some(g) = &mut json_g {
+                                                        g.observe(dt, b2);
+                                                    }
+                                                    let p2 = detok.push(b2);
+                                                    step.accept();
+                                                    gen_tokens.push(dt);
+                                                    source.emitted += 1;
+                                                    if !wide {
+                                                        if let Some(progress) = &mut progress {
+                                                            progress.record(
+                                                                gen_tokens.len(),
+                                                                [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted],
+                                                            );
+                                                        }
+                                                    }
+                                                    tokens.push(dt);
+                                                    let early = emit_token(&mut stopf, &mut full_text, dt, &p2, &mut on_chunk);
+                                                    if let Some(f) = early {
+                                                        finish = f;
+                                                        return Observation::Stopped(acc);
+                                                    }
+                                                    if !direct && !wide && mtp_fill_gaps && self.dr_warm(&hs[acc], dt, mtp_pos) {
+                                                        mtp_pos += 1;
+                                                    }
+                                                }
+                                                Observation::Sent
+                                            }
+                                        },
+                                    );
+                                let Some(commit) = commit else {
+                                    fail_decode!(EngineError::Backend("invalid verification rows or missing bonus token".into()));
+                                };
+                                chain_ema = commit.ema;
+                                let acc = commit.accepted;
+                                if from_drive {
+                                    if let Some(prior) = &mut drive_prior {
+                                        prior.verified(nd, acc);
+                                    }
+                                    let _ = drafting.drive_positions.observe(nd, acc);
+                                    if let Some(attribution) = drive_attribution {
+                                        let _ = drafting.drive_attribution.observe(attribution, nd, acc);
+                                    }
+                                }
+                                if commit.stopped {
+                                    if commit.rollback {
+                                        let restore = Instant::now();
+                                        linear_dirty |= !self.rollback_verify(commit.kept);
+                                        source.restored(restore);
+                                    }
+                                    return Ok(false);
+                                }
+                                if lookup_now {
+                                    if !from_drive && !drafter_now && !use_draft {
+                                        lk_total_accepted += acc;
+                                    }
+                                    round.feedback(
+                                        gen_tokens.len(),
+                                        acc,
+                                        nd,
+                                        from_drive,
+                                        from_drive && self.raptor.as_ref().unwrap().target.moe,
+                                        wide,
+                                        drafter_now,
+                                        use_draft,
+                                        lookup_min,
+                                        lookup_cap,
+                                    );
+                                    if wide && !from_drive && prof_mtp {
+                                        eprintln!("[mtp-profile] block accepted={acc}/{nd}");
+                                    }
+                                }
+                                #[cfg(feature = "vulkan")]
+                                if use_dflash {
+                                    if let Some(df) = self.dflash.as_mut() {
+                                        let taps = self.exec.take_layer_taps();
+                                        let feat_dim = df.target_layers().len() * self.cfg.n_embd;
+                                        // Rows of earlier steps without drafts, then the verified ones, of which the first
+                                        // `acc + 1` stay.
+                                        let rows = taps.len() / feat_dim;
+                                        if let Some(before) = rows.checked_sub(vtoks.len()).map(|n| n.min(pos)) {
+                                            let n = before + acc + 1;
+                                            let mut toks = tokens[pos - before..pos].to_vec();
+                                            toks.extend_from_slice(&vtoks[..acc + 1]);
+                                            if let Err(e) = df.inject(&taps[..n * feat_dim], &toks, pos - before, n) {
+                                                eprintln!("raptor: dflash inject failed ({e}); disabling");
+                                                use_dflash = false;
+                                            }
+                                        }
+                                        let secs = t_step.elapsed().as_secs_f64();
+                                        if dflash_now {
+                                            df.gate.drafted_step(secs, acc + 1);
+                                        } else {
+                                            df.gate.plain_step(secs, acc + 1);
+                                        }
+                                    }
+                                }
+                                if commit.rollback {
+                                    eval_len = pos + 1 + commit.kept;
+                                    let t3 = Instant::now();
+                                    if let Err(e) = self.exec.restore_recurrent_to(commit.kept) {
+                                        self.pager.release(&pages);
+                                        return Err(e);
+                                    }
+                                    ms_rej += source.restored(t3);
+                                }
+                                if wide && mtp_now && mtp_fill_gaps && acc > 0 {
+                                    if let Ok(n) = self.exec.mtp_warm(&hs[..acc], &drafts[..acc], mtp_pos) {
+                                        mtp_pos += n;
+                                    }
+                                }
+                                if commit.forced {
+                                    // Rejected draft (its position's token was already chosen), or
+                                    // all drafts accepted with a preselected bonus token.
+                                    if let Some(raw) = &raw_rows {
+                                        logits_buf.clone_from(&raw[acc]);
+                                    }
+                                    forced_tok = Some(commit.next);
+                                } else {
+                                    // Sampled, all drafts accepted: sample the last row next iteration.
+                                    logits_buf =
+                                        raw_rows.map_or_else(|| std::mem::take(&mut ls[nd]), |mut raw| std::mem::take(&mut raw[nd]));
+                                }
+                                if direct {
+                                    hidden_buf.clear();
+                                } else {
+                                    hidden_buf = std::mem::take(&mut hs[acc]);
+                                }
+                                // Include rejection, restore and MTP catch-up in the price of a pack step.
+                                if use_self {
+                                    let secs = t_step.elapsed().as_secs_f64();
+                                    if self_now {
+                                        self.self_gate.drafted_step(secs, acc + 1);
+                                        #[cfg(feature = "blood")]
+                                        if let Some(widths) = &mut vendor_widths {
+                                            widths.observe(&mut self.self_gate, nd, secs, acc + 1);
+                                        }
+                                    } else {
+                                        self.self_gate.plain_step(secs, acc + 1);
+                                    }
+                                }
+                                if from_drive {
+                                    drive_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                                } else {
+                                    drive_gate.plain_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                                }
+                                if lookup_now && !wide && !drafter_now && !use_draft {
+                                    self.lookup_gate.drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                                }
+                                next_round!();
+                            }
+                            Ok(None) => {
+                                drive_cap = 0;
+                                use_lookup = false;
+                            }
+                            Err(e) => {
+                                self.pager.release(&pages);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    if lookup_now {
+                        pre_draft = None;
+                    } else {
+                        pre_draft = drafts.first().copied();
                     }
                 }
-                if lookup_now {
-                    pre_draft = None;
-                } else {
-                    pre_draft = drafts.first().copied();
-                }
+                round.fallback = true;
+                return Ok(true);
             }
-            // Real 2-token batched speculative MTP verify when greedy + MTP drafter available
-            if mtp_now && nd > 0 {
+            if round.phase == round::PAIR {
                 let t0 = Instant::now();
                 let draft_tok = pre_draft.or_else(|| {
                     let dt = self.dr_draft(&hidden_buf, next_tok, mtp_pos)?;
@@ -1800,8 +1767,8 @@ impl NativeEngine {
                 });
                 ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
                 if let Some(dt) = draft_tok {
-                    if let Some(d) = &mut decision {
-                        if pre_draft.is_none() {
+                    if tracing_pair && pre_draft.is_none() {
+                        if let Some(d) = drafting.trace.as_mut().and_then(|trace| trace.steps.last_mut()) {
                             d.position_ms.push(t0.elapsed().as_secs_f64() * 1000.);
                         }
                     }
@@ -1811,92 +1778,55 @@ impl NativeEngine {
                         return Err(e);
                     }
                     let t2 = Instant::now();
-                    // Plain greedy: argmax on the device, no logits download / CPU sampling.
-                    if verify_greedy {
+                    // Try device argmax first. A backend that lacks that operation
+                    // can still supply logits without running a second verification.
+                    let argmax = if verify_greedy {
                         match self
                             .exec
                             .forward_verify2_argmax([next_tok, dt], pos, &pages)
                             .and_then(|rows| req.control.check().map(|()| rows))
                         {
-                            Ok(Some(([v1, v2], [h0, h1]))) => {
-                                mtp_drafted += 1;
-                                ms_v2 += source.verified(1, t2);
-                                let mut step = drafting.mtp.verified(t_step, t2, 1);
-                                if v1 == dt {
-                                    mtp_accepted += 1;
-                                    source.accepted += 1;
-                                    eval_len = pos + 2;
-                                    if self.tokenizer.is_eog(dt) {
-                                        // The verify ran the EOG but it is not kept: back to the state after next_tok.
-                                        let restore = Instant::now();
-                                        linear_dirty |= !self.rollback_verify(0);
-                                        source.restored(restore);
-                                        finish = FinishReason::Stop;
-                                        break;
-                                    }
-                                    sampler.accept(dt);
-                                    let b2 = self.tokenizer.token_bytes_ref(dt);
-                                    let p2 = detok.push(b2);
-                                    step.accept();
-                                    gen_tokens.push(dt);
-                                    source.emitted += 1;
-                                    if let Some(progress) = &mut progress {
-                                        progress.record(gen_tokens.len(), [mtp_drafted, mtp_accepted, lk_total_drafted, lk_total_accepted]);
-                                    }
-                                    tokens.push(dt);
-                                    if let Some(reason) = emit_token(&mut stopf, &mut full_text, dt, &p2, &mut on_chunk) {
-                                        finish = reason;
-                                        break;
-                                    }
-                                    forced_tok = Some(v2);
-                                    // Feed the accepted pair (hidden after next_tok, draft) to the
-                                    // drafter's KV so its context has no gap.
-                                    if mtp_fill_gaps && self.dr_warm(&h0, dt, mtp_pos) {
-                                        mtp_pos += 1;
-                                    }
-                                    hidden_buf = h1;
-                                } else {
-                                    eval_len = pos + 1;
-                                    let t3 = Instant::now();
-                                    if let Err(e) = self.exec.restore_recurrent() {
-                                        self.pager.release(&pages);
-                                        return Err(e);
-                                    }
-                                    ms_rej += source.restored(t3);
-                                    forced_tok = Some(v1);
-                                    hidden_buf = h0;
-                                }
-                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 1 + usize::from(v1 == dt));
-                                continue;
-                            }
-                            Ok(None) => {}
+                            Ok(rows) => rows,
                             Err(e) => {
                                 self.pager.release(&pages);
                                 return Err(e);
                             }
                         }
-                    }
-                    match self
-                        .exec
-                        .forward_verify2([next_tok, dt], pos, &pages)
-                        .and_then(|rows| req.control.check().map(|()| rows))
-                    {
-                        Ok(Some(([mut l0, l1], [h0, h1]))) => {
-                            mtp_drafted += 1;
-                            ms_v2 += source.verified(1, t2);
-                            let mut step = drafting.mtp.verified(t_step, t2, 1);
-                            let v1 = sampler.sample(&mut l0);
-                            if v1 == dt {
-                                // ACCEPTED! Emit draft token immediately and carry forward (l1, h1)!
+                    } else {
+                        None
+                    };
+                    let rows = if let Some((picks, hidden)) = argmax {
+                        Some((Some(picks), [Vec::new(), Vec::new()], hidden))
+                    } else {
+                        match self
+                            .exec
+                            .forward_verify2([next_tok, dt], pos, &pages)
+                            .and_then(|rows| req.control.check().map(|()| rows))
+                        {
+                            Ok(rows) => rows.map(|(logits, hidden)| (None, logits, hidden)),
+                            Err(e) => {
+                                self.pager.release(&pages);
+                                return Err(e);
+                            }
+                        }
+                    };
+                    if let Some((picks, [mut l0, l1], [h0, h1])) = rows {
+                        use round::{Observation, Operation};
+                        mtp_drafted += 1;
+                        ms_v2 += source.verified(1, t2);
+                        let mut step = drafting.mtp.verified(t_step, t2, 1);
+                        let result = round::verify(&[dt], picks.as_ref().map(|ids| ids.as_slice()), false, chain_ema, |op| match op {
+                            Operation::Draw(_) => {
+                                let chosen = sampler.sample(&mut l0);
+                                Observation::Drawn(chosen, chosen == dt)
+                            }
+                            Operation::Emit(_) => {
                                 mtp_accepted += 1;
                                 source.accepted += 1;
                                 eval_len = pos + 2;
                                 if self.tokenizer.is_eog(dt) {
-                                    let restore = Instant::now();
-                                    linear_dirty |= !self.rollback_verify(0);
-                                    source.restored(restore);
                                     finish = FinishReason::Stop;
-                                    break;
+                                    return Observation::EndOfGeneration(0);
                                 }
                                 sampler.accept(dt);
                                 let b2 = self.tokenizer.token_bytes_ref(dt);
@@ -1910,38 +1840,50 @@ impl NativeEngine {
                                 tokens.push(dt);
                                 if let Some(reason) = emit_token(&mut stopf, &mut full_text, dt, &p2, &mut on_chunk) {
                                     finish = reason;
-                                    break;
+                                    return Observation::Stopped(0);
                                 }
-                                logits_buf = l1;
-                                if mtp_fill_gaps && self.dr_warm(&h0, dt, mtp_pos) {
-                                    mtp_pos += 1;
-                                }
-                                hidden_buf = h1;
-                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 2);
-                                continue;
-                            } else {
-                                // REJECTED: restore exact post-next_tok recurrent state (zero re-forward!)
-                                eval_len = pos + 1;
-                                let t3 = Instant::now();
-                                if let Err(e) = self.exec.restore_recurrent() {
-                                    self.pager.release(&pages);
-                                    return Err(e);
-                                }
-                                ms_rej += source.restored(t3);
-                                forced_tok = Some(v1);
-                                hidden_buf = h0;
-                                drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
-                                continue;
+                                Observation::Sent
                             }
+                        });
+                        let Some(commit) = result else {
+                            fail_decode!(EngineError::Backend("invalid two-row verification".into()));
+                        };
+                        if commit.stopped {
+                            if commit.rollback {
+                                let restore = Instant::now();
+                                linear_dirty |= !self.rollback_verify(commit.kept);
+                                source.restored(restore);
+                            }
+                            return Ok(false);
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            self.pager.release(&pages);
-                            return Err(e);
+                        if commit.rollback {
+                            eval_len = pos + 1;
+                            let restore = Instant::now();
+                            if let Err(e) = self.exec.restore_recurrent() {
+                                self.pager.release(&pages);
+                                return Err(e);
+                            }
+                            ms_rej += source.restored(restore);
+                            hidden_buf = h0;
+                        } else {
+                            if mtp_fill_gaps && self.dr_warm(&h0, dt, mtp_pos) {
+                                mtp_pos += 1;
+                            }
+                            hidden_buf = h1;
                         }
+                        if commit.forced {
+                            forced_tok = Some(commit.next);
+                        } else {
+                            logits_buf = l1;
+                        }
+                        drive_gate.plain_step(t_step.elapsed().as_secs_f64(), 1 + commit.kept);
+                        next_round!();
                     }
                 }
+                round.fallback = true;
+                return Ok(true);
             }
+            debug_assert_eq!(round.phase, round::PLAIN);
 
             if let Err(e) = ensure_page(&mut self.pager, &mut pages, pos) {
                 self.pager.release(&pages);
@@ -1963,7 +1905,7 @@ impl NativeEngine {
                     if let Some(df) = self.dflash.as_mut().filter(|_| use_dflash) {
                         df.gate.plain_step(t_step.elapsed().as_secs_f64(), 1);
                     }
-                    continue;
+                    next_round!();
                 }
             }
             if let Err(e) = self.exec.forward(
@@ -2005,7 +1947,8 @@ impl NativeEngine {
                 hidden_buf.clear();
                 hidden_buf.extend_from_slice(self.exec.mtp_hidden());
             }
-        }
+            next_round!();
+        })?;
 
         if let Err(e) = req.control.check() {
             if let Some(Some(id)) = handed_over {
