@@ -104,27 +104,30 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:TAG = $env:GITHUB_REF_NAME }
           $triple = 'x86_64-pc-windows-msvc'
           $env:RAPTOR_WINDOWS_BUILD_DIR = "target/$triple/release"
-          & "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-notices.exe" target/THIRD-PARTY-LICENSES.txt $triple
+          $env:RAPTOR_WINDOWS_RELEASE_DIR = Join-Path $env:RUNNER_TEMP 'raptor-packages'
+          $notices = Join-Path $env:RUNNER_TEMP 'THIRD-PARTY-LICENSES.txt'
+          & "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-notices.exe" $notices $triple
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-package.exe" ${{ matrix.platform }} $env:RAPTOR_WINDOWS_BUILD_DIR target/THIRD-PARTY-LICENSES.txt target/windows-release
+          & "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-package.exe" ${{ matrix.platform }} $env:RAPTOR_WINDOWS_BUILD_DIR $notices $env:RAPTOR_WINDOWS_RELEASE_DIR
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python ci/smoke_windows.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Move-Item -LiteralPath target/windows-release -Destination target/packages
       - name: Verify Ubuntu and Arch packages and open a native window
         if: runner.os == 'Linux' && matrix.task == 'build'
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then export TAG="$GITHUB_REF_NAME"; fi
-          target/release/raptor-notices target/THIRD-PARTY-LICENSES.txt
-          target/release/raptor-package linux target/release target/THIRD-PARTY-LICENSES.txt target/packages
-          dpkg-deb --info target/packages/*.deb
-          dpkg-deb --field target/packages/*.deb Depends | grep -Fw 'libxkbcommon-x11-0'
-          dpkg-deb -x target/packages/*.deb target/ubuntu
-          mkdir target/arch target/empty
-          tar -xzf target/packages/*.pkg.tar.gz -C target/arch
-          grep -Fx 'pkgname = raptorllm' target/arch/.PKGINFO
-          grep -Fx 'depend = libxkbcommon-x11' target/arch/.PKGINFO
-          for folder in target/ubuntu target/arch; do
+          stage=$(mktemp -d "$RUNNER_TEMP/raptor-check.XXXXXXXX")
+          packages="$RUNNER_TEMP/raptor-packages"
+          target/release/raptor-notices "$stage/notices.txt"
+          target/release/raptor-package linux target/release "$stage/notices.txt" "$packages"
+          dpkg-deb --info "$packages"/*.deb
+          dpkg-deb --field "$packages"/*.deb Depends | grep -Fw 'libxkbcommon-x11-0'
+          dpkg-deb -x "$packages"/*.deb "$stage/ubuntu"
+          mkdir "$stage/arch" "$stage/empty"
+          tar -xzf "$packages"/*.pkg.tar.gz -C "$stage/arch"
+          grep -Fx 'pkgname = raptorllm' "$stage/arch/.PKGINFO"
+          grep -Fx 'depend = libxkbcommon-x11' "$stage/arch/.PKGINFO"
+          for folder in "$stage/ubuntu" "$stage/arch"; do
             test -s "$folder/usr/share/doc/raptorllm/blood/LICENSE"
             desktop-file-validate "$folder/usr/share/applications/raptorllm.desktop"
             for program in RaptorLLM raptor-cli raptor-server; do
@@ -132,12 +135,12 @@ jobs:
               test -x "$folder/usr/bin/$program"
             done
             "$folder/usr/bin/raptor-cli" hw
-            RAPTORLLM_STATE_DIR="$PWD/target/empty" timeout 60 xvfb-run -a "$folder/usr/bin/RaptorLLM" --models-dir "$PWD/target/empty" --smoke-report "$folder/report.json"
+            RAPTORLLM_STATE_DIR="$stage/empty" timeout 60 xvfb-run -a "$folder/usr/bin/RaptorLLM" --models-dir "$stage/empty" --smoke-report "$folder/report.json"
             grep -F '"error":""' "$folder/report.json"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: matrix.task == 'build'
         with:
           name: desktop-${{ matrix.platform }}
-          path: target/packages/*
+          path: ${{ runner.temp }}/raptor-packages/*
           if-no-files-found: error

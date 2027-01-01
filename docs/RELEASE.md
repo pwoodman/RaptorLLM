@@ -45,7 +45,7 @@ Check all three platform jobs, the Windows setup and ZIP, the Ubuntu and Arch pa
 
 ### 2.1.0 package checks
 
-The native package jobs and Render build use [Blood 0.0.27](../ci/setup_blood.py) for both the application and the packager. Compare the compiler archive digest before extracting it. The build fetches locked distribution dependencies and sets a generic CPU target. Windows stages the matching DLL from Cargo's build output. Linux links the inference library statically. Verify Blood notices in both archives. Keep [official llama.cpp](OFFICIAL-RUNTIME.md) separate from these packages.
+The native package jobs and Render build use [Blood 0.0.27](../ci/setup_blood.py) for both the application and the packager. Compare the compiler archive digest before extracting it. The build fetches locked distribution dependencies and sets a generic CPU target. Windows stages the matching DLL from Cargo's build output. Linux links the inference library statically. Verify Blood notices in both archives. Keep package output, extracted files and smoke test state in the runner temporary directory, outside the Cargo cache. Keep [official llama.cpp](OFFICIAL-RUNTIME.md) separate from these packages.
 
 Run the [catalog tests](../crates/raptor-server/src/drive/catalog.rs) with the current product version. Confirm that an older pack and one requiring exactly this version work and that a future minimum is rejected. Preserve the current Drive pack versions when changing the engine release.
 
@@ -53,7 +53,7 @@ The [Vulkan results](DECODE-EXPERIMENTS.md) cover specific opt-in settings on a 
 
 ### Render candidate build
 
-The [Render Workflow](../ci/render_build.py) builds the native Linux desktop, CLI, API and packaging tools from a supplied candidate revision. Register it with the build command `pip install -r ci/render-requirements.txt` and the start command `python ci/render_build.py`. Disable automatic deployment and start `linux_packages` with the exact Git commit expected in the registered version. The task returns package sizes, hashes, revision and build time. Release publication still uses the native Windows and Linux GitHub matrix.
+The [Render Workflow](../ci/render_build.py) builds the native Linux desktop, CLI, API and packaging tools from a supplied candidate revision. On a worker with Clang 16 or newer, LLD and llvm-ar on PATH, register it with the build command `pip install -r ci/render-requirements.txt` and the start command `python ci/render_build.py`. Disable automatic deployment and start `linux_packages` with the exact Git commit expected in the registered version. The task returns package sizes, hashes, revision and build time. Release publication still uses the native Windows and Linux GitHub matrix.
 
 For 2.1.0 copy the [Sandbox script](../ci/render_sandbox.sh) into a fresh Debian 12 Sandbox. Run `bash /tmp/render_sandbox.sh <full-commit> <tree-hash>` there with the values of `git rev-parse HEAD` and `git rev-parse 'HEAD^{tree}'` from the clean, pushed checkout. Copy `/root/raptor-native/packages` out and check both digests against `SHA256SUMS`. For a manual build use a fresh Sandbox with Clang 16 or newer, LLD and llvm-ar. On Debian 12 install `clang-19 lld-19 llvm-19` and prepend `/usr/lib/llvm-19/bin` to PATH before running the build. Use an empty model folder for Xvfb. Verify both archives against the expected source revision and compare each program across both packages.
 
