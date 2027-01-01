@@ -4920,15 +4920,17 @@ mod routed_rows {
         for n in [259usize, 1028] {
             let source: Vec<f32> = (0..4 * n).map(|i| (i % 113) as f32).collect();
             let b = device(&source);
-            let a = device(&vec![1f32; 2 * n + 8]);
+            // Recorder offsets for activations are f32 indices. Retain a guard on each side.
+            const OFFSET: usize = 16;
+            let a = device(&vec![1f32; 2 * n + 2 * OFFSET]);
             let mut cmd = c.begin();
-            cmd.add_scaled_id_tokens(&a, 16, &b, 0, &weights, n as u32, 1, 2, false, 2);
+            cmd.add_scaled_id_tokens(&a, OFFSET as u64, &b, 0, &weights, n as u32, 1, 2, false, 2);
             cmd.finish_and_wait().unwrap();
-            compare(&a, 2 * n + 8, |j| {
-                if !(4..2 * n + 4).contains(&j) {
+            compare(&a, 2 * n + 2 * OFFSET, |j| {
+                if !(OFFSET..2 * n + OFFSET).contains(&j) {
                     return 1.0;
                 }
-                let i = j - 4;
+                let i = j - OFFSET;
                 if i < n {
                     1. + source[i] * 0.25 + source[i + n] * 0.75
                 } else {
@@ -4993,11 +4995,11 @@ mod routed_rows {
         let src = device(&host);
         let x = device(&vec![-1f32; host.len() + 1]);
         let mut cmd = c.begin();
-        cmd.copy(&src, 4, &x, 8, (host.len() - 1) as u32);
+        cmd.copy(&src, 1, &x, 2, (host.len() - 1) as u32);
         cmd.finish_and_wait().unwrap();
         compare(&x, host.len() + 1, |i| if i < 2 { -1. } else { host[i - 1] });
         let mut cmd = c.begin();
-        cmd.mul_cols_act(&x, 8, Some(&gains), (host.len() - 1) as u32, 6, 0.5, true);
+        cmd.mul_cols_act(&x, 2, Some(&gains), (host.len() - 1) as u32, 6, 0.5, true);
         cmd.finish_and_wait().unwrap();
         compare(&x, host.len() + 1, |i| {
             if i < 2 {

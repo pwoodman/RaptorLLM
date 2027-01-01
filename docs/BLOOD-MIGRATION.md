@@ -92,10 +92,10 @@ Portable inference includes shared execution policy, model loading, tokenizer, K
 | GPU backends and shader source | 142 | 42,712 | 0 | 0 | 0.00% |
 | CLI, API and application logic | 64 | 28,030 | 13 | 1,407 | 5.02% |
 | Desktop and distribution | 29 | 12,157 | 5 | 834 | 6.86% |
-| Development, tests and build | 131 | 27,808 | 3 | 608 | 2.19% |
+| Development, tests and build | 131 | 27,819 | 3 | 608 | 2.19% |
 | Overall inference including GPU | 307 | 144,104 | 39 | 5,637 | 3.91% |
 | Application including desktop | 93 | 40,187 | 18 | 2,241 | 5.58% |
-| All inventoried project source | 531 | 212,099 | 60 | 8,486 | 4.00% |
+| All inventoried project source | 531 | 212,110 | 60 | 8,486 | 4.00% |
 
 File counts by language include build inputs and test sources.
 
@@ -698,7 +698,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [ci/naming_gate.sh](../ci/naming_gate.sh) | Shell | B/D | 31 |  |
 | [ci/nightly_gpu_check.sh](../ci/nightly_gpu_check.sh) | Shell | B/D | 33 |  |
 | [ci/render_build.py](../ci/render_build.py) | Python | B/D | 120 |  |
-| [ci/render_sandbox.sh](../ci/render_sandbox.sh) | Shell | B/D | 48 |  |
+| [ci/render_sandbox.sh](../ci/render_sandbox.sh) | Shell | B/D | 57 |  |
 | [ci/run_nextest.py](../ci/run_nextest.py) | Python | B/D | 32 |  |
 | [ci/setup_blood.py](../ci/setup_blood.py) | Python | B/D | 121 |  |
 | [ci/setup_glslang.ps1](../ci/setup_glslang.ps1) | PowerShell | B/D | 14 |  |
@@ -759,7 +759,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-vk/Cargo.toml](../crates/raptor-vk/Cargo.toml) | TOML | D | 15 |  |
 | [crates/raptor-vk/build.rs](../crates/raptor-vk/build.rs) | Rust | D | 757 |  |
 | [crates/raptor-vk/src/normalize_gates_tests.rs](../crates/raptor-vk/src/normalize_gates_tests.rs) | Rust | B | 137 |  |
-| [crates/raptor-vk/src/tests.rs](../crates/raptor-vk/src/tests.rs) | Rust | B | 5,014 |  |
+| [crates/raptor-vk/src/tests.rs](../crates/raptor-vk/src/tests.rs) | Rust | B | 5,016 |  |
 | [experiments/cubecl/Cargo.toml](../experiments/cubecl/Cargo.toml) | TOML | D | 12 |  |
 | [experiments/cubecl/build.rs](../experiments/cubecl/build.rs) | Rust | B/D | 7 |  |
 | [experiments/cubecl/src/main.rs](../experiments/cubecl/src/main.rs) | Rust | B/D | 132 |  |

@@ -22,7 +22,16 @@ apt-get install -y --no-install-recommends python3-venv libvulkan-dev libgl1-mes
   libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 xvfb xauth desktop-file-utils \
   unzip clang-19 llvm-19 lld-19
 export PATH="/usr/lib/llvm-19/bin:$PATH"
-python3 -m venv "$root/venv"
+# Debian 12 images can predate tarfile's safe extraction filter. Keep the
+# filter enabled and use an isolated interpreter when the host lacks it.
+if python3 -c 'from tarfile import data_filter' 2>/dev/null; then
+  python3 -m venv "$root/venv"
+else
+  python3 -m venv "$root/bootstrap"
+  "$root/bootstrap/bin/pip" --disable-pip-version-check -q install uv==0.14.0
+  "$root/bootstrap/bin/uv" venv --seed --python 3.12.16 "$root/venv"
+fi
+"$root/venv/bin/python" -c 'from tarfile import data_filter'
 "$root/venv/bin/pip" --disable-pip-version-check -q install -r ci/render-requirements.txt
 "$root/venv/bin/python" ci/render_build.py --revision "$revision" --packages "$root/packages" | tee "$root/build-metadata.log"
 deb="$root/packages/raptorllm_${version}-1_amd64.deb"
