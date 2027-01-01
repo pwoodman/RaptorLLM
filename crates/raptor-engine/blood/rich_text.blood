@@ -1,0 +1,123 @@
+namespace raptor
+
+// Borrow the original UTF-8. All cuts occur at ASCII delimiters or complete
+// scalars. Layout can resume with the next run after the fixed buffer fills.
+@repr(C) @derive(Copy)
+pub struct PaintRun {
+    pub start: u64,
+    pub end: u64,
+    pub next: u64,
+    pub rgb: u32,
+    pub style: u32,
+}
+
+priv fn plain_run(start: u64, end: u64) -> PaintRun {
+    PaintRun { start, end, next:end, rgb:0xffffff, style:0 }
+}
+
+priv fn inline_run(text: [u8], at: u64) -> PaintRun {
+    let c = text[at]
+    let n = text.len()
+    if (c == 45 || c == 42 || c == 43) && at+1 < n && text[at+1] == 32 {
+        let i = at
+        while i > 0 && (text[i-1] == 32 || text[i-1] == 9) { i -= 1 }
+        if i == 0 || text[i-1] == 10 {
+            return PaintRun {start:at,end:at+2,next:at+2,rgb:0xffffff,style:5}
+        }
+    }
+    if c == 42 || c == 95 || c == 96 {
+        let width = if c != 96 && at+1 < n && text[at+1] == c { 2u64 } else { 1u64 }
+        let begin = at+width
+        let p = begin
+        while p+width <= n && text[p] != 10 {
+            if text[p] == c && (width == 1 || text[p+1] == c) {
+                if p == begin { break }
+                let style = if c == 96 { 1u32 } else if width == 2 { 2u32 } else { 3u32 }
+                let color = if style == 1 { 0xffdc96u32 } else if style == 2 { 0xb4ece6u32 } else { 0xffffffu32 }
+                return PaintRun {start:begin,end:p,next:p+width,rgb:color,style}
+            }
+            p += 1
+        }
+    }
+    if c == 91 {
+        let p = at+1
+        while p+1 < n && text[p] != 10 && !(text[p] == 93 && text[p+1] == 40) { p += 1 }
+        if p > at+1 && p+1 < n && text[p] != 10 {
+            let close = p+2
+            while close < n && text[close] != 10 && text[close] != 41 { close += 1 }
+            if close > p+2 && close < n && text[close] == 41 {
+                return PaintRun {start:at+1,end:p,next:close+1,rgb:0x7eebdc,style:4}
+            }
+        }
+    }
+    let end = at+1
+    while end < n {
+        let b = text[end]
+        if b == 42 || b == 95 || b == 96 || b == 91 || b == 45 || b == 43 { break }
+        end += 1
+    }
+    plain_run(at,end)
+}
+
+priv fn code_letter(b: u8) -> bool {
+    b == 95 || (65 <= b && b <= 90) || (97 <= b && b <= 122) || b >= 128
+}
+
+priv fn source_run(text: [u8], at: u64, python: bool) -> PaintRun {
+    let c = text[at]
+    let n = text.len()
+    let i = at+1
+    let rgb = 0xffffffu32
+    if (c == 47 && i < n && text[i] == 47) || (python && c == 35) {
+        while i < n && text[i] != 10 { i += 1 }
+        rgb = 0x8da698
+    } else if c == 34 || c == 39 {
+        let escape = false
+        while i < n {
+            let b = text[i]
+            i += 1
+            if (b == c && !escape) || b == 10 { break }
+            escape = b == 92 && !escape
+        }
+        rgb = 0xbedc9d
+    } else if code_letter(c) {
+        while i < n && (code_letter(text[i]) || (48 <= text[i] && text[i] <= 57)) { i += 1 }
+        let word = std.text.from_utf8_slice(text[at..i]) ?? ""
+        rgb = match word {
+            "fn" | "let" | "mut" | "pub" | "struct" | "impl" | "use" | "def" | "class" |
+            "return" | "if" | "else" | "for" | "in" | "const" | "function" | "true" |
+            "false" | "null" | "self" | "async" | "await" | "match" => 0xcabaffu32,
+            _ => 0xffffffu32,
+        }
+    } else if c >= 48 && c <= 57 {
+        while i < n && (text[i] == 46 || (text[i] < 128 && code_letter(text[i])) || (48 <= text[i] && text[i] <= 57)) { i += 1 }
+        rgb = 0xffce91
+    }
+    PaintRun {start:at,end:i,next:i,rgb,style:6}
+}
+
+@export("raptor_paint_text")
+pub fn paint_text(text: [u8], offset: u64, code: bool, language: [u8], mut runs: [PaintRun]) -> u64 {
+    let lang = std.text.from_utf8_slice(language) ?? ""
+    let python = lang == "py" || lang == "python"
+    let known = python || lang == "rust" || lang == "rs" || lang == "javascript" || lang == "js" || lang == "json" || lang == "blood"
+    let i = offset
+    let used = 0u64
+    while i < text.len() && used < runs.len() {
+        let run = if !code { inline_run(text,i) } else if known { source_run(text,i,python) } else { plain_run(i,text.len()) }
+        runs[used] = run
+        used += 1
+        i = run.next
+    }
+    used
+}
+
+test "paint boundaries preserve link targets and resume after a full buffer" {
+    let text = std.bytes.of_str("- **a** [b](c)")
+    let rows = [plain_run(0,0); 2]
+    assert paint_text(text,0,false,[],mut rows) == 2
+    assert rows[0].style == 5 && rows[1].style == 2
+    let i = rows[1].next
+    assert paint_text(text,i,false,[],mut rows) == 2
+    assert rows[1].style == 4 && rows[1].next == text.len()
+}

@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn gpu_encoder_matches_cpu_encoder() {
         let _g = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         for (rel, sizes) in [
             (
                 "models/gemma-mmproj/mmproj-gemma-4-E4B-F16.gguf",

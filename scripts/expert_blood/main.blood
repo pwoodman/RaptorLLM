@@ -1,0 +1,229 @@
+namespace experts
+
+// Offline trace arithmetic only. The script validates file rows, chooses
+// layers and formats the report. No model, driver or inference dependency.
+@derive(Copy, std.Json)
+priv struct Job {
+    priv slots: u64,
+    priv pins: u64,
+    priv bank: u64,
+}
+
+@derive(std.Json)
+priv struct Request {
+    priv calibration: Vec<Vec<Vec<u64>>>,
+    priv evaluation: Vec<Vec<Vec<u64>>>,
+    priv jobs: Vec<Job>,
+    priv span: u64,
+}
+
+@derive(std.Json)
+priv struct ResultRow {
+    priv slots: u64,
+    priv pins: u64,
+    priv steps: u64,
+    priv layers: u64,
+    priv preload: u64,
+    priv misses: u64,
+    priv total_loads: u64,
+    priv second_half_misses: u64,
+    priv layer_steps_with_misses: u64,
+    priv shared_misses: u64,
+}
+
+@derive(Copy)
+priv struct InvalidTrace {}
+
+// Score boundary reuse before promoting any of this row's experts.
+priv fn priorities(layers: Vec<Vec<Vec<u64>>>, slots: u64, span: u64) -> Vec<u64> fails { InvalidTrace } {
+    if layers.is_empty() || span == 0 || span >= slots || slots > 128 { fail InvalidTrace {} }
+    let scores: Vec<u64> = []
+    let total: u64 = 0
+    for layer in layers {
+        let recent: Vec<u64> = []
+        let score: u64 = 0
+        for ids in layer {
+            for i in slots - span..std.num.min(recent.len(), slots + span) {
+                if ids.contains(recent[i]) { score += 1 }
+            }
+            let next = ids.clone()
+            for id in recent {
+                if next.len() >= slots + span { break }
+                if !ids.contains(id) { next.push(id) }
+            }
+            recent = move next
+        }
+        scores.push(score)
+        total += score
+    }
+    let avg = total.to_f64() / layers.len().to_f64()
+    for i in 0..scores.len() {
+        let weight = 100.0 * (scores[i].to_f64() + avg + 1.0) / (2.0 * avg + 1.0)
+        scores[i] = weight.round_ties_even().clamp(50.0, 150.0).to_u64()
+    }
+    scores
+}
+
+priv fn check_trace(trace: Vec<Vec<Vec<u64>>>) fails { InvalidTrace } {
+    if trace.is_empty() || trace.len() > 63 || trace[0].len() < 32 { fail InvalidTrace {} }
+    for layer in trace {
+        if layer.len() != trace[0].len() { fail InvalidTrace {} }
+        for row in layer {
+            if row.len() != 8 { fail InvalidTrace {} }
+            for i in 0..row.len() {
+                if row[i] >= 256 { fail InvalidTrace {} }
+                for j in 0..i { if row[j] == row[i] { fail InvalidTrace {} } }
+            }
+        }
+    }
+}
+
+priv fn popular(layer: Vec<Vec<u64>>, pins: u64) -> Vec<u64> fails { InvalidTrace } {
+    if pins == 0 { return [] }
+    let counts = Vec.filled(256, 0u64)
+    let ids: Vec<u64> = []
+    for row in layer {
+        for id in row {
+            if counts[id] == 0 { ids.push(id) }
+            counts[id] += 1
+        }
+    }
+    if pins > ids.len() { fail InvalidTrace {} }
+    ids.sort_by { a,b =>
+        if counts[a] == counts[b] { a.cmp(b) } else { counts[b].cmp(counts[a]) }
+    }
+    ids.slice(0, pins)
+}
+
+priv struct Bank {
+    priv owner: Vec<u64>,
+    priv stamp: Vec<u64>,
+    priv position: Vec<u64>,
+    priv protected: Vec<u64>,
+}
+
+priv fn bank(slots: u64, layers: u64) -> Bank {
+    Bank {
+        owner: Vec.filled(slots, std.u64.MAX),
+        stamp: Vec.filled(slots, 0),
+        position: Vec.filled(256 * layers, std.u64.MAX),
+        protected: Vec.filled(slots, 0),
+    }
+}
+
+// Resolve hits first. A replacement is protected for this dispatch only.
+// Equal timestamps evict the lowest slot, including on a shared clock.
+priv fn dispatch(mut cache: Bank, row: Vec<u64>, fixed: Vec<u64>, layer: u64, clock: u64) -> u64 {
+    let mark = clock * 64 + layer
+    let missing = [0u64; 8]
+    let count: u64 = 0
+    for id in row {
+        if fixed.contains(id) { continue }
+        let key = layer * 256 + id
+        let slot = cache.position[key]
+        if slot == std.u64.MAX {
+            missing[count] = key
+            count += 1
+        } else {
+            cache.protected[slot] = mark
+            cache.stamp[slot] = std.num.min(std.num.max(cache.stamp[slot], clock) + 4, clock + 16)
+        }
+    }
+    for key in missing[..count] {
+        let best = std.u64.MAX
+        for i in 0..cache.owner.len() {
+            if cache.protected[i] != mark && (best == std.u64.MAX || cache.stamp[i] < cache.stamp[best]) {
+                best = i
+            }
+        }
+        let old = cache.owner[best]
+        if old != std.u64.MAX { cache.position[old] = std.u64.MAX }
+        cache.owner[best] = key
+        cache.position[key] = best
+        cache.stamp[best] = clock
+        cache.protected[best] = mark
+    }
+    count
+}
+
+priv fn compare(train: Vec<Vec<Vec<u64>>>, test_rows: Vec<Vec<Vec<u64>>>, job: Job) -> ResultRow fails { InvalidTrace } {
+    if job.slots < 8 || job.slots > 128 || job.pins > job.slots - 8 || job.bank > train.len() { fail InvalidTrace {} }
+    let steps = test_rows[0].len()
+    let misses: u64 = 0
+    let tail: u64 = 0
+    let affected: u64 = 0
+    for i in 0..train.len() {
+        let fixed = popular(train[i], job.pins)?
+        let cache = bank(job.slots - job.pins, 1)
+        for j in 0..steps {
+            let n = dispatch(mut cache, test_rows[i][j], fixed, 0, j + 1)
+            misses += n
+            if n > 0 { affected += 1 }
+            if j >= steps / 2 { tail += n }
+        }
+    }
+    let shared: u64 = 0
+    if job.bank > 0 && job.pins == 0 {
+        let start: u64 = 0
+        while start < train.len() {
+            let size = std.num.min(job.bank, train.len() - start)
+            let cache = bank(job.slots * size, size)
+            for j in 0..steps {
+                for layer in 0..size {
+                    shared += dispatch(mut cache, test_rows[start + layer][j], [], layer, j + 1)
+                }
+            }
+            start += size
+        }
+    }
+    let loads = job.pins * train.len()
+    ResultRow { slots: job.slots, pins: job.pins, steps: steps, layers: train.len(), preload: loads,
+        misses, total_loads: loads + misses, second_half_misses: tail, layer_steps_with_misses: affected,
+        shared_misses: shared }
+}
+
+priv fn run(req: Request) -> str fails { InvalidTrace } {
+    if req.span > 0 && req.jobs.len() == 1 {
+        return std.json.encode(priorities(req.calibration, req.jobs[0].slots, req.span)?)
+    }
+    check_trace(req.calibration)?
+    check_trace(req.evaluation)?
+    if req.calibration.len() != req.evaluation.len() { fail InvalidTrace {} }
+    let rows: Vec<ResultRow> = []
+    for job in req.jobs { rows.push(compare(req.calibration, req.evaluation, job)?) }
+    std.json.encode(rows)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, InvalidTrace } {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        let req: Request = std.json.decode(input)?
+        std.sys.Stdio.write_out(run(req)?)?
+    }
+}
+
+test "replay protects a late hit before choosing victims" {
+    let cache = bank(8, 1)
+    assert dispatch(mut cache, [1,2,3,4,5,6,7,8], [], 0, 1) == 8
+    assert dispatch(mut cache, [9,1], [], 0, 2) == 1
+    assert dispatch(mut cache, [2,3,9], [], 0, 3) == 1
+}
+
+test "profile counts boundary hits before inserting the current row" {
+    let hot: Vec<Vec<u64>> = []
+    let cold: Vec<Vec<u64>> = []
+    for step in 0..64 {
+        hot.push([1])
+        cold.push([step % 4])
+    }
+    let scores = priorities([move hot, move cold], 4, 2)?
+    assert scores[0] < scores[1]
+}
+
+test "pinned preloads count even if evaluation never touches them" {
+    let train: Vec<Vec<u64>> = Vec.filled(32, [0,1,2,3,4,5,6,7])
+    let rows: Vec<Vec<u64>> = Vec.filled(32, [8,9,10,11,12,13,14,15])
+    let result = compare([move train], [move rows], Job { slots: 12, pins: 4, bank: 0 })?
+    assert result.total_loads == 12 && result.second_half_misses == 0
+    assert result.layer_steps_with_misses == 1
+}

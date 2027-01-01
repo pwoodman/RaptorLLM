@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::HashSet;
 
+#[cfg(not(feature = "blood"))]
 pub(super) type Tables = HashMap<u8, HashMap<Vec<u32>, Vec<u32>>>;
 const LENGTHS: [usize; 8] = [2, 3, 4, 5, 6, 8, 12, 16];
 const TEMPLATES: [&str; 4] = [
@@ -41,6 +42,15 @@ pub(super) fn valid_profile(id: u8) -> bool {
 }
 
 // Use only information available before generation. Never route with test labels.
+#[cfg(feature = "blood")]
+fn classify(text: &str) -> u8 {
+    unsafe extern "C" {
+        fn raptor_drive_profile(bytes: *const u8, len: usize) -> u8;
+    }
+    crate::blood::checked(unsafe { raptor_drive_profile(text.as_ptr(), text.len()) })
+}
+
+#[cfg(not(feature = "blood"))]
 fn classify(text: &str) -> u8 {
     let lower = text.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|k| lower.contains(k));
@@ -181,7 +191,69 @@ type Observation<'a> = (u8, &'a [u32], usize, &'a [u32]);
 
 // Within-family disagreement shortens its vote. Across families require
 // support for the *whole* prefix; never concatenate unrelated transitions.
+#[cfg(feature = "blood")]
 fn vote(obs: &[Observation<'_>], moe: bool, broad: bool) -> Option<Rule> {
+    #[repr(C)]
+    struct FamilyVote {
+        family: usize,
+        start: usize,
+        count: usize,
+    }
+    unsafe extern "C" {
+        fn raptor_drive_vote(
+            rows: *mut FamilyVote,
+            n: usize,
+            arena: *const u32,
+            len: usize,
+            profile: u8,
+            width: usize,
+            threshold: usize,
+            broad: bool,
+            start: &mut usize,
+            count: &mut usize,
+        ) -> usize;
+    }
+    let &(profile, key, _, _) = obs.first()?;
+    let mut arena = Vec::with_capacity(obs.len() * 5);
+    let mut rows = Vec::with_capacity(obs.len());
+    for &(_, _, family, tail) in obs {
+        rows.push(FamilyVote {
+            family,
+            start: arena.len(),
+            count: tail.len(),
+        });
+        arena.extend_from_slice(tail);
+    }
+    let (mut start, mut count) = (0, 0);
+    let rank = crate::blood::checked(unsafe {
+        raptor_drive_vote(
+            rows.as_mut_ptr(),
+            rows.len(),
+            arena.as_ptr(),
+            arena.len(),
+            profile,
+            key.len(),
+            if moe { 95 } else { 90 },
+            broad,
+            &mut start,
+            &mut count,
+        )
+    });
+    (rank != 0).then(|| Rule {
+        rank: std::cmp::Reverse(rank),
+        profile,
+        key: key.to_vec(),
+        value: arena[start..][..count].to_vec(),
+    })
+}
+
+#[cfg(not(feature = "blood"))]
+fn vote(obs: &[Observation<'_>], moe: bool, broad: bool) -> Option<Rule> {
+    vote_reference(obs, moe, broad)
+}
+
+#[cfg(any(test, not(feature = "blood")))]
+fn vote_reference(obs: &[Observation<'_>], moe: bool, broad: bool) -> Option<Rule> {
     let (profile, key, _, _) = obs[0];
     let mut votes = Vec::new();
     for family in obs.chunk_by(|a, b| a.2 == b.2) {
@@ -435,7 +507,10 @@ impl Pack {
 
 pub(crate) struct Route {
     profile: u8,
+    #[cfg(not(feature = "blood"))]
     bindings: Vec<(Vec<u32>, Vec<u32>)>,
+    #[cfg(feature = "blood")]
+    hints: drive::Hints,
 }
 
 impl Route {
@@ -514,12 +589,23 @@ impl Route {
                 }
             }
         }
-        Self { profile, bindings }
+        Self {
+            profile,
+            #[cfg(not(feature = "blood"))]
+            bindings,
+            #[cfg(feature = "blood")]
+            hints: drive::Hints {
+                profile,
+                bindings: drive::Table::new(&bindings, &[], false),
+                eog: tok.eog_ids().collect(),
+            },
+        }
     }
 }
 
 // A lightweight delimiter check for code. Ignore quoted delimiters and
 // allow unmatched closes when the opening may predate the bounded window.
+#[cfg(any(test, not(feature = "blood")))]
 #[derive(Default, Clone)]
 struct Syntax {
     closing: Vec<u8>,
@@ -527,6 +613,7 @@ struct Syntax {
     escape: bool,
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 impl Syntax {
     fn feed(&mut self, bytes: &[u8]) -> bool {
         for &b in bytes {
@@ -553,6 +640,7 @@ impl Syntax {
     }
 }
 
+#[cfg(any(test, not(feature = "blood")))]
 fn local(tokens: &[u32], cap: usize) -> Option<Vec<u32>> {
     let t = &tokens[tokens.len().saturating_sub(4096)..];
     for n in [12, 8, 5] {
@@ -587,6 +675,13 @@ impl Drafter {
     pub(crate) fn predict(&self, tokens: &[u32], route: &Route, cap: usize, tok: &Tokenizer) -> Option<Vec<u32>> {
         self.predict_attributed(tokens, route, cap, tok).map(|proposal| proposal.tokens)
     }
+    #[cfg(feature = "blood")]
+    pub(crate) fn predict_attributed(&self, tokens: &[u32], route: &Route, cap: usize, tok: &Tokenizer) -> Option<policy::Proposal> {
+        self.index
+            .predict(tokens, &route.hints, self.caps.as_ref()?, cap, tok.token_bytes_table())
+    }
+
+    #[cfg(not(feature = "blood"))]
     pub(crate) fn predict_attributed(&self, tokens: &[u32], route: &Route, cap: usize, tok: &Tokenizer) -> Option<policy::Proposal> {
         let domain = parent(route.profile);
         let cap = cap.min(self.caps?[usize::from(domain - 1)] as usize);
@@ -666,6 +761,32 @@ impl Drafter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "blood")]
+    #[test]
+    fn blood_votes_match_rust_over_family_disagreement_and_thresholds() {
+        let key = [7; 16];
+        for profile in [0, 1, 13] {
+            for n in LENGTHS {
+                for families in [1, 2, 3, 4, 5, 9, 10, 19, 20] {
+                    let mut obs: Vec<Observation<'_>> = Vec::new();
+                    for f in 0..families {
+                        obs.push((profile, &key[..n], f, &[1, 2, 3, 4, 5]));
+                        if f == 0 {
+                            obs.push((profile, &key[..n], f, &[1, 2, 4]));
+                        }
+                    }
+                    for broad in [false, true] {
+                        for moe in [false, true] {
+                            assert_eq!(vote(&obs, moe, broad), vote_reference(&obs, moe, broad));
+                        }
+                    }
+                    obs.push((profile, &key[..n], families - 1, &[9]));
+                    assert_eq!(vote(&obs, false, true), vote_reference(&obs, false, true));
+                }
+            }
+        }
+    }
+
     #[test]
     fn family_votes_and_prefix_boundaries() {
         let key = &[1, 2, 3, 4, 5][..];
@@ -676,6 +797,39 @@ mod tests {
         obs.push((1, key, 3, &[9]));
         assert!(vote(&obs, true, false).is_none());
     }
+    #[cfg(feature = "blood")]
+    #[test]
+    fn blood_local_agreement_matches_history_search() {
+        let table = drive::Table::new(&[], &[], true);
+        let hints = drive::Hints {
+            profile: 13,
+            bindings: drive::Table::new(&[], &[], false),
+            eog: Vec::new(),
+        };
+        for width in [5, 8, 12] {
+            let key: Vec<_> = (0..width).collect();
+            for repeats in [0, 1, 2, 8, 9] {
+                for gap in [0, 4050, 4096] {
+                    let mut tokens = Vec::new();
+                    for occurrence in 0..repeats {
+                        tokens.extend(&key);
+                        tokens.extend([100, 200 + occurrence, 300]);
+                    }
+                    tokens.resize(tokens.len() + gap, 60);
+                    tokens.extend(&key);
+                    for cap in 0..=5 {
+                        let result = table.predict(&tokens, &hints, &[5; 4], cap, (&[], &[]));
+                        if let Some(p) = &result {
+                            assert_eq!(p.attribution.kind, policy::RouteKind::Local);
+                            assert_eq!(p.attribution.matched_profile, 1);
+                        }
+                        assert_eq!(result.map(|p| p.tokens), local(&tokens, cap));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn profiles_and_local_consensus() {
         assert_eq!(classify("Write a PowerShell command"), 31);

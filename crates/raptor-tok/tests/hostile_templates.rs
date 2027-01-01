@@ -1,61 +1,82 @@
-//! Chat templates come from the model file: a broken one must give an error, not take the server down.
-use raptor_tok::template::{ChatMessage, JinjaTemplate};
+//! Invalid template input may fail to render. Panics, process termination,
+//! runaway evaluation and loss of subsequent valid requests are failures.
+use raptor_tok::{template::JinjaTemplate, ChatMessage};
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
 
-fn cases() -> Vec<(&'static str, String)> {
-    let deep = |a: &str, z: &str, n: usize| format!("{}1{}", a.repeat(n), z.repeat(n));
-    vec![
-        ("a huge repeat", "{{ 'a' * 100000000000 }}".into()),
-        ("a huge json indent", "{{ messages | tojson(indent=100000000000) }}".into()),
-        ("a macro calling itself", "{% macro m() %}{{ m() }}{% endmacro %}{{ m() }}".into()),
-        (
-            "a macro calling itself inside loops",
-            "{% macro m() %}{% for i in [1] %}{% if true %}{{ m() | trim }}{% endif %}{% endfor %}{% endmacro %}{{ m() }}".into(),
-        ),
-        (
-            "a loop calling itself",
-            "{% for i in [1] recursive %}{{ loop([1]) }}{% endfor %}".into(),
-        ),
-        (
-            "nested loops",
-            "{% for a in range(99999) %}{% for b in range(99999) %}{% for c in range(99999) %}x{% endfor %}{% endfor %}{% endfor %}".into(),
-        ),
-        ("nested brackets", format!("{{{{ {} }}}}", deep("[", "]", 100_000))),
-        ("nested parentheses", format!("{{{{ {} }}}}", deep("(", ")", 100_000))),
-        ("nested nots", format!("{{{{ {}1 }}}}", "not ".repeat(100_000))),
-        ("nested minus", format!("{{{{ {}1 }}}}", "-".repeat(100_000))),
-        ("a long chain", format!("{{{{ 1{} }}}}", "+1".repeat(100_000))),
-        ("a long filter chain", format!("{{{{ 'a'{} }}}}", "|trim".repeat(100_000))),
-        ("nested ifs", deep("{% if true %}", "{% endif %}", 100_000)),
-        (
-            "a value nested in itself",
-            "{% set ns = namespace(x=[]) %}{% for i in range(90000) %}{% set ns.x = [ns.x] %}{% endfor %}{{ ns.x | tojson }}".into(),
-        ),
-        (
-            "a printed nested value",
-            "{% set ns = namespace(x=[]) %}{% for i in range(90000) %}{% set ns.x = [ns.x] %}{% endfor %}{{ ns.x }}".into(),
-        ),
-        (
-            "a nested value dropped",
-            "{% set ns = namespace(x=[]) %}{% for i in range(90000) %}{% set ns.x = [ns.x] %}{% endfor %}done".into(),
-        ),
-        ("bad dates", "{{ strftime_now('%') }}{{ strftime_now('%Q%-d%é') }}".into()),
-    ]
+fn apply(source: &str) -> Result<String, String> {
+    let chat = [ChatMessage {
+        content: "healthy".to_owned(),
+        role: "user".to_owned(),
+        ..ChatMessage::default()
+    }];
+    JinjaTemplate::new(source, "BEGIN", "END")?.render(&chat, true, false)
 }
 
-fn render(t: &str) -> Result<String, String> {
-    let m = |role: &str, c: &str| ChatMessage {
-        role: role.into(),
-        content: c.into(),
-        ..Default::default()
-    };
-    JinjaTemplate::new(t, "<s>", "</s>")?.render(&[m("user", "hello")], true, false)
+fn check(source: &str) {
+    let _outcome = apply(source);
+    assert_eq!(apply("{{ messages[0].content }}").as_deref(), Ok("\u{e000}healthy\u{e001}"));
+}
+
+fn expressions() {
+    for (prefix, suffix) in [("[", "]"), ("(", ")"), ("not ", ""), ("-", ""), ("", "+2"), ("", "|trim")] {
+        let expr = format!("{}42{}", prefix.repeat(100_000), suffix.repeat(100_000));
+        check(&format!("{{{{ {expr} }}}}"));
+    }
+    let branch = "{% if 1 %}".repeat(100_000) + "x" + &"{% endif %}".repeat(100_000);
+    check(&branch);
+}
+
+fn evaluation() {
+    for source in [
+        "{{ messages[0].role * 99999999999 }}",
+        "{{ messages[0] | tojson(indent=99999999999) }}",
+        "{% macro repeat() %}{{ repeat() }}{% endmacro %}{{ repeat() }}",
+        "{% macro rows() %}{% for row in messages %}{% if row %}{{ rows() | trim }}{% endif %}{% endfor %}{% endmacro %}{{ rows() }}",
+        "{% for msg in messages recursive %}{{ loop(messages) }}{% endfor %}",
+        "{{ strftime_now('%Q') }}{{ strftime_now('%') }}",
+    ] {
+        check(source);
+    }
+    let nested = "{% for item in range(100000) %}".repeat(3) + "!" + &"{% endfor %}".repeat(3);
+    check(&nested);
+}
+
+fn containers() {
+    let setup = "{% set bag = namespace(items=messages) %}{% for k in range(90000) %}{% set bag.items = [bag.items] %}{% endfor %}";
+    for output in ["", "{{ bag.items }}", "{{ bag.items | tojson }}"] {
+        check(&format!("{setup}{output}"));
+    }
 }
 
 #[test]
 fn hostile_templates_do_not_crash() {
-    for (what, t) in cases() {
-        let at = std::time::Instant::now();
-        let _ = render(&t);
-        assert!(at.elapsed().as_secs() < 30, "{what} took {:?}", at.elapsed());
+    const MODE: &str = "RAPTOR_TEMPLATE_TEST_PHASE";
+    let phases: [(&str, fn()); 3] = [("parse", expressions), ("render", evaluation), ("drop", containers)];
+    if let Ok(selected) = std::env::var(MODE) {
+        let (_, run) = phases.into_iter().find(|(name, _)| *name == selected).expect("unknown phase");
+        return run();
+    }
+    for (phase, _) in phases {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hostile_templates_do_not_crash", "--nocapture"])
+            .env(MODE, phase)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "{phase} failed with {status}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("template {phase} exceeded the time budget");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

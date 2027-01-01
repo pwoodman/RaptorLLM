@@ -1,0 +1,64 @@
+namespace raptor
+
+// The fleet relay owns the socket and buffering. Decode complete payload
+// spans in a single pass, leaving only an incomplete framing suffix.
+@repr(C) @derive(Copy)
+pub struct ChunkReader {
+    pub phase: u64,
+    pub left: u64,
+    pub used: u64,
+    pub wrote: u64,
+}
+
+@export("raptor_fleet_chunks")
+pub fn fleet_chunks(mut reader: ChunkReader, input: [u8], mut out: [u8]) -> u32 {
+    reader.used = 0
+    reader.wrote = 0
+    if out.len() < input.len() { return 4 }
+    while reader.used < input.len() && reader.phase != 3 {
+        let start = reader.used
+        if reader.phase == 0 {
+            let end = start
+            while end + 1 < input.len() && !(input[end] == 13 && input[end+1] == 10) {
+                end += 1
+                if end-start > 4096 { return 1 }
+            }
+            if end+1 >= input.len() { return 0 }
+            let line = std.text.from_utf8_slice(input[start..end]) ?? ""
+            let size = std.bytes.of_str(line.split(";")[0].trim())
+            let at = 0u64
+            let parsed: Option<u64> = try std.bytes.parse_u64(size,16,mut at)
+            let .Some(n) = parsed else { return 2 }
+            if at != size.len() || at == 0 { return 2 }
+            reader.left = n
+            reader.phase = if n == 0 { 3u64 } else { 1u64 }
+            reader.used = end+2
+        } else if reader.phase == 1 {
+            let n = std.num.min(reader.left,input.len()-start)
+            for i in 0..n { out[reader.wrote+i] = input[start+i] }
+            reader.wrote += n
+            reader.used += n
+            reader.left -= n
+            if reader.left == 0 { reader.phase = 2 }
+        } else if reader.phase == 2 {
+            if input.len()-start < 2 { return 0 }
+            if input[start] != 13 || input[start+1] != 10 { return 3 }
+            reader.used += 2
+            reader.phase = 0
+        } else { return 4 }
+    }
+    0
+}
+
+test "split fleet records, extensions, malformed sizes and terminators" {
+    let state = ChunkReader {phase:0,left:0,used:0,wrote:0}
+    let out = [0u8; 128]
+    assert fleet_chunks(mut state,std.bytes.of_str("a;test\r\n12"),mut out) == 0
+    assert state.wrote == 2 && state.left == 8
+    assert fleet_chunks(mut state,std.bytes.of_str("34567890\r\n0\r\n"),mut out) == 0
+    assert state.phase == 3 && state.wrote == 8
+    state.phase = 0
+    assert fleet_chunks(mut state,std.bytes.of_str("2x\r\n"),mut out) == 2
+    assert fleet_chunks(mut state,std.bytes.of_str("FFFFFFFFFFFFFFFFF\r\n"),mut out) == 2
+    assert fleet_chunks(mut state,std.bytes.of_str("1\r\nxyy"),mut out) == 3
+}

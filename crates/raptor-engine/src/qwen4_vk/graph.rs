@@ -111,10 +111,48 @@ pub(super) struct Graph {
     pub copies: Vec<usize>,
 }
 
+// Short grouped prompts normally read host experts in place. Queue at most
+// two transfers before layer zero so the final host layers can stay local
+// during generation. Never add work to an existing staging schedule.
+fn stage_tail(inputs: &mut [Layer]) {
+    if !inputs.iter().any(|l| l.stage) {
+        for l in inputs.iter_mut().rev().filter(|l| l.host && l.gpu && l.tiled).take(2) {
+            l.stage = true;
+        }
+    }
+}
+
+#[test]
+fn stage_tail_preserves_existing_schedule() {
+    let mut inputs = [Layer {
+        host: true,
+        gpu: true,
+        tiled: true,
+        ..Layer::default()
+    }; 6];
+    inputs[5].host = false;
+    inputs[3].tiled = false;
+    inputs[2].gpu = false;
+    stage_tail(&mut inputs);
+    assert_eq!(inputs.map(|l| l.stage), [false, true, false, false, true, false]);
+    inputs[4].stage = false;
+    stage_tail(&mut inputs);
+    assert_eq!(inputs.map(|l| l.stage), [false, true, false, false, false, false]);
+}
+
 impl Graph {
-    pub fn prepare(&mut self, ctx: &VkContext, layers: &[GLayer], c: Chunk) -> Result<(), EngineError> {
+    // The short tail following a recurrent snapshot can exceed four tokens.
+    // It still leaves both full-layer buffers untouched.
+    pub fn overwrites_stages(&self) -> bool {
+        !self.copies.is_empty() || self.passes.iter().any(|pass| pass.stage)
+    }
+
+    pub fn prepare(&mut self, ctx: &VkContext, layers: &[GLayer], c: Chunk, retain: bool) -> Result<(), EngineError> {
         self.inputs.clear();
         self.inputs.extend(layers.iter().map(|l| Layer::inspect(l, ctx, c.rows as u32)));
+        if retain && c.async_copy && !c.multi && !c.verify && c.rows >= 32 && std::env::var_os("RAPTOR_MOE_STAGE_MIN").is_none() {
+            stage_tail(&mut self.inputs);
+        }
         self.passes.resize(layers.len(), Pass::default());
         self.copies.resize(layers.len(), 0);
         let staged = compile(&c, &self.inputs, &mut self.passes, &mut self.copies);
@@ -410,4 +448,22 @@ mod tests {
         assert_eq!(compile(&Chunk { rows: 0, ..c }, &layers, &mut out, &mut [0; 2]), usize::MAX);
         assert_eq!(out, [Pass::default(); 2]);
     }
+}
+
+#[test]
+fn snapshot_tail_keeps_experts_until_a_stage_write() {
+    let mut graph = Graph::default();
+    graph.passes.resize(
+        40,
+        Pass {
+            cached: true,
+            ..Pass::default()
+        },
+    );
+    assert!(!graph.overwrites_stages());
+    graph.passes[12].stage = true;
+    assert!(graph.overwrites_stages());
+    graph.passes[12].stage = false;
+    graph.copies.push(23);
+    assert!(graph.overwrites_stages());
 }

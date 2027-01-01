@@ -2957,7 +2957,7 @@ mod tests {
     #[test]
     #[ignore]
     fn xing_vk_vs_cpu_parity() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let p = std::path::PathBuf::from(home).join("models/Xing4.0-29B-A4B-IQ3_XXS.gguf");
         if !p.exists() {
             return;

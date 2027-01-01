@@ -1,0 +1,152 @@
+namespace distribution
+
+// Debian binary packages have exactly three ar members. binfmt reads ar
+// but does not write it. Use fixed timestamps and ownership in every header.
+priv fn member(mut out: std.bytes.Bytes, name: str, data: [u8]) -> bool {
+    if data.len() > 9_999_999_999 || name.len() > 15 { return false }
+    let header = ""
+    std.text.push_pad_end(mut header,"${name}/",16,std.text.Char(' '))
+    std.text.push_pad_end(mut header,"0",12,std.text.Char(' '))
+    std.text.push_pad_end(mut header,"0",6,std.text.Char(' '))
+    std.text.push_pad_end(mut header,"0",6,std.text.Char(' '))
+    std.text.push_pad_end(mut header,"100644",8,std.text.Char(' '))
+    std.text.push_pad_end(mut header,"${data.len()}",10,std.text.Char(' '))
+    out.push_str(header)
+    out.push_byte(96)
+    out.push_byte(10)
+    out.push_bytes(data)
+    if data.len() % 2 == 1 { out.push_byte(10) }
+    true
+}
+
+priv fn debian(control: str, data: [u8]) -> Vec<u8> {
+    let writer = tar.Writer.new()
+    let stream: Vec<u8> = []
+    let h = tar.Header.file("control",control.len())
+    h.mode = 420
+    if (try writer.write_entry(h,std.bytes.of_str(control),mut stream)) is .Err(_) { return [] }
+    if (try tar.Writer.finish(move writer,mut stream)) is .Err(_) { return [] }
+    let out = std.bytes.Bytes.new()
+    out.push_str("!<arch>\n")
+    if !member(mut out,"debian-binary",std.bytes.of_str("2.0\n")) ||
+        !member(mut out,"control.tar.gz",std.compress.gzip.compress(stream)) ||
+        !member(mut out,"data.tar.gz",data) { return [] }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// One packed input, with triples of name length, body length and Unix mode.
+// The only paths supplied by the caller come from the distribution manifest.
+// 1 is Windows ZIP, 3 is raw tar.gz, 6 is Debian and 7 is Arch Linux.
+@export("raptor_archive")
+pub fn archive(kind: u32, input: [u8], fields: [u64], version: [u8], mut output: [u8]) -> u64 {
+    if (kind != 1 && kind != 3 && kind != 6 && kind != 7) || fields.len() == 0 || fields.len() % 3 != 0 { return 0 }
+    let windows = zip.Archive.new()
+    let unix = tar.Writer.new()
+    let stream: Vec<u8> = []
+    let control = ""
+    if kind == 6 || kind == 7 {
+        if !release(version) { return 0 }
+        let size = 0u64
+        for i in 0..fields.len()/3 {
+            if fields[3*i+1] > input.len()-size { return 0 }
+            size += fields[3*i+1]
+        }
+        let metadata = plan(std.text.from_utf8_slice(version) ?? "",3,size)
+        if kind == 7 {
+            let h = tar.Header.file(".PKGINFO",metadata.info.len())
+            h.mode = 420
+            if (try unix.write_entry(h,std.bytes.of_str(metadata.info),mut stream)) is .Err(_) { return 0 }
+        } else {
+            control = metadata.control.clone()
+        }
+    }
+    let at: u64 = 0
+    for i in 0..fields.len()/3 {
+        let n = fields[i*3]
+        let size = fields[i*3+1]
+        let mode = fields[i*3+2]
+        if n == 0 || n > input.len()-at || mode > 511 { return 0 }
+        let path = std.text.from_utf8_slice(input[at..at+n]) ?? ""
+        at += n
+        if path.is_empty() || size > input.len()-at { return 0 }
+        let data = input[at..at+size]
+        if kind == 1 {
+            if (try windows.put(path,data,.Deflated)) is .Err(_) { return 0 }
+        } else {
+            let h = tar.Header.file(path,size)
+            h.mode = mode.to_u32()
+            if (try unix.write_entry(h,data,mut stream)) is .Err(_) { return 0 }
+        }
+        at += size
+    }
+    if at != input.len() { return 0 }
+    if kind != 1 {
+        if (try tar.Writer.finish(move unix,mut stream)) is .Err(_) { return 0 }
+    }
+    let bytes = if kind == 1 { windows.to_bytes() }
+        else if kind == 6 { debian(control,std.compress.gzip.compress(stream)) }
+        else { std.compress.gzip.compress(stream) }
+    if bytes.len() > output.len() { return 0 }
+    for i in 0..bytes.len() { output[i] = bytes[i] }
+    bytes.len()
+}
+
+priv extern service Staging {
+    @indirect fn write(fp: u64, state: u64, index: u64, data: [u8]) -> bool
+}
+
+// The callback only receives a manifest index. Never use an archive path
+// as a filesystem path. Check the entire directory before staging any file.
+@export("raptor_unpack")
+pub fn unpack(payload: [u8], fp: u64, state: u64) -> bool {
+    if fp == 0 || state == 0 { return false }
+    let files = plan("",1,0)
+    let limit = 512u64*1024*1024
+    let opts = zip.Options { max_entries: files.entries.len(), max_archive_bytes: limit, max_entry_bytes: limit,
+        max_inflated_bytes: limit, max_inflate_bytes: limit }
+    let .Ok(z) = (try zip.Archive.from_bytes_with(payload,opts)) else { return false }
+    let rows = z.entries()
+    if rows.len() != files.entries.len() { return false }
+    for i in 0..rows.len() {
+        // This installer accepts only the exact regular files and order of its paired writer.
+        if rows[i].path != files.entries[i].name || rows[i].uncompressed_size == 0 ||
+            rows[i].external_attrs != 0 { return false }
+    }
+    provide { std.Unsafe } {
+        provide { Staging } {
+            for i in 0..rows.len() {
+                let .Ok(data) = (try z.bytes_at(i,opts)) else { return false }
+                if !Staging.write(fp,state,i,data) { return false }
+            }
+        }
+    }
+    true
+}
+
+test "archive writer round trip and bounds" {
+    let input = std.bytes.of_str("a.txtabcdef")
+    let buf = [0u8; 4096]
+    let fields = [5u64,6,420]
+    let version = std.bytes.of_str("1.2.3")
+    let n = archive(1,input,fields,version,mut buf)
+    assert n > 0
+    let .Ok(z) = (try zip.Archive.from_bytes(buf[..n])) else { assert false
+        return }
+    assert z.entries()[0].external_attrs == 0
+    let result = z.bytes("a.txt",zip.Options.default()) ?? []
+    assert result.len() == 6 && result[5] == 102
+    let m = archive(3,input,fields,version,mut buf)
+    assert m > 0 && buf[0] == 31 && buf[1] == 139
+    assert archive(3,input,[5u64,7,420],version,mut buf) == 0
+    let size = archive(6,input,fields,version,mut buf)
+    assert size > 0
+    let .Some(deb) = binfmt.parse_ar(buf[..size]) else { assert false
+        return }
+    assert !deb.thin && deb.members.len() == 3
+    assert deb.members[0].name == "debian-binary" && deb.members[0].size == 4
+    assert deb.members[1].name == "control.tar.gz" && deb.members[2].name == "data.tar.gz"
+    assert deb.members[2].header_offset % 2 == 0
+    assert archive(6,input,fields,version,mut buf[..size-1]) == 0
+    assert archive(7,input,fields,std.bytes.of_str("bad"),mut buf) == 0
+    assert archive(6,input,[5u64,std.u64.MAX,420],version,mut buf) == 0
+}

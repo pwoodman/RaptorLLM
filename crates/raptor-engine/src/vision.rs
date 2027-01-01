@@ -678,7 +678,7 @@ mod tests {
     /// Skips when the model is absent.
     #[test]
     fn matches_llamacpp_checksums() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let p = std::path::PathBuf::from(home).join("models/qwen3-vl-2b/mmproj-Qwen3VL-2B-Instruct-F16.gguf");
         if !p.exists() {
             return;
@@ -820,7 +820,7 @@ mod tests {
     fn image_slots_match_single_path() {
         let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let dir = std::path::PathBuf::from(home).join("models/qwen3-vl-2b");
         let (model, mmproj) = (
             dir.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf"),

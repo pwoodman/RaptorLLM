@@ -1,15 +1,45 @@
 import contextlib
 import csv
 import io
+import random
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.expert_profile import priorities
 from scripts.expert_replay import compare, main, read_trace, replay, shared_misses
 
 
 class ExpertReplayTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("blood") and shutil.which("clang"), "needs the Blood toolchain")
+    def test_blood_trace_studies_match_python(self):
+        scripts = Path(__file__).resolve().parent
+        rng = random.Random(524)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe = root / ("experts.exe" if sys.platform == "win32" else "experts")
+            subprocess.run(["blood", "--frozen", "build", "-o", exe], cwd=scripts / "expert_blood", check=True)
+            train, test = root / "train.txt", root / "test.txt"
+            for path in (train, test):
+                with path.open("w", encoding="utf-8") as f:
+                    for _ in range(65):
+                        for layer in range(5):
+                            print(layer, *rng.sample(range(16 + 9 * layer), 8), file=f)
+            lines = train.read_text().splitlines()
+            for slots, span in [(8, 1), (12, 4), (32, 15), (128, 4)]:
+                self.assertEqual(priorities(lines, 5, slots, span, blood=exe), priorities(lines, 5, slots, span))
+            # Leave a partial final bank and compare the complete CSV, including
+            # pinning costs, tie breaking, blank fields and second-half counts.
+            args = [sys.executable, scripts / "expert_replay.py", train, test, "--layers", "5",
+                    "--slots", "12", "32", "--pins", "0", "2", "4", "--host-layers", "3", "1", "4"]
+            for bank in [[], ["--bank", "1"], ["--bank", "2"]]:
+                self.assertEqual(subprocess.check_output(args + bank + ["--blood", exe]),
+                                 subprocess.check_output(args + bank))
+
     def test_late_hit_protected_and_ties_use_lowest_slot(self):
         rows = [(1, 2, 3, 4, 5, 6, 7, 8), (9, 1), (2, 3, 9)]
         self.assertEqual(list(replay(rows, 8)), [8, 1, 1])

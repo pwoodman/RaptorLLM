@@ -22,6 +22,12 @@ EXPERIMENTS = {
 
 # Opt-in benchmark comparisons. Never eligible for automatic deployment.
 PERF_TRIALS = {
+    "q4-rows": {"RAPTOR_VK_Q4_ROWS": "1"},
+    "dense-local": {"RAPTOR_EMBD_VRAM": "1", "RAPTOR_VK_SPLIT": "1", "RAPTOR_VK_COOP_IQ3_LDS": "1", "RAPTOR_VK_VERIFY": "q4k"},
+    "dense-rows": {"RAPTOR_VK_Q4_ROWS": "1", "RAPTOR_VK_SPLIT": "2", "RAPTOR_VK_COOP_IQ3_LDS": "1"},
+    "staged-batch": {"RAPTOR_QWEN4_KEEP_STAGED": "1", "RAPTOR_QWEN4_DOWN_BATCH": "1", "RAPTOR_QWEN4_SPLIT": "5"},
+    "iq3-lds": {"RAPTOR_VK_COOP_IQ3_LDS": "1"},
+    "keep-staged": {"RAPTOR_QWEN4_KEEP_STAGED": "1"},
     "balance": {"RAPTOR_CACHE_BALANCE": "1"},
     "fill-overlap": {"RAPTOR_QWEN4_FILL_OVERLAP": "1"},
     "pair": {"RAPTOR_VK_PAIR": "1"},

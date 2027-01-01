@@ -26,4 +26,4 @@ Set `RAPTOR_QWEN4_TRACE` to a fresh file for a separate plain Qwen CLI run of at
 python scripts/expert_profile.py target/trace.txt --layers 40 --slots 60 --span 16
 ```
 
-Each trace line starts with a layer index followed by the routed expert IDs. The script estimates reuse near a cache eviction boundary and prints one relative score per layer. It makes no placement changes.
+Use [offline Blood replay](EXPERT-REPLAY.md#offline-blood-replay) to run the same scoring calculation with the optional Blood executable. Each trace line starts with a layer index followed by the routed expert IDs. The script estimates reuse near a cache eviction boundary and prints one relative score per layer. It makes no placement changes.

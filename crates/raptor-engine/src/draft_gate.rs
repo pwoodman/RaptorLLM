@@ -310,7 +310,7 @@ impl DepthGate {
 #[path = "blood/gates.rs"]
 mod gates;
 #[cfg(feature = "blood")]
-pub(crate) use gates::{chain_depth, safe_depth, DraftGate, VendorWidths};
+pub(crate) use gates::{chain_depth, safe_depth, DraftGate};
 
 #[cfg(test)]
 mod adaptive_tests {
@@ -526,24 +526,6 @@ mod tests {
 #[cfg(test)]
 mod time_tests {
     use super::DraftGate;
-
-    #[cfg(feature = "blood")]
-    #[test]
-    fn vendor_width_adapts_within_the_reserved_depth() {
-        let mut gate = DraftGate::default();
-        let mut widths = super::VendorWidths::default();
-        gate.vendor_turn();
-        for depth in [15, 15, 15, 7, 7, 7] {
-            assert!(gate.draft_now());
-            assert_eq!(widths.depth(15), depth);
-            let (secs, tokens) = if depth == 15 { (0.080, 5) } else { (0.045, 4) };
-            gate.drafted_step(secs, tokens);
-            widths.observe(&mut gate, depth, secs, tokens);
-        }
-        assert_eq!(widths.depth(15), 7);
-        assert_eq!(widths.depth(3), 3);
-        assert_eq!(super::VendorWidths::default().depth(15), 15);
-    }
 
     #[test]
     fn expensive_high_acceptance_pauses_then_retries() {

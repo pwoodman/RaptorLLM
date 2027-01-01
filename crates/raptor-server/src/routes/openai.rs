@@ -131,7 +131,7 @@ pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =
-    "this model takes no image or audio input: images need Qwen3-VL, Qwen4, Gemma 3 or Gemma 4 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
+    "this model takes no image or audio input: images need Qwen3-VL, Qwen4, Gemma 3 or Gemma 4 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts";
 
 pub(crate) fn def_max_tok() -> usize {
     256
@@ -212,7 +212,7 @@ pub(crate) fn preset_sampler(
     }
 }
 
-/// Request body for an upstream OpenAI-compatible server (llama-server bridge, fleet): every
+/// Request body for an upstream OpenAI-compatible server (fleet): every
 /// field raptor understands is forwarded (they used to be dropped except model / messages /
 /// max_tokens). Always non-streaming upstream; `upstream_chat_response` re-streams for clients
 /// that asked for SSE.
@@ -266,64 +266,6 @@ fn include_usage_requested(req: &ChatReq) -> bool {
         .and_then(|o| o.get("include_usage"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-}
-
-/// Relays an upstream non-streaming chat completion: as JSON (with a JSON content type; it went
-/// out as application/octet-stream before), or, when the client asked for `stream: true`, as an
-/// SSE stream with the same content (one delta chunk, the finish chunk, usage if requested,
-/// [DONE]) so streaming clients get the protocol they expect.
-pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, include_usage: bool) -> Response {
-    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-    let parsed = serde_json::from_slice::<Value>(&body).ok();
-    let (true, true, Some(v)) = (stream, status.is_success(), parsed) else {
-        return (status, [(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response();
-    };
-    let id = v
-        .get("id")
-        .cloned()
-        .unwrap_or_else(|| json!(format!("chatcmpl-{}", Uuid::new_v4())));
-    let model = v.get("model").cloned().unwrap_or(Value::Null);
-    let created = v.get("created").cloned().unwrap_or_else(|| json!(unix_now()));
-    let choice = v.pointer("/choices/0").cloned().unwrap_or(Value::Null);
-    let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
-    let mut delta = json!({ "role": "assistant" });
-    for k in ["content", "reasoning_content"] {
-        if let Some(x) = msg.get(k).filter(|x| !x.is_null()) {
-            delta[k] = x.clone();
-        }
-    }
-    if let Some(Value::Array(calls)) = msg.get("tool_calls") {
-        let calls: Vec<Value> = calls
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let mut c = c.clone();
-                c["index"] = json!(i);
-                c
-            })
-            .collect();
-        delta["tool_calls"] = json!(calls);
-    }
-    let chunk = |delta: Value, fr: Value| {
-        json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{ "index": 0, "delta": delta, "finish_reason": fr }] })
-        .to_string()
-    };
-    let mut events = vec![
-        chunk(delta, Value::Null),
-        chunk(json!({}), choice.get("finish_reason").cloned().unwrap_or(json!("stop"))),
-    ];
-    if include_usage {
-        if let Some(u) = v.get("usage") {
-            events.push(
-                json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u })
-                    .to_string(),
-            );
-        }
-    }
-    events.push("[DONE]".to_string());
-    let stream = tokio_stream::iter(events.into_iter().map(|e| Ok::<_, Infallible>(Event::default().data(e))));
-    Sse::new(stream).into_response()
 }
 
 fn thinking_settings(req: &ChatReq, default_on: bool) -> (Option<String>, bool) {
@@ -452,141 +394,10 @@ pub(crate) async fn chat_completions(
     trace.model(&entry);
 
     if st.engine_kind(&entry) != "native-vulkan" {
-        trace.bridge_params(&st, &req, &entry.id);
-        let bridge = match controlled(&control, st.ensure_bridge(&entry)).await {
-            Ok(result) => result,
-            Err(e) => return interrupted_response(&trace, e),
-        };
-        return match bridge {
-            Ok(addr) => {
-                let model_use = st.governor.lock().await.track_request(&entry.id);
-                trace.ready(None);
-                let Ok(body) = serde_json::to_vec(&upstream_chat_body_with(&req, &entry.id, req.stream)) else {
-                    return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
-                };
-                if req.stream {
-                    // Relay llama-server's own SSE as it is generated (token by token) instead of
-                    // waiting for the whole reply and replaying it.
-                    let result = match controlled(
-                        &control,
-                        raptor_federation::bridges::http_post_stream(&addr, "/v1/chat/completions", "application/json", &body, &[]),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(e) => return interrupted_response(&trace, e),
-                    };
-                    return match result {
-                        Ok(r) if (200..300).contains(&r.status) => {
-                            let (out_tx, out_rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
-                            tokio::spawn(async move {
-                                let _guard = guard;
-                                let _keep_alive = model_use;
-                                let mut incoming = r.body;
-                                let mut pending = Vec::new();
-                                loop {
-                                    let item = tokio::select! {
-                                        biased;
-                                        error = wait_for_interruption(&control) => {
-                                            let code = if matches!(error, raptor_engine::EngineError::Timeout) { "timeout" } else { "cancelled" };
-                                            trace.terminate(code);
-                                            let frame = format!("\ndata: {}\n\ndata: [DONE]\n\n", json!({"error":{"type":code,"code":code,"message":error.to_string()}}));
-                                            let _ = out_tx.send(Ok(axum::body::Bytes::from(frame))).await;
-                                            break;
-                                        }
-                                        _ = out_tx.closed() => {
-                                            trace.terminate("cancelled");
-                                            break;
-                                        }
-                                        item = incoming.recv() => item,
-                                    };
-                                    match item {
-                                        Some(Ok(bytes)) => {
-                                            pending.extend_from_slice(&bytes);
-                                            if pending.len() > 8 * 1024 * 1024 {
-                                                trace.error();
-                                                let _ = out_tx.send(Err(std::io::Error::other("upstream SSE line too large"))).await;
-                                                break;
-                                            }
-                                            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
-                                                let line: Vec<u8> = pending.drain(..=end).collect();
-                                                if let Some(data) = line.strip_prefix(b"data:") {
-                                                    trace.upstream(data.strip_suffix(b"\n").unwrap_or(data));
-                                                }
-                                                match controlled(&control, out_tx.send(Ok(axum::body::Bytes::from(line)))).await {
-                                                    Ok(Ok(())) => {}
-                                                    Ok(Err(_)) => return,
-                                                    Err(error) => {
-                                                        let code = if matches!(error, raptor_engine::EngineError::Timeout) {
-                                                            "timeout"
-                                                        } else {
-                                                            "cancelled"
-                                                        };
-                                                        trace.terminate(code);
-                                                        let frame = format!(
-                                                            "\ndata: {}\n\ndata: [DONE]\n\n",
-                                                            json!({"error":{"type":code,"code":code,"message":error.to_string()}})
-                                                        );
-                                                        let _ = out_tx.send(Ok(axum::body::Bytes::from(frame))).await;
-                                                        return;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Some(Err(error)) => {
-                                            trace.error();
-                                            let _ = out_tx.send(Err(std::io::Error::other(error))).await;
-                                            break;
-                                        }
-                                        None => {
-                                            if !pending.is_empty() {
-                                                let _ = out_tx.send(Ok(axum::body::Bytes::from(pending))).await;
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                            });
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
-                                .header(axum::http::header::CACHE_CONTROL, "no-cache")
-                                .body(axum::body::Body::from_stream(ReceiverStream::new(out_rx)))
-                                .unwrap_or_else(|e| oai_error(StatusCode::INTERNAL_SERVER_ERROR, e))
-                        }
-                        Ok(mut r) => {
-                            let mut err = Vec::new();
-                            loop {
-                                match controlled(&control, r.body.recv()).await {
-                                    Ok(Some(Ok(part))) => err.extend(part),
-                                    Ok(_) => break,
-                                    Err(e) => return interrupted_response(&trace, e),
-                                }
-                            }
-                            upstream_chat_response(r.status, err, false, false)
-                        }
-                        Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
-                    };
-                }
-                let result = match controlled(
-                    &control,
-                    raptor_federation::bridges::http_request(&addr, "POST", "/v1/chat/completions", "application/json", &body),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(e) => return interrupted_response(&trace, e),
-                };
-                match result {
-                    Ok((code, b)) => {
-                        trace.upstream(&b);
-                        upstream_chat_response(code, b, req.stream, include_usage_requested(&req))
-                    }
-                    Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
-                }
-            }
-            Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+        return oai_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Unsupported model architecture: {}", entry.arch),
+        );
     }
 
     // Request checks first: an invalid request must not load (and so swap out) a model before its 400.
@@ -1144,10 +955,7 @@ pub(crate) async fn completions(
         _ => return oai_error(StatusCode::BAD_REQUEST, "prompt must be a string or a list of strings"),
     };
     if st.engine_kind(&entry) != "native-vulkan" {
-        return oai_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "this endpoint needs the native engine; the model is served by a llama-server bridge",
-        );
+        return oai_error(StatusCode::NOT_IMPLEMENTED, "This model is unsupported by the native engine");
     }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -1336,10 +1144,7 @@ pub(crate) async fn embeddings(
     };
     trace.model(&entry);
     if st.engine_kind(&entry) != "native-vulkan" {
-        return oai_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "this endpoint needs the native engine; the model is served by a llama-server bridge",
-        );
+        return oai_error(StatusCode::NOT_IMPLEMENTED, "This model is unsupported by the native engine");
     }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);

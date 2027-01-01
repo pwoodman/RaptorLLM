@@ -1,7 +1,6 @@
 # RaptorLLM
 
-The RaptorLLM engine is a Rust inference engine and API server. See [credits](CREDITS.md)
-for its origin and license. It runs GGUF models on the GPU through **Vulkan compute** kernels — no
+The RaptorLLM engine is a Rust inference engine and API server. See the [MIT license](LICENSE). It runs GGUF models on the GPU through **Vulkan compute** kernels — no
 CUDA, ROCm or llama.cpp needed to build or run — with an optional **HIP** backend and an x86-64
 CPU fallback. It serves OpenAI- and Anthropic-compatible APIs, so tools like the OpenAI SDKs,
 Open WebUI or Claude Code can use local models directly.
@@ -58,8 +57,8 @@ See the [native Rust desktop guide](docs/DESKTOP.md) for platform support and in
 
 🖼️ image input · 🎤 audio input (Gemma 4: E2B, E4B and 12B)
 
-**[All models in detail](docs/MODELS.md)**: sizes, backends, speeds and what is untested. Fine-tunes of these models work too,
-and other architectures can be served through a managed `llama-server` bridge.
+**[All models in detail](docs/MODELS.md)**: sizes, backends, speeds and what is untested. Fine-tunes of these models work too.
+The catalog reports unsupported local architectures.
 
 ## Performance
 

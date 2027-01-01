@@ -1,4 +1,6 @@
 //! Native transformer engine: llama/qwen2/qwen3/gemma3 dense and Qwen3-MoE GGUF models on Vulkan or CPU.
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("RaptorLLM requires an x86-64 target");
 pub mod arch;
 pub mod audio;
 #[cfg(feature = "blood")]
@@ -27,8 +29,6 @@ pub mod hip_exec;
 pub mod inkling_exec;
 #[cfg(feature = "hip")]
 pub mod inkling_hip;
-#[cfg(all(feature = "blood", feature = "vulkan"))]
-mod llama;
 mod lookup;
 pub mod mtp;
 pub mod nemochonk_exec;
@@ -54,6 +54,9 @@ pub mod stream;
 #[cfg(feature = "vulkan")]
 mod submit_pace;
 pub mod swa_pool;
+#[cfg(test)]
+#[path = "../../../ci/model_fixtures.rs"]
+mod test_fixtures;
 pub mod vision;
 pub mod vision_gemma;
 #[cfg(feature = "vulkan")]

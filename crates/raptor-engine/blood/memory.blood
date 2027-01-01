@@ -1,0 +1,190 @@
+namespace raptor
+
+// Dense placement. Keep physical and logical counts distinct for tied layers.
+@export("raptor_dense_resident")
+pub fn dense_resident(layers: [u64], logical: u64, fixed: u64, free: u64, reserve: u64) -> u64 {
+    let left = free.saturating_sub(fixed).saturating_sub(reserve)
+    for i in 0..layers.len() {
+        if layers[i] > left { return i }
+        left -= layers[i]
+    }
+    logical
+}
+
+// Split only whole quantization blocks. The GPU may read some of the
+// nonresident blocks across PCIe while the CPU computes the others.
+@export("raptor_dense_split")
+pub fn dense_split(layers: [u64], ffn: [u64], fixed: u64, free: u64, reserve: u64, neurons: u64,
+    cpu_rate: f64, bus_rate: f64, force: bool, mut pcie: u64) -> u64 {
+    let step: u64 = 256
+    pcie = 0
+    if layers.len() != ffn.len() || ffn.len() == 0 || neurons < step { return 0 }
+    let total = fixed.saturating_add(reserve)
+    let weights: u64 = 0
+    for i in 0..ffn.len() {
+        if ffn[i] == 0 { return 0 }
+        total = total.saturating_add(layers[i])
+        weights = weights.saturating_add(ffn[i])
+    }
+    let over = total.saturating_sub(free)
+    if over == 0 || over >= weights || weights > std.u64.MAX / step || over > std.u64.MAX / neurons { return 0 }
+    let steps = neurons / step
+    let host = (over * neurons - 1) / (weights * step) + 1
+    if host >= steps { return 0 }
+    let bytes = (weights * step).to_f64() / (ffn.len().to_f64() * neurons.to_f64())
+    let cpu = bytes / cpu_rate
+    let bus = bytes / bus_rate
+    let own = (steps - host).to_f64() * bytes / 350000000000.0
+    let raw = (host.to_f64() * cpu - own) / (cpu + bus)
+    let lower = if host > 1 { 1u64 } else { 0u64 }
+    let share = if raw > 0.0 { raw.round().clamp(lower.to_f64(), (host - 1).to_f64()).to_u64() } else { lower }
+    let split = ((host - share).to_f64() * cpu).max(own + share.to_f64() * bus) + 0.00015
+    if !force && !(split < 0.9 * (own + host.to_f64() * bus)) { return 0 }
+    pcie = share * step
+    host * step
+}
+
+// Pages in one sliding-window ring, including the current prefill chunk
+// and two guard pages. Compare the full pool to the no-ring alternative.
+@export("raptor_swa_plan")
+pub fn swa_plan(window: u64, context: u64, leases: u64, chunk: u64, large: bool, width: u64) -> u64 {
+    if width == 0 || window == 0 || leases == 0 { return 0 }
+    let pages = window.saturating_add(chunk).saturating_add(width - 1) / width + 2
+    let full = context.saturating_add(width - 1) / width + 16
+    let cost = pages.saturating_mul(leases).saturating_mul(if large { 1 } else { 2 })
+    if cost < full { pages } else { 0 }
+}
+
+@export("raptor_swa_fit")
+pub fn swa_fit(leases: u64, minimum: u64, bytes: u64, room: u64) -> u64 {
+    if bytes == 0 { return leases }
+    std.num.min(leases, std.num.max(minimum, room / bytes))
+}
+
+@export("raptor_swa_table")
+pub fn swa_table(lease: u64, pages: u64, mut table: [u32]) {
+    let base = lease * pages
+    for i in 0..table.len() { table[i] = (base + i % pages).to_u32() }
+}
+
+priv fn window_present(window: u64, pages: u64, width: u64, written: u64, resume: u64) -> bool {
+    if resume == 0 || resume > written || width == 0 { return false }
+    let first = resume.saturating_sub(window) / width
+    let last = (written - 1) / width
+    last < pages || first > last - pages
+}
+
+@export("raptor_swa_holds")
+pub fn swa_holds(window: u64, pages: u64, width: u64, written: u64, resume: u64) -> bool {
+    window_present(window, pages, width, written, resume)
+}
+
+// The last prompt token still needs evaluation. Rejected speculative
+// rows count as writes even though they are absent from the retained IDs.
+@export("raptor_swa_resume")
+pub fn swa_resume(window: u64, pages: u64, width: u64, written: u64,
+    retained: [u32], prompt: [u32], matched: u64, best: u64) -> u64 {
+    if width == 0 || matched == 0 || prompt.len() <= 1 { return 0 }
+    let limit = std.num.min(prompt.len() - 1, matched.saturating_mul(width))
+    if limit <= best || retained.len() <= best { return 0 }
+    let next = token_prefix(retained, prompt[..limit]) / width * width
+    if next > best && window_present(window, pages, width, written, next) { next } else { 0 }
+}
+
+test "SWA pages wrap within each lease and stale speculative rows block reuse" {
+    let table = [0u32; 7]
+    swa_table(2, 3, mut table)
+    assert table == [6,7,8,6,7,8,6]
+    assert swa_resume(4,3,2,6,[1,2,3,4,5],[1,2,3,4,5],3,0) == 4
+    assert swa_resume(4,3,2,7,[1,2,3,4,5],[1,2,3,4,5],3,0) == 0
+    assert swa_resume(4,3,2,6,[1,2,3,4,5],[1,2,3,4,5],3,4) == 0
+    assert swa_plan(128, 16384, std.u64.MAX, 512, false, 16) == 0
+}
+
+test "dense split leaves whole layers alone when they already fit" {
+    let bus: u64 = 9
+    assert dense_resident([10,20,30], 3, 1, 35, 4) == 2
+    assert dense_split([10,20,30], [5,10,15], 1, 65, 4, 1024, 3.0, 4.0, true, mut bus) == 0
+    assert bus == 0
+}
+
+@repr(C) @derive(Copy)
+pub struct KvLayer {
+    pub heads: u64,
+    pub dimension: u64,
+    pub sliding: u64,
+}
+
+// Pair size zero denotes two half-precision values. Quantized blocks
+// are padded separately for every head, including the last partial block.
+@export("raptor_kv_geometry")
+pub fn kv_geometry(layers: [KvLayer], width: u64, pair_words: u64, mut sliding: u64) -> u64 {
+    let global: u64 = 0
+    sliding = 0
+    for layer in layers {
+        let words = if pair_words == 0 { layer.dimension } else { ((layer.dimension + 31) / 32) * pair_words }
+        let bytes = width * layer.heads * words * 4
+        if layer.sliding != 0 { sliding += bytes } else { global += bytes }
+    }
+    global
+}
+
+// Sizes arrive in eviction order. Count only whole layers and keep as
+// many resident as possible after the model-specific reservation.
+@export("raptor_expert_overflow")
+pub fn expert_overflow(layers: [u64], total: u64, budget: u64, maximum: u64) -> u64 {
+    let needed = total.saturating_sub(budget)
+    if needed == 0 { return 0 }
+    for i in 0..std.num.min(layers.len(), maximum) {
+        needed = needed.saturating_sub(layers[i])
+        if needed == 0 { return i + 1 }
+    }
+    maximum
+}
+
+test "KV geometry rounds per head and separates sliding layers" {
+    let layers = [KvLayer { heads: 3, dimension: 33, sliding: 0 }, KvLayer { heads: 2, dimension: 32, sliding: 1 }]
+    let sliding: u64 = 0
+    assert kv_geometry(layers, 16, 10, mut sliding) == 3840
+    assert sliding == 1280
+    assert kv_geometry(layers, 16, 0, mut sliding) == 6336
+    assert sliding == 4096
+}
+
+test "expert overflow stops exactly at the budget" {
+    assert expert_overflow([7,3,9], 30, 30, 3) == 0
+    assert expert_overflow([7,3,9], 30, 20, 3) == 2
+    assert expert_overflow([7,3,9], 30, 19, 3) == 3
+    assert expert_overflow([7,3,9], 30, 1, 2) == 2
+}
+
+// The official decoder maps selected tables and reads only the requested
+// rows. Budget the remaining weights in file order, moving whole expert
+// groups to the CPU. A result past the last layer means no placement fits.
+@export("raptor_stock_placement")
+pub fn stock_placement(sizes: [u64], total: u64, lazy: u64, free: u64,
+                       kv: u64, scratch: u64, mut resident: u64) -> u64 {
+    resident = total.saturating_sub(lazy)
+    if lazy > total || scratch > free || kv > free - scratch { return sizes.len() + 1 }
+    let budget = free - scratch - kv
+    // Windows can report a process budget that other desktop apps are
+    // already using. Only make extra room when experts must spill anyway.
+    let margin = if resident > budget { std.num.min(budget / 4, 3221225472) } else { 0 }
+    let count = expert_overflow(sizes,resident,budget - margin,sizes.len())
+    for i in 0..count { resident = resident.saturating_sub(sizes[i]) }
+    if resident > budget { sizes.len() + 1 } else { count }
+}
+
+test "official runtime accounts for mapped rows and reserves both compute and KV" {
+    let resident: u64 = 0
+    assert stock_placement([4,3,2],30,11,22,1,2,mut resident) == 0
+    assert resident == 19
+    assert stock_placement([4,3,2],30,11,17,1,2,mut resident) == 3
+    assert resident == 10
+    assert stock_placement([4,3,2],30,11,20,1,2,mut resident) == 2
+    assert resident == 12
+    assert stock_placement([4,3,2],30,11,13,1,2,mut resident) == 3
+    assert resident == 10
+    assert stock_placement([4,3,2],30,11,12,1,2,mut resident) == 4
+    assert stock_placement([4,3,2],30,11,1,1,2,mut resident) == 4
+}

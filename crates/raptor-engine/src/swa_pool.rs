@@ -12,6 +12,26 @@ use crate::config::{LayerKind, ModelConfig};
 use raptor_kv::PAGE_TOKENS;
 use std::collections::VecDeque;
 
+#[cfg(feature = "blood")]
+unsafe extern "C" {
+    fn raptor_swa_plan(window: usize, context: usize, leases: usize, chunk: usize, large: bool, width: usize) -> usize;
+    fn raptor_swa_fit(leases: usize, minimum: usize, bytes: u64, room: u64) -> usize;
+    fn raptor_swa_table(lease: usize, pages: usize, table: *mut u32, n: usize);
+    fn raptor_swa_holds(window: usize, pages: usize, width: usize, written: usize, resume: usize) -> bool;
+    fn raptor_swa_resume(
+        window: usize,
+        pages: usize,
+        width: usize,
+        written: usize,
+        retained: *const u32,
+        len: usize,
+        prompt: *const u32,
+        n: usize,
+        matched: usize,
+        best: usize,
+    ) -> usize;
+}
+
 /// Largest prefill chunk the ring must absorb (a chunk writes its keys before attending).
 pub const SWA_CHUNK: usize = 512;
 /// The same for Vulkan MoE models with a window of at most `SMALL_WINDOW` tokens, whose prefill gains from larger batches
@@ -73,25 +93,40 @@ impl SwaPlan {
         let n_leases = leases_from_env().unwrap_or(usual).max(MIN_LEASES);
         let large = moe_batches && cfg.moe.is_some() && window <= SMALL_WINDOW;
         let chunk = if large { SWA_CHUNK_MOE } else { SWA_CHUNK };
-        let plan = Self {
+        #[cfg(feature = "blood")]
+        let ring_pages = crate::blood::checked(unsafe { raptor_swa_plan(window, max_ctx, n_leases, chunk, large, PAGE_TOKENS) });
+        #[cfg(not(feature = "blood"))]
+        let ring_pages = {
+            // Large prefill rings pay off as soon as they beat a full context.
+            let pages = (window + chunk).div_ceil(PAGE_TOKENS) + 2;
+            let full = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+            if pages.saturating_mul(n_leases).saturating_mul(if large { 1 } else { 2 }) >= full {
+                return None;
+            }
+            pages
+        };
+        (ring_pages > 0).then_some(Self {
             window,
             chunk,
-            ring_pages: (window + chunk).div_ceil(PAGE_TOKENS) + 2,
+            ring_pages,
             n_leases,
             layer_swa,
-        };
-        // Only worth it when the ring pool is clearly smaller than the pages a full context needs. The larger rings pay
-        // off as soon as they are smaller at all: without a ring the whole context is kept, which allows any batch too.
-        let full = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-        (plan.pool_pages() * if large { 1 } else { 2 } < full).then_some(plan)
+        })
     }
 
     /// Drops leases, down to `MIN_LEASES`, until the pool (`lease_bytes` each) fits in `room`: spare leases must not
     /// cost context or push weights to host memory. An explicit `RAPTOR_SWA_LEASES` is kept.
     pub fn fit_leases(&mut self, lease_bytes: u64, room: u64) {
         if leases_from_env().is_none() {
-            let fit = room.checked_div(lease_bytes).map_or(self.n_leases, |n| n as usize);
-            self.n_leases = self.n_leases.min(fit.max(MIN_LEASES));
+            #[cfg(feature = "blood")]
+            {
+                self.n_leases = crate::blood::checked(unsafe { raptor_swa_fit(self.n_leases, MIN_LEASES, lease_bytes, room) });
+            }
+            #[cfg(not(feature = "blood"))]
+            {
+                let fit = room.checked_div(lease_bytes).map_or(self.n_leases, |n| n as usize);
+                self.n_leases = self.n_leases.min(fit.max(MIN_LEASES));
+            }
         }
     }
 
@@ -113,6 +148,13 @@ impl SwaPlan {
     /// Fills `out` with the SWA page table of `n` logical pages for `lease`.
     pub fn fill_table(&self, lease: usize, n: usize, out: &mut Vec<u32>) {
         out.clear();
+        #[cfg(feature = "blood")]
+        {
+            out.resize(n, 0);
+            unsafe { raptor_swa_table(lease, self.ring_pages, out.as_mut_ptr(), n) };
+            crate::blood::check_trap();
+        }
+        #[cfg(not(feature = "blood"))]
         out.extend((0..n).map(|p| self.page(lease, p)));
     }
 }
@@ -178,21 +220,41 @@ impl SwaLeases {
     /// `adopt`, also returning the tokens the ring holds, so a caller that fails before writing to it can `retain` it
     /// again unchanged.
     pub fn adopt_keeping(&mut self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize) -> Option<(usize, usize, Vec<u32>)> {
-        let limit = tokens.len().saturating_sub(1);
-        let mut best: Option<(usize, usize)> = None; // (index, resume)
+        let mut best = 0;
+        let mut index = None;
         for (i, r) in self.retained.iter().enumerate() {
-            let lcp = r.tokens.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-            let k = (lcp / PAGE_TOKENS).min(matched_pages) * PAGE_TOKENS;
-            if k == 0 || !ring_holds_window(plan, self.written[r.lease], k) {
-                continue;
-            }
-            if best.is_none_or(|(_, bk)| k > bk) {
-                best = Some((i, k));
+            #[cfg(feature = "blood")]
+            let resume = crate::blood::checked(unsafe {
+                raptor_swa_resume(
+                    plan.window,
+                    plan.ring_pages,
+                    PAGE_TOKENS,
+                    self.written[r.lease],
+                    r.tokens.as_ptr(),
+                    r.tokens.len(),
+                    tokens.as_ptr(),
+                    tokens.len(),
+                    matched_pages,
+                    best,
+                )
+            });
+            #[cfg(not(feature = "blood"))]
+            let resume = {
+                let limit = tokens.len().saturating_sub(1);
+                let lcp = r.tokens.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
+                let k = (lcp / PAGE_TOKENS).min(matched_pages) * PAGE_TOKENS;
+                if k <= best || !ring_holds_window(plan, self.written[r.lease], k) {
+                    continue;
+                }
+                k
+            };
+            if resume != 0 {
+                best = resume;
+                index = Some(i);
             }
         }
-        let (i, k) = best?;
-        let r = self.retained.remove(i)?;
-        Some((r.lease, k, r.tokens))
+        let r = self.retained.remove(index?)?;
+        Some((r.lease, best, r.tokens))
     }
 
     pub fn n_retained(&self) -> usize {
@@ -204,12 +266,19 @@ impl SwaLeases {
 /// (`k <= end`): logical pages `(k - window) / 16 ..= (k - 1) / 16` must not have been overwritten, i.e. lie in
 /// the last `ring_pages` pages written.
 pub fn ring_holds_window(plan: &SwaPlan, end: usize, k: usize) -> bool {
-    if k == 0 || k > end {
-        return false;
+    #[cfg(feature = "blood")]
+    {
+        crate::blood::checked(unsafe { raptor_swa_holds(plan.window, plan.ring_pages, PAGE_TOKENS, end, k) })
     }
-    let first_needed = k.saturating_sub(plan.window) / PAGE_TOKENS;
-    let last_written = (end - 1) / PAGE_TOKENS;
-    last_written < plan.ring_pages || first_needed + plan.ring_pages > last_written
+    #[cfg(not(feature = "blood"))]
+    {
+        if k == 0 || k > end {
+            return false;
+        }
+        let first_needed = k.saturating_sub(plan.window) / PAGE_TOKENS;
+        let last_written = (end - 1) / PAGE_TOKENS;
+        last_written < plan.ring_pages || first_needed + plan.ring_pages > last_written
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +315,11 @@ mod tests {
     #[test]
     fn ring_table_wraps() {
         let p = plan();
+        let mut actual = vec![99; 256];
+        for n in [0, 1, p.ring_pages - 1, p.ring_pages, 3 * p.ring_pages + 1, 9] {
+            p.fill_table(2, n, &mut actual);
+            assert_eq!(actual, (0..n).map(|i| p.page(2, i)).collect::<Vec<_>>());
+        }
         assert_eq!(p.page(1, 0), p.ring_pages as u32);
         assert_eq!(p.page(1, p.ring_pages), p.ring_pages as u32);
         assert_eq!(p.page(0, p.ring_pages + 3), 3);

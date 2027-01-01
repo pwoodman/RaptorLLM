@@ -224,8 +224,9 @@ mod tests {
     }
 
     #[test]
-    fn v1_catalog_pack_obeys_2_0_engine_boundaries() {
-        assert_eq!(raptor_engine::release_version(), "2.0.0");
+    fn v1_catalog_pack_obeys_current_engine_boundaries() {
+        let current = raptor_engine::release_version();
+        let [major, minor, patch] = version(current).unwrap();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../drive");
         let mut catalog: serde_json::Value = serde_json::from_slice(&fs::read(path.join("catalog.json")).unwrap()).unwrap();
         let entry = catalog["packs"]
@@ -242,7 +243,7 @@ mod tests {
             entry["version"].as_str().unwrap()
         )))
         .unwrap();
-        for minimum in ["1.1.0", "2.0.0"] {
+        for minimum in ["1.1.0", "2.0.0", current] {
             let mut offer = entry.clone();
             offer["min_engine"] = minimum.into();
             catalog["packs"] = serde_json::json!([offer]);
@@ -251,7 +252,7 @@ mod tests {
             verify(&pack, &offers[0], &target).unwrap();
         }
         let mut offer = entry.clone();
-        offer["min_engine"] = "2.0.1".into();
+        offer["min_engine"] = format!("{major}.{minor}.{}", patch + 1).into();
         catalog["packs"] = serde_json::json!([offer]);
         assert!(compatible(&serde_json::to_vec(&catalog).unwrap(), &target).unwrap().is_empty());
         let mut offer = entry;

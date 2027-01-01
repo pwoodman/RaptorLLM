@@ -1,0 +1,66 @@
+namespace raptor
+
+// The header reader reports placement after projector allocation. Disk and
+// host capacities use the maximum u64 when the OS cannot report a limit.
+@export("raptor_starter_fit")
+pub fn starter_fit(verdict: u8, requested: u64, context: u64, shared: bool, moe_layers: u64,
+                   bytes: u64, model: u64, working: u64, vram: u64, host: u64, disk: u64) -> bool {
+    let gib: u64 = 1073741824
+    if bytes.saturating_add(gib) > disk { return false }
+    if verdict == 4 { return bytes <= 3200000000 && bytes.saturating_mul(2) <= host }
+    if context < std.num.min(requested,8192) { return false }
+    match verdict {
+        1 => !shared || ((moe_layers > 0 || model <= 5500000000) && bytes.saturating_add(gib) <= host),
+        2 => true,
+        3 => working.saturating_add(4 * gib) <= host.saturating_add(if shared { 0 } else { vram }),
+        _ => false,
+    }
+}
+
+// The first eligible model is the best. Choose alternatives in catalogue
+// order. A missing pick is represented by the length of the remaining list.
+@export("raptor_starter_picks")
+pub fn starter_picks(best: u64, vision: bool, sizes: [u64], images: [u8], mut middle: u64) -> u64 {
+    let n = sizes.len()
+    middle = n
+    if images.len() != n { return n }
+    let light = n
+    let smallest: u64 = 0
+    for i in 0..n {
+        if sizes[i] <= 3200000000 && sizes[i] * 3 <= best.saturating_mul(2) {
+            light = i
+            smallest = sizes[i]
+            break
+        }
+    }
+    for i in 0..n {
+        if images[i] == 0 { continue }
+        if !vision && middle == n { middle = i }
+        if sizes[i].saturating_mul(5) <= best.saturating_mul(3) && sizes[i].saturating_mul(3) >= smallest * 4 {
+            middle = i
+            break
+        }
+    }
+    light
+}
+
+test "starter picks respect disk, host, shared memory and context limits" {
+    let gib: u64 = 1073741824
+    assert starter_fit(1,4096,4096,true,0,gib,gib,gib,0,2*gib,2*gib)
+    assert !starter_fit(1,4096,4096,true,0,gib,gib,gib,0,2*gib,2*gib-1)
+    assert !starter_fit(1,16384,8191,false,0,gib,gib,gib,0,2*gib,2*gib)
+    assert !starter_fit(1,8192,8192,true,0,6*gib,6*gib,gib,0,9*gib,8*gib)
+    assert starter_fit(3,8192,8192,false,1,6*gib,6*gib,5*gib,2*gib,7*gib,8*gib)
+    assert !starter_fit(3,8192,8192,true,1,6*gib,6*gib,5*gib,2*gib,7*gib,8*gib)
+    assert !starter_fit(4,8192,8192,false,0,gib,gib,gib,0,2*gib-1,2*gib)
+}
+
+test "starter alternatives prefer a distinct middle model and retain a vision fallback" {
+    let middle: u64 = 0
+    assert starter_picks(100,false,[80,50,20],[1,1,0],mut middle) == 1
+    assert middle == 0
+    assert starter_picks(100,true,[50,20],[1,0],mut middle) == 0
+    assert middle == 2
+    assert starter_picks(100,true,[20,50],[0,1],mut middle) == 0
+    assert middle == 1
+}

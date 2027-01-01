@@ -446,6 +446,24 @@ impl DFlashDrafter {
         self.min_likely = 0.25;
     }
 
+    /// Apply a per-load limit before reserving verification state. The selector
+    /// can stop earlier, but the target still validates every proposal.
+    pub(crate) fn configure_dense_proposals(&mut self) {
+        if self.selector.is_none() {
+            return;
+        }
+        let width = std::env::var("RAPTOR_DFLASH_MAX_PROPOSALS").ok();
+        let cutoff = std::env::var("RAPTOR_DFLASH_MIN_LIKELY").ok();
+        if width.is_none() && cutoff.is_none() {
+            return;
+        }
+        (self.draft_cap, self.min_likely) = proposal_limits(self.block_size, width.as_deref(), cutoff.as_deref());
+        eprintln!(
+            "raptor: DFlash2 proposal limit {}, minimum likelihood {}",
+            self.draft_cap, self.min_likely
+        );
+    }
+
     pub fn reset(&mut self) {
         self.ctx_pos = 0;
         self.ctx_len = 0;
@@ -1138,8 +1156,36 @@ pub(crate) fn find_dflash_sibling(model_path: &Path) -> Option<std::path::PathBu
         .min_by_key(|p| (std::fs::metadata(p).map_or(u64::MAX, |m| m.len()), p.clone()))
 }
 
+fn proposal_limits(block: usize, width: Option<&str>, cutoff: Option<&str>) -> (usize, f32) {
+    let available = block.saturating_sub(1);
+    let cap = width
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(available)
+        .min(available);
+    let likely = cutoff
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|p| (0.0..=1.0).contains(p))
+        .unwrap_or(0.0);
+    (cap, likely)
+}
+
 #[cfg(test)]
 mod name_tests {
+    #[test]
+    fn proposal_limits_preserve_the_anchor_and_validate_confidence() {
+        use super::proposal_limits;
+        for value in [None, Some("0"), Some("-1"), Some("x"), Some("999")] {
+            assert_eq!(proposal_limits(16, value, None), (15, 0.0));
+        }
+        for value in ["NaN", "-0.1", "1.1", "inf", "bad"] {
+            assert_eq!(proposal_limits(16, Some("3"), Some(value)), (3, 0.0));
+        }
+        assert_eq!(proposal_limits(16, Some("7"), Some("0.1")), (7, 0.1));
+        assert_eq!(proposal_limits(4, Some("7"), Some("1")), (3, 1.0));
+        assert_eq!(proposal_limits(1, Some("1"), None), (0, 0.0));
+    }
+
     use super::{drafter_fits, window_left};
 
     #[test]

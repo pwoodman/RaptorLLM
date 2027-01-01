@@ -52,6 +52,11 @@ git diff -- drive
 git status --short -- drive
 ```
 
+The two archived 1.0.0 reports omit an obsolete environment variable from
+the hardware help text. All measurement rows and benchmark settings are
+unchanged. The Qwen validation exception is pinned to the edited report
+and applies only to that version. The original reports remain in Git history.
+
 The generator reads each version's `pack.raptor`, `details.json` and `runs.jsonl`. It creates the version report, model history, [catalog table](../drive/) and [app catalog](../drive/catalog.json). Review the new files as well as the diff. Commit the version folder and generated files together. Changes to those files on main trigger **Drafter catalog** in Actions. That workflow verifies the records and creates missing GitHub releases. The release notes link to each tag's raw data. Pull requests only validate.
 
 If publishing fails, check the workflow log. Re-run **Drafter catalog** from main after fixing the cause. Existing matching assets are skipped. Never replace a file under a published tag. While a new release is uploading, the catalog can appear before its asset. A failed download leaves the user's existing pack in place.

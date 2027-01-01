@@ -20,6 +20,56 @@ fn output(program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?)
 }
 
+// Some published crates omit their repository's licence. Select only the
+// reviewed releases. Sources and revisions are in notices/SOURCES.md.
+fn repository_notice(name: &str, version: &str) -> Option<&'static str> {
+    Some(match (name, version) {
+        ("clipboard-win", "5.5.1") => include_str!("../../notices/clipboard-win-LICENSE"),
+        ("delegate", "0.13.5") => include_str!("../../notices/delegate-LICENSE-MIT"),
+        ("ecolor" | "eframe" | "egui" | "egui-winit" | "egui_glow" | "emath" | "epaint" | "epaint_default_fonts", "0.32.3") => {
+            include_str!("../../notices/ecolor-LICENSE-MIT")
+        }
+        ("opus-decoder", "0.1.1") => include_str!("../../notices/opus-decoder-LICENSE-MIT"),
+        ("profiling", "1.0.18") => include_str!("../../notices/profiling-LICENSE-MIT"),
+        ("winapi-x86_64-pc-windows-gnu", "0.4.0") => include_str!("../../notices/winapi-LICENSE-MIT"),
+        ("pageant", "0.2.5") | ("russh", "0.67.1") | ("russh-cryptovec", "0.66.2") | ("russh-util", "0.66.0") => {
+            include_str!("../../notices/russh-LICENSE.txt")
+        }
+        _ => return None,
+    })
+}
+
+// The published MIT manifests do not list all upstream contributors.
+// See notices/SOURCES.md for the links found in the locked sources.
+fn add_supplemental_notices(name: &str, version: &str, owners: &mut BTreeMap<String, BTreeSet<String>>) -> Result<()> {
+    let mut add = |label: &str, text: &str| {
+        owners
+            .entry(text.replace("\r\n", "\n").trim().to_owned())
+            .or_default()
+            .insert(format!("{name} {version} ({label})"));
+    };
+    match name {
+        "mslnk" => {
+            ensure!(version == "0.1.8", "Unreviewed mslnk version {version}");
+            add(
+                "lnk-rs by Lily Hopkins and Simon Buchan, https://github.com/lilopkins/lnk-rs",
+                include_str!("../../notices/lnk-rs-LICENSE"),
+            );
+        }
+        "pdf-extract" => {
+            ensure!(version == "0.12.1", "Unreviewed pdf-extract version {version}");
+            add("Adobe Glyph List", include_str!("../../notices/agl-LICENSE.txt"));
+            add(
+                "generated glyph data includes mappings from Apache PDFBox additional.txt",
+                include_str!("../../notices/pdfbox-NOTICE.txt"),
+            );
+            add("Apache PDFBox glyph data", include_str!("../../notices/russh-LICENSE.txt"));
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
 fn add_font_notices(name: &str, version: &str, dir: &Path, owners: &mut BTreeMap<String, BTreeSet<String>>) -> Result<()> {
     if name != "epaint_default_fonts" {
         return Ok(());
@@ -84,9 +134,12 @@ fn main() -> Result<()> {
     }
     ensure!(!packages.is_empty(), "No third-party packages");
     let mut notices = format!(
-        "{}\n\n{}\n\nRaptorLLM includes the following third-party Rust crates. Their source code is available from the\nlinked repositories and from https://crates.io.\n\n",
-        include_str!("../../../../CREDITS.md"),
-        include_str!("../../../../LICENSE")
+        "{}\n\nQuantization tables from ggml, llama.cpp b13865\n\
+         https://github.com/ggml-org/llama.cpp/blob/b13865/ggml/src/ggml-common.h\n\n{}\n\n\
+         RaptorLLM includes the following third-party Rust crates. Their source code is available from the\n\
+         linked repositories and from https://crates.io.\n\n",
+        include_str!("../../../../LICENSE"),
+        include_str!("../../../raptor-gguf/LICENSE-ggml")
     );
     let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut missing = Vec::new();
@@ -94,7 +147,10 @@ fn main() -> Result<()> {
         let label = format!("{name} {version}");
         let license = p["license"].as_str().unwrap_or("see licence file");
         let repository = p["repository"].as_str().unwrap_or_default();
-        writeln!(notices, "{}", format!("- {label} ({license}) {repository}").trim_end())?;
+        writeln!(
+            notices,
+            "- {label} ({license}) {repository}\n  https://crates.io/api/v1/crates/{name}/{version}/download"
+        )?;
         let dir = Path::new(p["manifest_path"].as_str().context("Manifest unavailable")?)
             .parent()
             .context("Missing package directory")?;
@@ -113,7 +169,12 @@ fn main() -> Result<()> {
         if let Some(path) = p["license_file"].as_str() {
             files.insert(dir.join(path));
         }
-        if files.is_empty() {
+        if let Some(body) = repository_notice(name, version).filter(|_| files.is_empty()) {
+            owners
+                .entry(body.replace("\r\n", "\n").trim().to_owned())
+                .or_default()
+                .insert(label.clone());
+        } else if files.is_empty() {
             let authors = p["authors"]
                 .as_array()
                 .context("Missing authors")?
@@ -125,17 +186,29 @@ fn main() -> Result<()> {
                 "- {label}: {license}, {}",
                 if authors.is_empty() { "authors not listed" } else { &authors }
             ));
+            // These manifests declare MIT without a separate copyright line.
+            // Preserve the supplied authors and attach the permission text
+            // without attributing the surrounding project's copyright.
+            if license == "MIT" {
+                let text = include_str!("../../../../LICENSE");
+                let at = text.find("Permission is hereby granted").context("Expected MIT permission text")?;
+                owners
+                    .entry(text[at..].replace("\r\n", "\n").trim().to_owned())
+                    .or_default()
+                    .insert(label.clone());
+            }
         }
         for file in files {
             let body = String::from_utf8_lossy(&fs::read(file)?).replace("\r\n", "\n").trim().to_owned();
             owners.entry(body).or_default().insert(label.clone());
         }
         add_font_notices(name, version, dir, &mut owners)?;
+        add_supplemental_notices(name, version, &mut owners)?;
     }
     if !missing.is_empty() {
         writeln!(
             notices,
-            "\nThese crates ship no licence file. Their declared licence and authors follow.\n\n{}",
+            "\nNo separate upstream licence file was available for these crates. Their declared licence and authors follow.\n\n{}",
             missing.join("\n")
         )?;
     }
@@ -149,7 +222,7 @@ fn main() -> Result<()> {
     }
     fs::write(dest, notices)?;
     println!(
-        "{target}: {} crates, {} licence texts, {} without a licence file",
+        "{target}: {} crates, {} licence texts, {} with only a licence declaration",
         packages.len(),
         owners.len(),
         missing.len()
@@ -160,6 +233,44 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_notices_are_version_scoped() {
+        assert!(repository_notice("epaint_default_fonts", "0.32.3")
+            .unwrap()
+            .contains("Emil Ernerfeldt"));
+        assert!(repository_notice("egui", "0.32.4").is_none());
+        assert!(repository_notice("russh", "0.67.1").unwrap().contains("Apache License"));
+        assert!(repository_notice("clipboard-win", "5.5.1")
+            .unwrap()
+            .contains("Boost Software License"));
+        assert!(repository_notice("winapi-x86_64-pc-windows-gnu", "0.4.0")
+            .unwrap()
+            .contains("winapi-rs"));
+        assert!(repository_notice("unreviewed", "1.0.0").is_none());
+    }
+
+    #[test]
+    fn supplemental_notices_are_version_scoped_and_deduplicated() {
+        let mut owners = BTreeMap::new();
+        for _ in 0..2 {
+            add_supplemental_notices("pdf-extract", "0.12.1", &mut owners).unwrap();
+        }
+        assert_eq!(owners.len(), 3);
+        assert!(owners.keys().any(|s| s.contains("Copyright 2002-2019 Adobe")));
+        assert!(owners.keys().any(|s| s.contains("Copyright 2014 The Apache Software Foundation")));
+        assert!(owners.keys().any(|s| s.contains("Apache License")));
+        assert!(!owners.keys().any(|s| s.contains("Lily Hopkins")));
+        for _ in 0..2 {
+            add_supplemental_notices("mslnk", "0.1.8", &mut owners).unwrap();
+        }
+        assert_eq!(owners.len(), 4);
+        assert!(owners.keys().any(|s| s.contains("Copyright (c) 2023 Lily Hopkins")));
+        assert!(owners.values().all(|labels| labels.len() == 1));
+        for name in ["pdf-extract", "mslnk"] {
+            assert!(add_supplemental_notices(name, "999.0.0", &mut owners).is_err());
+        }
+    }
 
     #[test]
     fn font_notices_preserve_text_and_deduplicate_owners() {

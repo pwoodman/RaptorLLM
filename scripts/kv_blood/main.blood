@@ -1,0 +1,206 @@
+namespace kvtools
+
+@derive(std.Json)
+priv struct Probe {
+    priv pos: u64,
+    priv nll: Option<f64>,
+    priv top: Vec<Vec<f64>>,
+}
+
+@derive(std.Json)
+priv struct Run {
+    priv tokens: Vec<u64>,
+    priv probes: Vec<Probe>,
+}
+
+@derive(std.Json)
+priv struct Comparison {
+    priv reference: Run,
+    priv candidate: Run,
+}
+
+@derive(Copy, std.Json)
+priv struct Metrics {
+    priv n: u64,
+    priv mean_nll: f64,
+    priv ppl_change_pct: f64,
+    priv correct: u64,
+    priv agree: u64,
+}
+
+@derive(Copy)
+priv struct BadProbe {}
+
+// JSON top entries are [token ID, log probability]. A u32 token ID
+// is exactly representable as f64. Reject invalid values before conversion.
+priv fn token_id(entry: Vec<f64>) -> u64 fails { BadProbe } {
+    if entry.len() != 2 || !entry[0].is_finite() || !entry[1].is_finite() ||
+       entry[0] < 0.0 || entry[0] > 4294967295.0 || entry[0].floor() != entry[0] {
+        fail BadProbe {}
+    }
+    entry[0].to_u64()
+}
+
+// Compensate for small NLL terms when reducing a long probe sequence.
+@derive(Copy)
+priv struct Sum {
+    priv total: f64,
+    priv error: f64,
+}
+
+priv fn add_loss(mut acc: Sum, value: f64) {
+    let next = acc.total + value
+    acc.error += if acc.total.abs() >= value.abs() {
+        (acc.total - next) + value
+    } else {
+        (value - next) + acc.total
+    }
+    acc.total = next
+}
+
+priv fn metrics(pair: Comparison) -> Metrics fails { BadProbe } {
+    let n = pair.candidate.probes.len()
+    if n == 0 || n != pair.reference.probes.len() || pair.reference.tokens != pair.candidate.tokens {
+        fail BadProbe {}
+    }
+    let correct: u64 = 0
+    let agree: u64 = 0
+    let base = Sum { total: 0.0, error: 0.0 }
+    let loss = Sum { total: 0.0, error: 0.0 }
+    for i in 0..n {
+        let a = pair.reference.probes[i]
+        let b = pair.candidate.probes[i]
+        if a.pos != b.pos || a.pos >= pair.reference.tokens.len().saturating_sub(1) ||
+           a.top.is_empty() || b.top.is_empty() { fail BadProbe {} }
+        let .Some(x) = a.nll else { fail BadProbe {} }
+        let .Some(y) = b.nll else { fail BadProbe {} }
+        add_loss(mut base, x)
+        add_loss(mut loss, y)
+        let first = token_id(a.top[0])?
+        let second = token_id(b.top[0])?
+        if second == pair.reference.tokens[a.pos + 1] { correct += 1 }
+        if first == second { agree += 1 }
+    }
+    let avg = (loss.total + loss.error) / n.to_f64()
+    let change = 100.0 * (avg - (base.total + base.error) / n.to_f64()).expm1()
+    if !avg.is_finite() || !change.is_finite() { fail BadProbe {} }
+    Metrics { n, mean_nll: avg, ppl_change_pct: change, correct, agree }
+}
+
+@derive(Copy, std.Json)
+priv struct Depth {
+    priv pos: u64,
+    priv n: u64,
+    priv kl: f64,
+    priv top1: u64,
+    priv loss: f64,
+    priv baseline: f64,
+}
+
+// Match depth_compare: estimate missing probabilities with the candidate
+// shortlist floor. Only positions with both NLLs contribute to mean loss.
+priv fn divergence(a: Probe, b: Probe) -> f64 fails { BadProbe } {
+    let reference: Map<u64, f64> = Map.new()
+    let candidate: Map<u64, f64> = Map.new()
+    for row in a.top { reference.insert(token_id(row)?, row[1]) }
+    for row in b.top { candidate.insert(token_id(row)?, row[1]) }
+    let floor = std.f64.INFINITY
+    candidate.for_each { _, y => if y < floor { floor = y } }
+    let kl = 0.0
+    reference.for_each { id, x =>
+        let y = candidate.get(id) ?? floor
+        kl += x.exp() * (x - y)
+    }
+    if !kl.is_finite() { fail BadProbe {} }
+    kl
+}
+
+priv fn depths(pair: Comparison) -> Vec<Depth> fails { BadProbe } {
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..pair.reference.probes.len() { index.insert(pair.reference.probes[i].pos, i) }
+    let groups: Vec<Depth> = []
+    let start: u64 = 0
+    while start < pair.candidate.probes.len() {
+        let end = start + 1
+        while end < pair.candidate.probes.len() &&
+              pair.candidate.probes[end - 1].pos != std.u64.MAX &&
+              pair.candidate.probes[end].pos == pair.candidate.probes[end - 1].pos + 1 { end += 1 }
+        let n: u64 = 0
+        let position: u64 = 0
+        let kl = 0.0
+        let top1: u64 = 0
+        let loss = 0.0
+        let baseline = 0.0
+        let paired: u64 = 0
+        for i in start..end {
+            let b = pair.candidate.probes[i]
+            let .Some(j) = index.get_cloned(b.pos) else { continue }
+            let a = pair.reference.probes[j]
+            if a.top.is_empty() || b.top.is_empty() { fail BadProbe {} }
+            if n == 0 { position = b.pos }
+            n += 1
+            kl += divergence(a, b)?
+            if token_id(a.top[0])? == token_id(b.top[0])? { top1 += 1 }
+            if a.nll is .Some(x) {
+                if b.nll is .Some(y) {
+                    baseline += x
+                    loss += y
+                    paired += 1
+                }
+            }
+        }
+        if n > 0 {
+            let divisor = std.num.max(paired, 1u64).to_f64()
+            groups.push(Depth { pos: position, n, kl: kl / n.to_f64(), top1,
+                loss: loss / divisor, baseline: baseline / divisor })
+        }
+        start = end
+    }
+    groups
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad, BadDraws, BadProbe } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        if args.len() == 1 {
+            let pair: Comparison = std.json.decode(input)?
+            let json = match args[0] {
+                "metrics" => std.json.encode(metrics(pair)?),
+                "depths" => std.json.encode(depths(pair)?),
+                _ => fail BadProbe {},
+            }
+            std.sys.Stdio.write_out(json)?
+        } else if args.is_empty() {
+            std.sys.Stdio.write_out(codebooks(input)?)?
+        } else { fail BadProbe {} }
+    }
+}
+
+test "top agreement and next-token correctness are independent" {
+    let a = Probe { pos: 0, nll: .Some(2.0), top: [[9.0,-1.0]] }
+    let b = Probe { pos: 0, nll: .Some(2.0), top: [[7.0,-1.0]] }
+    let m = metrics(Comparison {
+        reference: Run { tokens: [1,7], probes: [move a] },
+        candidate: Run { tokens: [1,7], probes: [move b] },
+    })?
+    assert m.n == 1 && m.correct == 1 && m.agree == 0 && m.ppl_change_pct == 0.0
+}
+
+test "depth groups ignore unpaired losses and use the other shortlist floor" {
+    let a = Probe { pos: 1, nll: .None, top: [[9.0,0.0]] }
+    let b = Probe { pos: 1, nll: .Some(2.0), top: [[7.0,-1.0],[8.0,-3.0]] }
+    let output = depths(Comparison {
+        reference: Run { tokens: [], probes: [move a] },
+        candidate: Run { tokens: [], probes: [move b] },
+    })?
+    assert output.len() == 1 && output[0].kl == 3.0 && output[0].loss == 0.0
+}
+
+test "compensation keeps small losses" {
+    let acc = Sum { total: 0.0, error: 0.0 }
+    add_loss(mut acc, 1.0e20)
+    add_loss(mut acc, 0.25)
+    add_loss(mut acc, -1.0e20)
+    assert acc.total + acc.error == 0.25
+}

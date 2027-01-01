@@ -14,6 +14,11 @@ from zipfile import ZipFile
 
 from render import Retry, TaskContext, Workflows
 
+if __package__:
+    from .setup_blood import setup as setup_blood
+else:
+    from setup_blood import setup as setup_blood
+
 ROOT = Path(__file__).resolve().parents[1]
 RUST = "1.97.0"
 TARGET = "x86_64-unknown-linux-gnu"
@@ -79,7 +84,9 @@ def package_build(expected_revision, packages):
         env = os.environ.copy()
         env.update(GITHUB_SHA=source, CARGO_TARGET_DIR=str(target), CARGO_PROFILE_RELEASE_DEBUG="0")
         prepare_tools(scratch, env)
-        subprocess.run(["cargo", f"+{RUST}", "build", "--locked", "--release", "-p", "raptor-app", "-p", "raptor-package"],
+        setup_blood(scratch / "blood", env)
+        subprocess.run(["cargo", f"+{RUST}", "build", "--locked", "--release", "-p", "raptor-app", "-p", "raptor-package",
+                        "--features", "raptor-app/blood,raptor-package/blood"],
                        cwd=ROOT, env=env, check=True)
         binaries = target / "release"
         subprocess.run([binaries / "raptor-notices", notices], cwd=ROOT, env=env, check=True)

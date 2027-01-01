@@ -30,8 +30,8 @@ struct Args {
     #[arg(long, env = "RAPTOR_KV_PAGES")]
     /// Number of 16-token KV pages; default is twice the requested context
     kv_pages: Option<usize>,
-    #[arg(long, default_value = "llama-auto")]
-    /// llama-auto, vk, hip, cpu, llama-hip or llama-cuda
+    #[arg(long, default_value = "vk", value_parser = ["vk", "vulkan", "hip", "cpu"])]
+    /// Native inference backend
     backend: String,
     /// Select GPU by 0-based index (from `raptor-cli hw`) or case-insensitive name substring (e.g. `1` or `RTX 5060`)
     #[arg(long, env = "RAPTOR_GPU")]
@@ -51,7 +51,7 @@ struct Args {
     /// Explicitly allow guests without a key. An API key is strongly recommended online.
     #[arg(long, requires = "share_port", conflicts_with = "share_key")]
     share_open: bool,
-    /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + vision mmproj) with the native engine and image input; `false` keeps them on the llama-server bridge
+    /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + vision mmproj) with the native engine and image input; `false` disables native image input
     #[arg(long, env = "RAPTOR_NATIVE_VISION", default_value_t = true, action = clap::ArgAction::Set)]
     native_vision: bool,
     /// Most decoder tokens one image may take (larger images are scaled down)
@@ -60,7 +60,6 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    raptor_server::legacy::migrate_env();
     // Windows has no $HOME; the rest of the workspace derives config/cache paths from it. Set it before
     // the runtime spawns worker threads: mutating the environment afterwards races with their reads.
     #[cfg(windows)]
@@ -69,14 +68,7 @@ fn main() -> anyhow::Result<()> {
             std::env::set_var("HOME", p);
         }
     }
-    let mut args = Args::parse();
-    if let Some(mode) = args.backend.strip_prefix("llama-") {
-        anyhow::ensure!(matches!(mode, "auto" | "hip" | "cuda"), "unknown llama.cpp backend");
-        if mode != "auto" || std::env::var_os("RAPTOR_LLAMA_BACKEND").is_none() {
-            std::env::set_var("RAPTOR_LLAMA_BACKEND", mode);
-        }
-        args.backend = "vk".into();
-    }
+    let args = Args::parse();
     if let Some(gpu) = args.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("RAPTOR_GPU", gpu);
     }

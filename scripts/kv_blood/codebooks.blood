@@ -1,0 +1,173 @@
+namespace kvtools
+
+// NumPy supplies only the seeded random draws. Keep f64 throughout training.
+// The host rounds to f32 once, when emitting the shared Rust/GLSL tables.
+@derive(std.Json)
+priv struct Draws {
+    priv samples: Vec<Vec<f64>>,
+    priv rotations: Vec<f64>,
+}
+
+@derive(std.Json)
+priv struct Tables {
+    priv fib: Vec<f64>,
+    priv tq4: Vec<f64>,
+}
+
+@derive(Copy)
+priv struct BadDraws {}
+
+priv fn normal_levels() -> Vec<f64> {
+    let levels: Vec<f64> = []
+    for i in 0..8 { levels.push(0.2 + 0.35 * i.to_f64()) }
+    let scale = (2.0 / std.f64.PI).sqrt()
+    let root = 2.0f64.sqrt()
+    for _ in 0..1000 {
+        let density = 1.0
+        let mass = 0.0
+        for i in 0..8 {
+            let edge = if i == 7 { std.f64.INFINITY } else { (levels[i] + levels[i + 1]) / 2.0 }
+            let next_density = (-edge * edge / 2.0).exp()
+            let next_mass = (edge / root).erf()
+            levels[i] = (density - next_density) * scale / (next_mass - mass)
+            density = next_density
+            mass = next_mass
+        }
+    }
+    levels
+}
+
+@derive(Copy)
+priv struct Pair {
+    priv x: f64,
+    priv y: f64,
+}
+
+priv fn spiral(rotation: f64) -> Vec<Pair> {
+    let centers: Vec<Pair> = []
+    for i in 0..64 {
+        let radius = (1.0 - (1.0 - (i.to_f64() + 0.5) / 64.0).pow(0.125)).sqrt()
+        let angle = i.to_f64() * std.f64.PI * (3.0 - 5.0f64.sqrt()) + rotation
+        centers.push(Pair { x: radius * angle.cos(), y: radius * angle.sin() })
+    }
+    centers
+}
+
+priv fn nearest(point: Pair, centers: Vec<Pair>) -> (u64, f64) {
+    let index: u64 = 0
+    let error = std.f64.INFINITY
+    for j in 0..centers.len() {
+        let dx = point.x - centers[j].x
+        let dy = point.y - centers[j].y
+        let dist = dx * dx + dy * dy
+        if dist < error {
+            index = j
+            error = dist
+        }
+    }
+    (index, error)
+}
+
+// An empty cell takes the worst sample from the cell with the highest
+// total error. Recompute totals after every split and keep the first tie.
+priv fn split_cell(codes: Vec<u64>, mut errors: Vec<f64>) -> u64 {
+    let totals = [0.0f64; 64]
+    for i in 0..codes.len() { totals[codes[i]] += errors[i] }
+    let cell: u64 = 0
+    for i in 1..64 { if totals[i] > totals[cell] { cell = i } }
+    let worst = -1.0
+    let index: u64 = 0
+    for i in 0..codes.len() {
+        if codes[i] == cell && errors[i] > worst {
+            index = i
+            worst = errors[i]
+        }
+    }
+    errors[index] = 0.0
+    index
+}
+
+priv fn refine(points: Vec<Pair>, rotation: f64) -> (Vec<Pair>, f64) {
+    let centers = spiral(rotation)
+    let errors = Vec.filled(points.len(), 0.0f64)
+    let codes = Vec.filled(points.len(), 0u64)
+    for _ in 0..25 {
+        let sizes = [0u64; 64]
+        let xs = [0.0f64; 64]
+        let ys = [0.0f64; 64]
+        for i in 0..points.len() {
+            let (cell, dist) = nearest(points[i], centers)
+            codes[i] = cell
+            errors[i] = dist
+            sizes[cell] += 1
+            xs[cell] += points[i].x
+            ys[cell] += points[i].y
+        }
+        for i in 0..64 {
+            let n = sizes[i].to_f64()
+            centers[i] = if sizes[i] == 0 {
+                points[split_cell(codes, mut errors)]
+            } else {
+                Pair { x: xs[i] / n, y: ys[i] / n }
+            }
+        }
+    }
+    let sum = 0.0
+    for point in points {
+        let (_, dist) = nearest(point, centers)
+        sum += dist
+    }
+    (move centers, sum / points.len().to_f64())
+}
+
+priv fn generate(draws: Draws) -> Tables fails { BadDraws } {
+    if draws.samples.len() != 1920 || draws.rotations.len() != 4 { fail BadDraws {} }
+    let points: Vec<Pair> = []
+    for row in draws.samples {
+        if row.len() != 32 { fail BadDraws {} }
+        let squared = 0.0
+        for v in row { squared += v * v }
+        if !squared.is_finite() || squared <= 0.0 { fail BadDraws {} }
+        let norm = squared.sqrt()
+        points.push(Pair { x: row[0] / norm, y: row[1] / norm })
+    }
+    let best = std.f64.INFINITY
+    let table: Vec<f64> = []
+    for rotation in draws.rotations {
+        if !rotation.is_finite() { fail BadDraws {} }
+        let (centers, mse) = refine(points, rotation)
+        if mse < best {
+            best = mse
+            table.clear()
+            for c in centers {
+                table.push(c.x)
+                table.push(c.y)
+            }
+        }
+    }
+    Tables { fib: move table, tq4: normal_levels() }
+}
+
+pub fn codebooks(input: str) -> str fails { std.json.Bad, BadDraws } {
+    let req: Draws = std.json.decode(input)?
+    std.json.encode(generate(req)?)
+}
+
+test "normal cells stay ordered and match the outer quantiles" {
+    let q = normal_levels()
+    for i in 1..8 { assert q[i] > q[i - 1] }
+    assert q[0] > 0.12 && q[0] < 0.14 && q[7] > 2.7 && q[7] < 2.8
+}
+
+test "nearest resolves a distance tie in index order" {
+    let (cell, err) = nearest(Pair { x: 1.0, y: 0.0 }, [Pair { x: 0.0, y: 0.0 }, Pair { x: 2.0, y: 0.0 }])
+    assert cell == 0 && err == 1.0
+}
+
+test "empty cells take distinct worst samples in order" {
+    let errors: Vec<f64> = [3.0f64, 2.0, 4.0]
+    let codes: Vec<u64> = [1u64, 1, 0]
+    assert split_cell(codes, mut errors) == 0
+    assert split_cell(codes, mut errors) == 2
+    assert errors[0] == 0.0 && errors[2] == 0.0
+}

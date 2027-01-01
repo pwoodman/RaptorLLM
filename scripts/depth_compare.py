@@ -2,9 +2,19 @@
 """Compare the predictions of `raptor depth-probe` runs with llama.cpp or with each other, by context depth.
 
   depth_compare.py ref URL probe.json ref.json     ask a running llama-server for the same positions
-  depth_compare.py cmp ref.json probe.json ...     per depth: mean loss on the real next token, KL and top-1 agreement
+  depth_compare.py cmp [--blood EXE] ref.json probe.json ...     per depth: mean loss on the real next token, KL and top-1 agreement
 """
-import json, math, sys, urllib.request
+import argparse
+import json
+import math
+from pathlib import Path
+import sys
+import urllib.request
+
+if __package__:
+    from .kv_blood import calculate
+else:
+    from kv_blood import calculate
 
 
 def ref(url, probe, out):
@@ -23,11 +33,24 @@ def ref(url, probe, out):
     json.dump({"tokens": d["tokens"], "probes": probes}, open(out, "w"))
 
 
-def cmp(ref, others):
-    r = {p["pos"]: p for p in json.load(open(ref))["probes"]}
+def report(pos, n, kl, top1, loss, baseline):
+    print(f"  {pos:>7} tokens: KL {kl:.4f}  same top-1 {top1}/{n}  loss {loss:.3f} (ref {baseline:.3f})")
+
+
+def cmp(ref, others, *, blood=None):
+    reference = json.loads(Path(ref).read_bytes())["probes"]
+    r = {} if blood else {p["pos"]: p for p in reference}
     for o in others:
+        candidate = json.loads(Path(o).read_bytes())["probes"]
+        if blood:
+            pair = dict(reference=dict(tokens=[], probes=reference), candidate=dict(tokens=[], probes=candidate))
+            rows = calculate(blood, pair, "depths")
+            print(o)
+            for row in rows:
+                report(**row)
+            continue
         groups = []
-        for p in json.load(open(o))["probes"]:
+        for p in candidate:
             if not groups or p["pos"] != groups[-1][-1]["pos"] + 1:
                 groups.append([])
             groups[-1].append(p)
@@ -45,12 +68,18 @@ def cmp(ref, others):
                 top1 += q["top"][0][0] == p["top"][0][0]
                 if q["nll"] is not None and p["nll"] is not None:
                     nr, no, n = nr + q["nll"], no + p["nll"], n + 1
-            print(f"  {g[0]['pos']:>7} tokens: KL {kl / len(g):.4f}  same top-1 {top1}/{len(g)}  loss {no / max(n, 1):.3f} (ref {nr / max(n, 1):.3f})")
+            report(g[0]["pos"], len(g), kl / len(g), top1, no / max(n, 1), nr / max(n, 1))
 
 
-if len(sys.argv) >= 5 and sys.argv[1] == "ref":
-    ref(*sys.argv[2:5])
-elif len(sys.argv) >= 4 and sys.argv[1] == "cmp":
-    cmp(sys.argv[2], sys.argv[3:])
-else:
-    sys.exit(__doc__)
+if __name__ == "__main__":
+    if len(sys.argv) >= 5 and sys.argv[1] == "ref":
+        ref(*sys.argv[2:5])
+    elif len(sys.argv) >= 2 and sys.argv[1] == "cmp":
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--blood", type=Path, help="Compiled Blood KV tool for scoring probes")
+        parser.add_argument("reference")
+        parser.add_argument("others", nargs="+")
+        args = parser.parse_args(sys.argv[2:])
+        cmp(args.reference, args.others, blood=args.blood)
+    else:
+        sys.exit(__doc__)

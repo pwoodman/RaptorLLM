@@ -31,6 +31,11 @@ layout(push_constant) uniform PC {
     uint w_off, q_off4, s_off, y_off, k, m, row_bytes, batch, kbchunk, split_stride;
 } pc;
 #endif
+#ifdef STAGE_IQ3_GRID
+// Only the IQ3_S grid is needed. Its 9-bit indices cover words 1280..1791.
+shared uint iq3_grid[512];
+#define TBL(i) iq3_grid[(i) - 1280u]
+#endif
 #include "dequant_i8.glsl"
 
 #define A coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
@@ -75,6 +80,11 @@ void main() {
     // with the same accumulator type used below, once outside the K loop.
     coords[lid] = int(lid);
     coords[lid + 128u] = int(lid + 128u);
+#ifdef STAGE_IQ3_GRID
+    // Four contiguous spans of reads, published by the coordinate barrier.
+    [[unroll]] for (uint i = 0u; i < 512u; i += 128u)
+        iq3_grid[lid + i] = tbl[1280u + lid + i];
+#endif
     barrier();
     C index;
     coopMatLoad(index, coords, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);

@@ -104,13 +104,17 @@ const ENTRIES: &[Entry] = &[
 ];
 
 /// Shortest context worth recommending a model with.
+#[cfg(not(feature = "blood"))]
 const MIN_CTX: usize = 8192;
 /// Largest download of the quick pick.
+#[cfg(any(test, not(feature = "blood")))]
 const LIGHT_BYTES: u64 = 3_200_000_000;
 
 /// Room next to a streamed model for its KV cache, scratch buffers and other programs.
+#[cfg(not(feature = "blood"))]
 const STREAM_HEADROOM: u64 = 4 << 30;
 /// Largest dense model for a GPU that shares the system RAM.
+#[cfg(not(feature = "blood"))]
 const SHARED_DENSE_BYTES: u64 = 5_500_000_000;
 
 /// The bytes a model keeps reading; the per-layer embedding table is looked up on disk a few rows at a time.
@@ -151,6 +155,7 @@ fn check(e: &'static Entry, backend: BackendKind, ctx: usize, mem: FreeMem, disk
     let g = e.header().ok()?;
     let proj = e.proj.map_or(0, |p| p.1);
     let bytes = g.file_len() + proj;
+    #[cfg(not(feature = "blood"))]
     if disk.is_some_and(|d| bytes + (1 << 30) > d) {
         return None;
     }
@@ -161,6 +166,47 @@ fn check(e: &'static Entry, backend: BackendKind, ctx: usize, mem: FreeMem, disk
     };
     let fit = assess(&g, backend, ctx, mem).ok()?;
     let shared = mem.uma || mem.shared;
+    #[cfg(feature = "blood")]
+    let ok = {
+        unsafe extern "C" {
+            fn raptor_starter_fit(
+                verdict: u8,
+                requested: usize,
+                context: usize,
+                shared: bool,
+                moe: usize,
+                bytes: u64,
+                model: u64,
+                working: u64,
+                vram: u64,
+                host: u64,
+                disk: u64,
+            ) -> bool;
+        }
+        let verdict = match fit.verdict {
+            Verdict::Fits => 1,
+            Verdict::FitsExpertsInHost => 2,
+            Verdict::FitsExpertsStreamed => 3,
+            Verdict::Cpu => 4,
+            _ => 0,
+        };
+        raptor_blood::checked(unsafe {
+            raptor_starter_fit(
+                verdict,
+                ctx,
+                fit.ctx,
+                shared,
+                fit.moe_layers,
+                bytes,
+                g.file_len(),
+                working_bytes(&g),
+                mem.vram.unwrap_or(0),
+                mem.host.unwrap_or(u64::MAX),
+                disk.unwrap_or(u64::MAX),
+            )
+        })
+    };
+    #[cfg(not(feature = "blood"))]
     let quick = match fit.verdict {
         // Such a model also starts when part of it has to come from disk again and again: too slow to recommend.
         Verdict::FitsExpertsStreamed => {
@@ -173,6 +219,7 @@ fn check(e: &'static Entry, backend: BackendKind, ctx: usize, mem: FreeMem, disk
         }
         _ => true,
     };
+    #[cfg(not(feature = "blood"))]
     let ok = match fit.verdict {
         Verdict::Fits | Verdict::FitsExpertsInHost | Verdict::FitsExpertsStreamed => quick && fit.ctx >= MIN_CTX.min(ctx),
         // On the CPU only small models answer at a comfortable speed.
@@ -189,12 +236,45 @@ fn picks(backend: BackendKind, ctx: usize, mem: FreeMem, disk: Option<u64>) -> V
         .filter_map(|e| check(e, backend, ctx, mem, disk).map(|(bytes, fit)| (e, bytes, fit)));
     let Some(best) = ok.next() else { return Vec::new() };
     let rest: Vec<_> = ok.collect();
-    let light = rest.iter().find(|r| r.1 <= LIGHT_BYTES && r.1 * 3 <= best.1 * 2);
-    let smallest = light.map_or(0, |l| l.1);
-    let middle = rest
-        .iter()
-        .find(|r| r.0.proj.is_some() && r.1 * 5 <= best.1 * 3 && r.1 * 3 >= smallest * 4)
-        .or_else(|| best.0.proj.is_none().then(|| rest.iter().find(|r| r.0.proj.is_some())).flatten());
+    #[cfg(feature = "blood")]
+    let (light, middle) = {
+        unsafe extern "C" {
+            fn raptor_starter_picks(
+                best: u64,
+                vision: bool,
+                sizes: *const u64,
+                n: usize,
+                images: *const u8,
+                m: usize,
+                middle: *mut usize,
+            ) -> usize;
+        }
+        let sizes: Vec<_> = rest.iter().map(|r| r.1).collect();
+        let images: Vec<_> = rest.iter().map(|r| u8::from(r.0.proj.is_some())).collect();
+        let mut middle = rest.len();
+        let light = raptor_blood::checked(unsafe {
+            raptor_starter_picks(
+                best.1,
+                best.0.proj.is_some(),
+                sizes.as_ptr(),
+                sizes.len(),
+                images.as_ptr(),
+                images.len(),
+                &mut middle,
+            )
+        });
+        (rest.get(light), rest.get(middle))
+    };
+    #[cfg(not(feature = "blood"))]
+    let (light, middle) = {
+        let light = rest.iter().find(|r| r.1 <= LIGHT_BYTES && r.1 * 3 <= best.1 * 2);
+        let smallest = light.map_or(0, |l| l.1);
+        let middle = rest
+            .iter()
+            .find(|r| r.0.proj.is_some() && r.1 * 5 <= best.1 * 3 && r.1 * 3 >= smallest * 4)
+            .or_else(|| best.0.proj.is_none().then(|| rest.iter().find(|r| r.0.proj.is_some())).flatten());
+        (light, middle)
+    };
     let pick = |role, r: &(&'static Entry, u64, FitReport)| Pick {
         role,
         entry: r.0,

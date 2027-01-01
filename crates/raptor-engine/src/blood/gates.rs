@@ -11,7 +11,6 @@ pub(crate) struct DraftGate {
     steps: usize,
     remaining: usize,
     pause: usize,
-    vendor: bool,
 }
 
 #[repr(C)]
@@ -20,26 +19,7 @@ struct Mode {
     native: bool,
 }
 
-#[derive(Default)]
-#[repr(C)]
-struct VerifyCost {
-    rounds: usize,
-    time: f64,
-    tokens: f64,
-}
-
-#[derive(Default)]
-#[repr(C)]
-pub(crate) struct VendorWidths {
-    full: VerifyCost,
-    short: VerifyCost,
-    prefer_short: bool,
-}
-
 unsafe extern "C" {
-    fn raptor_vendor_turn(gate: &mut DraftGate);
-    fn raptor_vendor_depth(widths: &VendorWidths, cap: usize) -> usize;
-    fn raptor_vendor_observe(widths: &mut VendorWidths, gate: &mut DraftGate, depth: usize, secs: f64, tokens: usize);
     fn raptor_turn(gate: &mut DraftGate);
     fn raptor_step(gate: &mut DraftGate, drafted: bool, secs: f64, tokens: usize);
     fn raptor_length(accepted: &mut f32, at: usize, n: usize, pos: usize, cap: usize) -> usize;
@@ -72,27 +52,12 @@ unsafe extern "C" {
 
 use crate::blood::{check_trap, checked};
 
-impl VendorWidths {
-    pub fn depth(&self, cap: usize) -> usize {
-        checked(unsafe { raptor_vendor_depth(self, cap) })
-    }
-
-    pub fn observe(&mut self, gate: &mut DraftGate, depth: usize, secs: f64, tokens: usize) {
-        unsafe { raptor_vendor_observe(self, gate, depth, secs, tokens) };
-        check_trap();
-    }
-}
-
 impl DraftGate {
     pub fn draft_now(&self) -> bool {
         self.remaining == 0
     }
     pub fn new_turn(&mut self) {
         unsafe { raptor_turn(self) };
-        check_trap();
-    }
-    pub fn vendor_turn(&mut self) {
-        unsafe { raptor_vendor_turn(self) };
         check_trap();
     }
     pub fn plain_step(&mut self, secs: f64, tokens: usize) {

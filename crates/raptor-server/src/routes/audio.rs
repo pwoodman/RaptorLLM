@@ -1,4 +1,4 @@
-//! Audio transcription (native Whisper and Qwen3-ASR, or a llama-server bridge).
+//! Audio transcription (native Whisper and Qwen3-ASR).
 use crate::*;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -151,7 +151,7 @@ fn transcript_response(t: &Transcript, format: &str) -> Response {
 pub(crate) async fn audio_transcriptions(
     State(st): State<Arc<AppState>>,
     axum::Extension(trace): axum::Extension<crate::telemetry::Trace>,
-    headers: HeaderMap,
+    _headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     st.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -213,10 +213,7 @@ pub(crate) async fn audio_transcriptions(
         let mmproj_path = raptor_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
         if standalone || mmproj_path.is_some() {
             if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
-                if standalone {
-                    return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-                }
-                tracing::warn!(error = %e, "native ASR load failed, falling back to bridge");
+                return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
             } else {
                 let st_c = Arc::clone(&st);
                 let model_id = entry.id.clone();
@@ -256,9 +253,8 @@ pub(crate) async fn audio_transcriptions(
                 match res {
                     Ok(Ok(t)) => return transcript_response(&t, &format),
                     // Nothing else can run these models.
-                    Ok(Err(e)) if standalone => return oai_error(StatusCode::BAD_REQUEST, e),
-                    Err(e) if standalone => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                    _ => {}
+                    Ok(Err(e)) => return oai_error(StatusCode::BAD_REQUEST, e),
+                    Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
                 }
             }
         }
@@ -266,31 +262,7 @@ pub(crate) async fn audio_transcriptions(
     if standalone {
         return oai_error(StatusCode::BAD_REQUEST, "no audio file in the request");
     }
-    let ct = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("multipart/form-data");
-    match st.ensure_bridge(&entry).await {
-        Ok(addr) => match raptor_federation::bridges::http_request(&addr, "POST", "/v1/audio/transcriptions", ct, &body).await {
-            Ok((code, b)) => {
-                // The bridge's reply is JSON (default) or plain text (response_format=text);
-                // say which instead of sending application/octet-stream.
-                let ct = if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') {
-                    "application/json"
-                } else {
-                    "text/plain; charset=utf-8"
-                };
-                (
-                    StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
-                    [(axum::http::header::CONTENT_TYPE, ct)],
-                    b,
-                )
-                    .into_response()
-            }
-            Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
-        },
-        Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
+    oai_error(StatusCode::BAD_REQUEST, "Missing audio input or required native speech projector")
 }
 
 #[cfg(test)]

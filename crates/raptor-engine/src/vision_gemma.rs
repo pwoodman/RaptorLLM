@@ -1079,7 +1079,7 @@ mod tests {
         };
         assert!(bad_bias.check("x", 3, Some(2)).is_err());
 
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let dir = std::path::PathBuf::from(home).join("models/gemma-mmproj");
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut seen = 0;
@@ -1102,7 +1102,7 @@ mod tests {
     /// flat colour flat. Uses the 12B projector only for its geometry (skips without it).
     #[test]
     fn gemma4_preprocess_bounds() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let p = std::path::PathBuf::from(home).join("models/gemma-mmproj/mmproj-gemma-4-12b-F16.gguf");
         if !p.exists() {
             return;

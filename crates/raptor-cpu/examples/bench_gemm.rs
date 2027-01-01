@@ -1,57 +1,50 @@
-//! cargo run --release -p raptor-cpu --example bench_gemm  (batched prefill matmul: GMAC/s over 32 tokens)
+//! cargo run --release -p raptor-cpu --example bench_gemm -- [GGML_TYPE]
+//! Measure one 32-token prefill tile, with an optional exact format filter.
+#[path = "support/matrix.rs"]
+mod matrix;
 use raptor_cpu::gemm;
-use raptor_gguf::GgmlType;
-use std::time::Instant;
+use std::hint::black_box;
 
 fn main() {
-    let (k, m, n) = (4096usize, 4096usize, 32usize);
-    let filter: Option<String> = std::env::args().nth(1);
-    for (ty, scale_offs) in [
-        (GgmlType::Q4K, vec![0usize, 2]),
-        (GgmlType::Q6K, vec![208]),
-        (GgmlType::Q8_0, vec![0]),
-        (GgmlType::Q4_0, vec![0]),
-        (GgmlType::Q5K, vec![0usize, 2]),
-        (GgmlType::Q5_0, vec![0]),
-        (GgmlType::Q2K, vec![80usize, 82]),
-        (GgmlType::Q3K, vec![108usize]),
-        (GgmlType::IQ4XS, vec![0usize]),
-        (GgmlType::PTQ1_0, vec![26usize]),
-    ] {
-        if filter.as_deref().is_some_and(|f| f != ty.name()) {
-            continue;
-        }
-        let (_, bb) = ty.block().unwrap();
-        let rb = ty.row_bytes(k).unwrap();
-        let mut s = 12345u64;
-        let mut w: Vec<u8> = (0..rb * m)
-            .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                (s >> 33) as u8
-            })
-            .collect();
-        for blk in w.chunks_exact_mut(bb) {
-            for &o in &scale_offs {
-                blk[o..o + 2].copy_from_slice(&half::f16::from_f32(0.02).to_le_bytes());
+    const WIDTH: usize = 4096;
+    const ROWS: usize = 4096;
+    const TOKENS: usize = 32;
+    let wanted = std::env::args().nth(1);
+    let x = matrix::activations(WIDTH * TOKENS);
+    let mut output = vec![0.; ROWS * TOKENS];
+    for &format in matrix::FORMATS
+        .iter()
+        .filter(|t| wanted.as_ref().is_none_or(|name| *name == t.name()))
+    {
+        let w = matrix::weights(format, WIDTH, ROWS);
+        let elapsed = matrix::median_time(|| {
+            gemm(format, &w, &x, black_box(&mut output), WIDTH, ROWS, TOKENS);
+        });
+        let seconds = elapsed.as_secs_f64();
+        let checksum = output.iter().copied().map(f64::from).sum::<f64>();
+        println!(
+            "{} {:.2} ms  {:.1} GMAC/s  (checksum {checksum:.3})",
+            format.name(),
+            seconds * 1e3,
+            (WIDTH * ROWS * TOKENS) as f64 / seconds / 1e9
+        );
+    }
+}
+
+#[test]
+fn batch_agrees_with_single_token_dispatch() {
+    let tokens = 5;
+    let x = matrix::activations(256 * tokens);
+    for &format in matrix::FORMATS {
+        let w = matrix::weights(format, 256, 3);
+        let mut batch = vec![0.; 3 * tokens];
+        gemm(format, &w, &x, &mut batch, 256, 3, tokens);
+        for (sample, actual) in x.chunks_exact(256).zip(batch.chunks_exact(3)) {
+            let mut single = [0.; 3];
+            raptor_cpu::gemv(format, &w, sample, &mut single, 256, 3);
+            for (a, b) in actual.iter().zip(single) {
+                assert!((a - b).abs() < 1e-4 * (1. + b.abs()), "{format:?} {a} vs {b}");
             }
         }
-        let xs: Vec<f32> = (0..n * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
-        let mut ys = vec![0f32; n * m];
-        for _ in 0..3 {
-            gemm(ty, &w, &xs, &mut ys, k, m, n);
-        }
-        let it = 20;
-        let t = Instant::now();
-        for _ in 0..it {
-            gemm(ty, &w, &xs, &mut ys, k, m, n);
-        }
-        let dt = t.elapsed().as_secs_f64() / it as f64;
-        let sum: f64 = ys.iter().map(|v| *v as f64).sum();
-        println!(
-            "{:6} {:7.2} ms  {:6.1} GMAC/s  (checksum {sum:.3})",
-            ty.name(),
-            dt * 1e3,
-            (k * m * n) as f64 / dt / 1e9
-        );
     }
 }

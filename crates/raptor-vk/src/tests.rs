@@ -620,6 +620,37 @@ fn vk_row_tiled_matvec_matches_single_bitwise() {
 }
 
 #[test]
+fn q4_decode_odd_and_full_row_groups_match_batched_reference() {
+    let c = ctx();
+    let mut rng = Lcg(0x439);
+    for (k, m) in [(256usize, 1usize), (1280, 2), (6656, 7), (19968, 16), (19968, 17)] {
+        let mut bytes = vec![0u8; 16];
+        bytes.extend(rand_weights(WType::Q4K, k, m, &mut rng));
+        let w = c.create_device_buffer_from_slice(&bytes).unwrap();
+        let x: Vec<f32> = (0..2 * k + 4).map(|_| rng.f()).collect();
+        let bx = c.create_device_buffer_from_slice(bytemuck::cast_slice(&x)).unwrap();
+        let guard = 0x7fc01234u32;
+        let mut values = vec![guard; 3 * m + 4];
+        let y = c.create_device_buffer_from_slice(bytemuck::cast_slice(&values)).unwrap();
+        c.upload_flush();
+        for (batch, out) in [(2, 1), (1, 2 * m + 2)] {
+            let mut rec = c.begin();
+            rec.row_tiles = false;
+            rec.verify = false;
+            rec.pair = false;
+            assert!(rec.qmv_int8_dispatch(WType::Q4K, &w, 16, &bx, 4, &y, out as u64, k as u32, m as u32, batch));
+            rec.finish_and_wait().unwrap();
+        }
+        c.download(&y, 0, bytemuck::cast_slice_mut(&mut values)).unwrap();
+        for at in [0, 2 * m + 1, 3 * m + 2, 3 * m + 3] {
+            assert_eq!(values[at], guard);
+        }
+        assert!(values[1..=m].iter().all(|&v| f32::from_bits(v).is_finite()));
+        assert_eq!(&values[1..=m], &values[2 * m + 2..3 * m + 2], "Q4_K {k} x {m}");
+    }
+}
+
+#[test]
 fn dense_decode_full_sign_bits_and_offset_tails() {
     let c = ctx();
     let mut rng = Lcg(794);
@@ -2549,6 +2580,64 @@ fn vk_qmv_multi_matches_classic() {
 }
 
 #[test]
+fn vk_qwen4_flat_down_matches_per_token_bitwise() {
+    // Each routed slot owns its own activation, including when another token selects the same expert.
+    let c = ctx();
+    let (k, m, experts, used) = (512usize, 2048usize, 13usize, 8usize);
+    let mut rng = Lcg(0x00D0_574E);
+    let ids: Vec<u32> = (0..4 * used).map(|i| ((i / used * 3 + i % used * 5) % experts) as u32).collect();
+    let x: Vec<f32> = (0..ids.len() * k).map(|_| rng.f()).collect();
+    let bids = c.create_device_buffer((ids.len() * 4) as u64).unwrap();
+    let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
+    c.upload(&bids, 0, bytemuck::cast_slice(&ids)).unwrap();
+    c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
+    let y = c.create_device_buffer(((ids.len() * m + 4) * 4) as u64).unwrap();
+    for ty in [WType::Q4K, WType::Q5K, WType::Q6K] {
+        let weights = rand_weights(ty, k, m * experts, &mut rng);
+        let slice = weights.len() / experts;
+        let w = c.create_device_buffer(weights.len() as u64).unwrap();
+        c.upload(&w, 0, &weights).unwrap();
+        for rows in 2..=4 {
+            let count = used * rows;
+            let run = |batch: usize| {
+                let mut bits = vec![u32::MAX; ids.len() * m + 4];
+                c.upload(&y, 0, bytemuck::cast_slice(&bits)).unwrap();
+                let mut rec = c.begin();
+                for slot in (0..count).step_by(batch) {
+                    rec.qmv_id_batch(
+                        ty,
+                        &w,
+                        &bids,
+                        slot as u32,
+                        batch as u32,
+                        &bx,
+                        (slot * k) as u64,
+                        k as u32,
+                        &y,
+                        (slot * m) as u64,
+                        k as u32,
+                        m as u32,
+                        slice as u64,
+                    );
+                }
+                rec.finish_and_wait().unwrap();
+                c.download(&y, 0, bytemuck::cast_slice_mut(&mut bits)).unwrap();
+                assert!(bits[count * m..].iter().all(|&v| v == u32::MAX), "{ty:?} rows={rows} batch={batch}");
+                bits.truncate(count * m);
+                bits
+            };
+            let reference = run(used);
+            let flat = run(count);
+            assert!(reference.chunks_exact(m).all(|slot| slot.iter().any(|&v| f32::from_bits(v) != 0.0)));
+            for (i, (&a, &b)) in reference.iter().zip(&flat).enumerate() {
+                assert!(f32::from_bits(a).is_finite(), "{ty:?} rows={rows} index={i}");
+                assert_eq!(a, b, "{ty:?} rows={rows} slot={} output={}", i / m, i % m);
+            }
+        }
+    }
+}
+
+#[test]
 fn vk_qmv_id_matches_classic() {
     let c = VkContext::new().expect("vulkan init");
     let (k, m, n_exp, count) = (512usize, 33usize, 5usize, 3usize);
@@ -3820,6 +3909,73 @@ fn vk_kv_layout_attention_matches_rounded_reference() {
                 "nh {nh} nkv {nkv} hd {hd} pos0 {pos0} batch {batch}: max abs error {worst} (layout {:?})",
                 kv_mode()
             );
+        }
+    }
+}
+
+#[test]
+fn vk_decode_norm_matches_batched_with_offsets() {
+    const N: usize = 6656;
+    const EPS: f32 = 1e-5;
+    const CANARY: f32 = -8192.0;
+    let (xo, ro, wo, oo) = (4usize, 8usize, 12usize, 16usize);
+    let c = ctx();
+    let mut rng = Lcg(0x6656_1204);
+    let mut random = |len: usize| (0..len).map(|_| rng.f()).collect::<Vec<_>>();
+    let x = random(xo + 2 * N + 16);
+    let r = random(ro + 2 * N);
+    let w = random(wo + N);
+    let upload = |data: &[f32]| {
+        let buf = c.create_device_buffer(std::mem::size_of_val(data) as u64).unwrap();
+        c.upload(&buf, 0, bytemuck::cast_slice(data)).unwrap();
+        buf
+    };
+    let br = upload(&r);
+    let bw = upload(&w);
+    let run = |add: bool, batch: usize| {
+        let mut residual = x.clone();
+        let mut out = vec![CANARY; oo + 2 * N + 16];
+        let bx = upload(&x);
+        let bo = upload(&out);
+        let mut rec = c.begin();
+        rec.set_defer_barriers(true);
+        let (xi, ri, wi, oi, n) = (xo as u64, ro as u64, wo as u64, oo as u64, N as u32);
+        match (add, batch) {
+            (false, 1) => rec.rms_norm(&bx, xi, &bw, wi, &bo, oi, n, EPS),
+            (false, _) => rec.rms_norm_batch(&bx, xi, &bw, wi, &bo, oi, n, EPS, batch as u32),
+            (true, 1) => rec.add_rms_norm(&bx, xi, &br, ri, &bw, wi, &bo, oi, n, EPS),
+            (true, _) => rec.add_rms_norm_batch(&bx, xi, &br, ri, &bw, wi, &bo, oi, n, EPS, batch as u32),
+        }
+        rec.finish_and_read(&mut [
+            (&bx, 0, bytemuck::cast_slice_mut(&mut residual)),
+            (&bo, 0, bytemuck::cast_slice_mut(&mut out)),
+        ])
+        .unwrap();
+        for (i, &value) in residual.iter().enumerate() {
+            let expected = if add && (xo..xo + batch * N).contains(&i) {
+                x[i] + r[ro + i - xo]
+            } else {
+                x[i]
+            };
+            assert_eq!(value.to_bits(), expected.to_bits(), "residual add={add} batch={batch} at {i}");
+        }
+        for (i, &value) in out.iter().enumerate() {
+            if (oo..oo + batch * N).contains(&i) {
+                assert!(
+                    value.is_finite() && value != CANARY,
+                    "missing output add={add} batch={batch} at {i}"
+                );
+            } else {
+                assert_eq!(value.to_bits(), CANARY.to_bits(), "output canary add={add} batch={batch} at {i}");
+            }
+        }
+        out
+    };
+    for add in [false, true] {
+        let single = run(add, 1);
+        let batched = run(add, 2);
+        for i in 0..N {
+            assert_eq!(single[oo + i].to_bits(), batched[oo + i].to_bits(), "norm add={add} at {i}");
         }
     }
 }

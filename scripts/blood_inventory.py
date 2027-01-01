@@ -24,7 +24,7 @@ PORTABLE = "Portable inference"
 MIXED = "Executors and native interfaces"
 GPU = "GPU backends and shader source"
 APP = "CLI, API and application logic"
-PROTECTED = "Protected desktop and distribution"
+PROTECTED = "Desktop and distribution"
 TOOLS = "Development, tests and build"
 SCOPES = [PORTABLE, MIXED, GPU, APP, PROTECTED, TOOLS]
 
@@ -32,10 +32,18 @@ SCOPES = [PORTABLE, MIXED, GPU, APP, PROTECTED, TOOLS]
 # Files with portable policy alongside a device or OS boundary retain both classes.
 def classify(path):
     p = PurePosixPath(path)
+    if path == "crates/raptor-gguf/src/ggml_data.rs":
+        return PORTABLE, "U"
     if p.name == "package.blood" or p.suffix in (".toml", ".yml", ".yaml"):
         return TOOLS, "D"
+    if p.suffix == ".blood" and path.startswith("scripts/"):
+        return TOOLS, "A"
+    if p.suffix == ".blood" and (p.name in {"desktop.blood", "rich_text.blood"} or path.startswith("crates/raptor-package/")):
+        return PROTECTED, "A"
     if p.suffix == ".blood":
-        return (APP if p.name in {"requests.blood", "stream.blood"} else PORTABLE), "A"
+        return (APP if p.name in {"requests.blood", "stream.blood", "history.blood", "transport.blood", "starter.blood",
+                                  "relay.blood", "markup.blood", "document_parts.blood", "rtf.blood",
+                                  "hardware.blood", "switch.blood", "residency.blood"} else PORTABLE), "A"
     if path.startswith(("ci/", "scripts/", "experiments/", ".githooks/")):
         return TOOLS, "B/D"
     if "examples" in p.parts or "tests" in p.parts or p.name.endswith(("_tests.rs", "tests.rs", "hostile.rs")):
@@ -46,7 +54,7 @@ def classify(path):
         raise ValueError(f"Classify new source location: {path}")
     crate = p.parts[1].removeprefix("raptor-")
     if crate == "package" or (crate == "app" and "desktop" in p.parts):
-        return PROTECTED, "F"
+        return PROTECTED, "B/D"
     if crate == "app":
         return APP, "B/D"
     if crate == "server":
@@ -54,8 +62,6 @@ def classify(path):
             return APP, "C/D"
         return APP, "C/D" if {"routes", "documents"} & set(p.parts) else "B/D"
     if crate == "federation":
-        if p.name in ("oracle.rs", "raptor_llama_oracle.c"):
-            return MIXED, "C/D"
         return APP, "C/D"
     if crate == "sysfs":
         return MIXED, "D/E"
@@ -74,12 +80,10 @@ def classify(path):
     if crate == "kv":
         return PORTABLE, "B/D"
     if crate == "engine":
+        if p.name in {"stock.rs", "adapter.c"}:
+            return MIXED, "D"
         if p.name in {"request.rs", "stream.rs"}:
             return APP, "B/D"
-        if p.suffix == ".patch":
-            return GPU, "C/E" if p.name != "verify-kernels.patch" else "E"
-        if p.name in {"llama.rs", "bridge.cpp"}:
-            return MIXED, "C/D"
         if ({"hip_exec", "vk_exec", "qwen4_vk"} & set(p.parts)
                 or p.stem.endswith(("_vk", "_hip")) or p.name in {"hip_exec.rs", "vk_exec.rs"}):
             return MIXED, "C/E"
@@ -120,33 +124,10 @@ def dependency_data(manifests):
     return deps, locked
 
 
-def external_sources(directory, revision):
-    # Read only pinned Git objects. An existing build directory may contain local patches.
-    output = git("ls-tree", "-rlz", revision, "--", "src", "include", "common", "ggml", root=directory)
-    files = []
-    for line in output.split("\0"):
-        if not line:
-            continue
-        meta, path = line.split("\t", 1)
-        p = PurePosixPath(path)
-        if p.suffix not in {".cpp", ".c", ".h", ".hpp", ".cu", ".cuh", ".S", ".m", ".metal",
-                            ".cl", ".comp", ".glsl", ".wgsl", ".loom", ".idl"}:
-            continue
-        if path.startswith("ggml/src/ggml-") and len(p.parts) > 3:
-            group = p.parts[2]
-        else:
-            group = p.parts[0]
-        status = "C/D" if group in {"src", "include", "common", "ggml"} else "C/E"
-        files.append({"path": path, "group": group, "bytes": int(meta.split()[-1]), "status": status})
-    return files
-
-
-def inventory(directory=None):
+def inventory():
     paths = sorted(set(git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")) - {""})
-    files, manifests, exports, patches = [], {}, {}, {}
+    files, manifests, exports = [], {}, {}
     declarations, callbacks = defaultdict(list), defaultdict(list)
-    cpp = []
-    revision = None
     for path in paths:
         file = ROOT / path
         language = SPECIAL.get(file.name, SOURCES.get(file.suffix))
@@ -160,10 +141,6 @@ def inventory(directory=None):
                       "fallback": language == "Rust" and bool(re.search(r'not\(feature\s*=\s*"blood"\)', text))})
         if file.name == "Cargo.toml":
             manifests[path] = tomllib.loads(text)
-        if path == ENGINE + "llama/CMakeLists.txt":
-            revision = re.search(r'revision STREQUAL "([0-9a-f]{40})"', text)[1]
-        if language == "Patch":
-            patches[path] = re.findall(r'^\+\+\+ b/([^\n\t]+)', text, re.M)
         if language == "Blood":
             for symbol in re.findall(r'@export\("([^"]+)"\)', text):
                 if symbol in exports:
@@ -173,29 +150,19 @@ def inventory(directory=None):
         if language == "Rust":
             for symbol in re.findall(r'\bfn\s+(raptor_\w+)\s*\([^;{}]*?\)\s*[^;{}]*?;', text):
                 declarations[symbol].append(path)
-        if language == "C++":
-            cpp.extend(re.findall(r'^API .*?\b(rll_\w+)\s*\(', text, re.M))
+            # The self-contained installer resolves symbols from its own embedded image.
+            for symbol in re.findall(r'b"(raptor_\w+)"', text) if path == "crates/raptor-package/src/lib.rs" else []:
+                declarations[symbol].append(path)
     if missing := sorted(declarations.keys() - exports.keys()):
         raise ValueError(f"Missing Blood exports: {missing}")
-    if not revision:
-        raise ValueError("Missing pinned llama.cpp revision")
     dependencies, locks = dependency_data(manifests)
     report = {
         "files": files,
         "bindings": {s: {"blood": exports[s], "rust": sorted(declarations[s])} for s in sorted(exports)},
         "indirect": {p: names for p, names in callbacks.items() if names},
-        "bridge": sorted(cpp),
-        "patches": patches,
-        "revision": revision,
         "dependencies": dependencies,
         "external_packages": locks,
     }
-    if directory:
-        report["llama_files"] = external_sources(directory, revision)
-        upstream = {row["path"] for row in report["llama_files"]}
-        for patch, paths in patches.items():
-            if missing := sorted(set(paths) - upstream):
-                raise ValueError(f"Missing targets for {patch}: {missing}")
     return report
 
 
@@ -219,13 +186,13 @@ def render(report):
     for scope, rows in groups.items():
         summary(scope, rows)
     summary("Overall inference including GPU", groups[PORTABLE] + groups[MIXED] + groups[GPU])
-    summary("Application including protected code", groups[APP] + groups[PROTECTED])
+    summary("Application including desktop", groups[APP] + groups[PROTECTED])
     summary("All inventoried project source", files)
     counts = Counter(f["language"] for f in files)
     result.extend(["", "File counts by language include build inputs and test sources.", "",
                    ", ".join(f"{key} {val}" for key, val in sorted(counts.items())) + ".", "",
                    "## ABI index", "",
-                   f"The package declares {len(report['bindings'])} named exports. "
+                   f"The Blood packages declare {len(report['bindings'])} named exports. "
                    "Each row associates the exact export names with the Rust files declaring them. "
                    "An export without a Rust declaration may be used inside Blood.", "",
                    "| Blood source | Rust declarations | Symbols |", "| --- | --- | --- |"])
@@ -236,14 +203,9 @@ def render(report):
         callers = ", ".join(map(link, rust)) or "No direct declaration"
         names = ", ".join(f"`{s}`" for s in symbols)
         result.append(f"| {link(path)} | {callers} | {names} |")
-    result.extend(["", "### Indirect callbacks and vendor entry points", ""])
+    result.extend(["", "### Indirect callbacks", ""])
     for path, names in report["indirect"].items():
         result.append(f"- {link(path)} calls " + ", ".join(f"`{n}`" for n in names) + ".")
-    bridge = link(ENGINE + "llama/bridge.cpp")
-    result.append(f"- {bridge} exports " + ", ".join(f"`{n}`" for n in report["bridge"]) + ".")
-    result.extend(["", f"Vendor patches against llama.cpp revision `{report['revision']}`", ""])
-    for patch, targets in report["patches"].items():
-        result.append(f"- {link(patch)} changes " + ", ".join(f"`{p}`" for p in targets) + ".")
     result.extend(["", "## Dependency index", "",
                    "The direct dependency table includes optional and platform-specific edges. "
                    "Lockfile counts include all external package versions, including transitive and build dependencies. "
@@ -276,11 +238,8 @@ def main():
     mode.add_argument("--write", action="store_true", help="regenerate tables below the marker in the inventory")
     mode.add_argument("--check", action="store_true", help="fail if the committed tables need to be refreshed (default)")
     mode.add_argument("--json", action="store_true", help="print the full machine-readable inventory")
-    parser.add_argument("--llama-source", type=Path, help="include external source paths and sizes at the pinned Git revision in JSON")
     args = parser.parse_args()
-    if args.llama_source and not args.json:
-        parser.error("--llama-source requires --json")
-    data = inventory(args.llama_source)
+    data = inventory()
     if args.json:
         print(json.dumps(data, indent=2))
         return 0

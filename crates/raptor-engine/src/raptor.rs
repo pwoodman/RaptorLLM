@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 
 mod domains;
+#[cfg(feature = "blood")]
+mod drive;
 pub mod policy;
 pub use domains::{Calibration, Trace};
 
@@ -387,8 +389,13 @@ pub(crate) struct Drafter {
     pub digest: Option<String>,
     pub pack_key: String,
     pub prior_store: Option<policy::PriorStore>,
+    #[cfg(feature = "blood")]
+    index: drive::Table,
+    #[cfg(not(feature = "blood"))]
     rule_ids: HashMap<u8, HashMap<Vec<u32>, u32>>,
+    #[cfg(not(feature = "blood"))]
     rules: HashMap<Vec<u32>, Vec<u32>>,
+    #[cfg(not(feature = "blood"))]
     domains: domains::Tables,
     caps: Option<[u8; 4]>,
     pub estimated_bytes: u64,
@@ -396,37 +403,45 @@ pub(crate) struct Drafter {
 
 impl Drafter {
     pub fn new(pack: Pack, source: &'static str) -> Self {
-        let mut domains = domains::Tables::default();
         let count = pack.rules.len();
         let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&pack).expect("serializable pack")));
         let pack_version = pack_version(&hash).map(str::to_owned);
         let digest = std::env::var("RAPTOR_MEASURE").is_ok_and(|v| v == "1").then_some(hash.clone());
-        let mut rule_ids = HashMap::<u8, HashMap<Vec<u32>, u32>>::new();
-        for (index, (key, _)) in pack.rules.iter().enumerate() {
-            let profile = pack.profiles.get(index).copied().unwrap_or(0);
-            rule_ids.entry(profile).or_default().insert(key.clone(), index as u32);
-        }
-        let rules = if pack.caps.is_some() {
-            for (profile, (key, value)) in pack.profiles.into_iter().zip(pack.rules) {
-                domains.entry(profile).or_default().insert(key, value);
+        #[cfg(feature = "blood")]
+        let index = drive::Table::new(&pack.rules, &pack.profiles, true);
+        #[cfg(feature = "blood")]
+        let estimated_bytes = index.bytes();
+        #[cfg(not(feature = "blood"))]
+        let (rules, rule_ids, domains, estimated_bytes) = {
+            let mut domains = domains::Tables::default();
+            let mut rule_ids = HashMap::<u8, HashMap<Vec<u32>, u32>>::new();
+            for (index, (key, _)) in pack.rules.iter().enumerate() {
+                let profile = pack.profiles.get(index).copied().unwrap_or(0);
+                rule_ids.entry(profile).or_default().insert(key.clone(), index as u32);
             }
-            HashMap::new()
-        } else {
-            pack.rules.into_iter().collect()
-        };
-        let estimated_bytes = std::iter::once(&rules)
-            .chain(domains.values())
-            .map(|map| {
-                map.capacity() * std::mem::size_of::<(Vec<u32>, Vec<u32>)>()
-                    + map.iter().map(|(k, v)| (k.capacity() + v.capacity()) * 4).sum::<usize>()
-            })
-            .sum::<usize>()
-            + rule_ids
-                .values()
+            let rules = if pack.caps.is_some() {
+                for (profile, (key, value)) in pack.profiles.into_iter().zip(pack.rules) {
+                    domains.entry(profile).or_default().insert(key, value);
+                }
+                HashMap::new()
+            } else {
+                pack.rules.into_iter().collect()
+            };
+            let estimated_bytes = std::iter::once(&rules)
+                .chain(domains.values())
                 .map(|map| {
-                    map.capacity() * std::mem::size_of::<(Vec<u32>, u32)>() + map.keys().map(|key| key.capacity() * 4).sum::<usize>()
+                    map.capacity() * std::mem::size_of::<(Vec<u32>, Vec<u32>)>()
+                        + map.iter().map(|(k, v)| (k.capacity() + v.capacity()) * 4).sum::<usize>()
                 })
-                .sum::<usize>();
+                .sum::<usize>()
+                + rule_ids
+                    .values()
+                    .map(|map| {
+                        map.capacity() * std::mem::size_of::<(Vec<u32>, u32)>() + map.keys().map(|key| key.capacity() * 4).sum::<usize>()
+                    })
+                    .sum::<usize>();
+            (rules, rule_ids, domains, estimated_bytes)
+        };
         let stats = Stats {
             version: crate::release_version(),
             pack_version,
@@ -441,10 +456,15 @@ impl Drafter {
             digest,
             pack_key: hash,
             prior_store: None,
-            rule_ids,
             stats,
-            domains,
             caps: pack.caps,
+            #[cfg(feature = "blood")]
+            index,
+            #[cfg(not(feature = "blood"))]
+            rule_ids,
+            #[cfg(not(feature = "blood"))]
+            domains,
+            #[cfg(not(feature = "blood"))]
             rules,
             estimated_bytes: estimated_bytes as u64,
         }
@@ -456,6 +476,15 @@ impl Drafter {
         self.propose_attributed(tokens, cap, native).map(|proposal| proposal.tokens)
     }
 
+    #[cfg(feature = "blood")]
+    pub fn propose_attributed(&self, tokens: &[u32], cap: usize, native: Option<(usize, usize)>) -> Option<policy::Proposal> {
+        if self.caps.is_some() {
+            return None;
+        }
+        self.index.legacy(tokens, cap, self.target.min_match(), native)
+    }
+
+    #[cfg(not(feature = "blood"))]
     pub fn propose_attributed(&self, tokens: &[u32], cap: usize, native: Option<(usize, usize)>) -> Option<policy::Proposal> {
         if cap < 2 || tokens.len() < self.target.min_match() {
             return None;

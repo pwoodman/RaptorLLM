@@ -202,7 +202,7 @@ impl Round {
 }
 
 #[cfg(feature = "blood")]
-fn execute<T, F: FnMut(&mut T) -> Result<bool, EngineError>>(
+pub(super) fn execute<T, F: FnMut(&mut T) -> Result<bool, EngineError>>(
     run: &mut F,
     launch: impl FnOnce(unsafe extern "C" fn(*mut (), &mut T) -> bool, *mut ()) -> bool,
 ) -> Result<(), EngineError> {

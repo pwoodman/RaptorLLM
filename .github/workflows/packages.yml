@@ -19,10 +19,8 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, platform: x64, task: test }
-          - { os: windows-11-arm, platform: arm64, task: test }
           - { os: ubuntu-22.04, platform: linux, task: test }
           - { os: windows-latest, platform: x64, task: build }
-          - { os: windows-11-arm, platform: arm64, task: build }
           - { os: ubuntu-22.04, platform: linux, task: build }
     runs-on: ${{ matrix.os }}
     steps:
@@ -70,16 +68,31 @@ jobs:
         run: "python ci/run_nextest.py --locked -p raptor-server --lib drive::"
       - if: matrix.task == 'test'
         run: python ci/run_nextest.py --locked -p raptor-server --test model_folders --test sharing --test-threads=1
+      - name: Install LLVM for Blood on Jammy
+        if: runner.os == 'Linux' && matrix.task == 'build'
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/llvm.asc"
+          curl --fail --location --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key -o "$key"
+          test "$(gpg --show-keys --with-colons "$key" | awk -F: '$1=="pub"{pub=1} $1=="fpr" && pub{print $10;pub=0}')" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          sudo install -m 644 "$key" /usr/share/keyrings/llvm.asc
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main' | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-22 llvm-22 lld-22
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+      - name: Verify Blood compiler and fetch locked distribution dependencies
+        if: matrix.task == 'build'
+        run: python -B ci/setup_blood.py
       - if: runner.os == 'Linux' && matrix.task == 'build'
-        run: cargo build --locked --release -p raptor-app -p raptor-package
+        run: cargo build --locked --release -p raptor-app -p raptor-package --features raptor-app/blood,raptor-package/blood
       - if: runner.os == 'Windows' && matrix.task == 'build'
         shell: pwsh
         run: |
-          $triple = if ('${{ matrix.platform }}' -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
+          $triple = 'x86_64-pc-windows-msvc'
           Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
           $env:RUSTFLAGS = '-C target-feature=+crt-static'
-          cargo build --locked --release --target $triple -p raptor-app -p raptor-package
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:CARGO_BUILD_TARGET = $triple
+          ./scripts/build_blood.ps1
       - name: Package and verify Windows
         if: runner.os == 'Windows' && matrix.task == 'build'
         shell: pwsh
@@ -89,7 +102,7 @@ jobs:
           RAPTOR_WINDOWS_ARCH: ${{ matrix.platform }}
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:TAG = $env:GITHUB_REF_NAME }
-          $triple = if ('${{ matrix.platform }}' -eq 'x64') { 'x86_64-pc-windows-msvc' } else { 'aarch64-pc-windows-msvc' }
+          $triple = 'x86_64-pc-windows-msvc'
           $env:RAPTOR_WINDOWS_BUILD_DIR = "target/$triple/release"
           & "$env:RAPTOR_WINDOWS_BUILD_DIR/raptor-notices.exe" target/THIRD-PARTY-LICENSES.txt $triple
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -112,6 +125,7 @@ jobs:
           grep -Fx 'pkgname = raptorllm' target/arch/.PKGINFO
           grep -Fx 'depend = libxkbcommon-x11' target/arch/.PKGINFO
           for folder in target/ubuntu target/arch; do
+            test -s "$folder/usr/share/doc/raptorllm/blood/LICENSE"
             desktop-file-validate "$folder/usr/share/applications/raptorllm.desktop"
             for program in RaptorLLM raptor-cli raptor-server; do
               cmp target/release/"$program" "$folder/usr/bin/$program"

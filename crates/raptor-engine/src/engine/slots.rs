@@ -725,101 +725,86 @@ impl NativeEngine {
         };
         let n_slots = batch_plan::plan(slots, plans, self.max_ctx, self.pager_epoch);
         let mut need_fwd: Vec<usize> = Vec::with_capacity(slots.len());
-        for (i, (s, plan)) in slots.iter_mut().zip(plans).enumerate() {
-            if plan.done {
-                continue;
-            }
-            if plan.invalid {
-                return Err(EngineError::Context("active slot invalidated by clear_kv".into()));
-            }
-            if !plan.sample {
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
+        batch_plan::execute(plans, n_slots, |action| {
+            let i = action.index;
+            let s = &mut slots[i];
+            match action.op {
+                batch_plan::INVALID => return Err(EngineError::Context("active slot invalidated by clear_kv".into())),
+                batch_plan::SAMPLE => {
+                    action.ready = false;
+                    let raw_logits = s.lp_k.map(|_| s.logits.clone());
+                    let next_tok = if let Some(ft) = s.forced_tok.take() {
+                        ft
+                    } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+                        forced
+                    } else {
+                        if let Some(jg) = &s.json_g {
+                            jg.mask_logits(&self.tokenizer, &mut s.logits);
+                        }
+                        s.sampler.sample(&mut s.logits)
+                    };
+                    if let (Some(k), Some(raw)) = (s.lp_k, &raw_logits) {
+                        s.logprobs.push(token_logprob(&self.tokenizer, raw, next_tok, k));
+                    }
+                    if self.tokenizer.is_eog(next_tok) {
+                        s.finish_eog(i, &mut on_token);
+                        return Ok(true);
+                    }
+                    s.sampler.accept(next_tok);
+                    if let Some(tg) = &mut s.think_gov {
+                        tg.observe(next_tok);
+                    }
+                    let bytes = self.tokenizer.token_bytes_ref(next_tok);
+                    if let Some(jg) = &mut s.json_g {
+                        jg.observe(next_tok, bytes);
+                    }
+                    let piece = s.detok.push(bytes);
+                    s.first_token_at.get_or_insert_with(Instant::now);
+                    s.gen_tokens.push(next_tok);
+                    s.tokens.push(next_tok);
+                    let mut keep = true;
+                    let stopped = s.stopf.push_with(&piece, |emit| {
+                        s.full_text.push_str(emit);
+                        keep = on_token(i, next_tok, emit);
+                    });
+                    if stopped {
+                        s.finish = FinishReason::Stop;
+                        s.done = true;
+                        return Ok(true);
+                    }
+                    if !keep {
+                        s.finish = FinishReason::Cancelled;
+                        s.done = true;
+                        return Ok(true);
+                    }
+                    action.ready = true;
                 }
-                continue;
-            }
-            let raw_logits = s.lp_k.map(|_| s.logits.clone());
-            let next_tok = if let Some(ft) = s.forced_tok.take() {
-                ft
-            } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
-                forced
-            } else {
-                if let Some(jg) = &s.json_g {
-                    jg.mask_logits(&self.tokenizer, &mut s.logits);
+                batch_plan::RESERVE => {
+                    while s.pages.len() < action.needed {
+                        let Some(page) = self.pager.alloc_page() else {
+                            action.ready = false;
+                            return Ok(true);
+                        };
+                        s.pages.push(page);
+                    }
+                    need_fwd.push(i);
+                    action.ready = true;
                 }
-                s.sampler.sample(&mut s.logits)
-            };
-            if let (Some(k), Some(raw)) = (s.lp_k, &raw_logits) {
-                s.logprobs.push(token_logprob(&self.tokenizer, raw, next_tok, k));
-            }
-            if self.tokenizer.is_eog(next_tok) {
-                s.finish_eog(i, &mut on_token);
-                continue;
-            }
-            s.sampler.accept(next_tok);
-            if let Some(tg) = &mut s.think_gov {
-                tg.observe(next_tok);
-            }
-            let bytes = self.tokenizer.token_bytes_ref(next_tok);
-            if let Some(jg) = &mut s.json_g {
-                jg.observe(next_tok, bytes);
-            }
-            let piece = s.detok.push(bytes);
-            s.first_token_at.get_or_insert_with(Instant::now);
-            s.gen_tokens.push(next_tok);
-            s.tokens.push(next_tok);
-            let mut keep = true;
-            let stopped = s.stopf.push_with(&piece, |emit| {
-                s.full_text.push_str(emit);
-                keep = on_token(i, next_tok, emit);
-            });
-            if stopped {
-                s.finish = FinishReason::Stop;
-                s.done = true;
-                continue;
-            }
-            if !keep {
-                s.finish = FinishReason::Cancelled;
-                s.done = true;
-                continue;
-            }
-            if !plan.forward {
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
-                }
-                continue;
-            }
-            let need = plan.needed;
-            let mut exhausted = false;
-            while s.pages.len() < need {
-                match self.pager.alloc_page() {
-                    Some(pg) => s.pages.push(pg),
-                    None => {
-                        exhausted = true;
-                        break;
+                batch_plan::EXHAUSTED => return Err(EngineError::KvExhausted),
+                batch_plan::DRAIN | batch_plan::SHORTEN => {
+                    if action.op == batch_plan::SHORTEN {
+                        s.finish = FinishReason::Length;
+                    }
+                    s.done = true;
+                    let tail = s.drain_tail();
+                    if !tail.is_empty() {
+                        let _ = on_token(i, 0, &tail);
                     }
                 }
+                _ => return Err(EngineError::Backend("invalid slot operation".into())),
             }
-            if exhausted {
-                // Out of KV pages: with other sequences in flight, end this one at its current length
-                // (its pages return to the pool when it closes) instead of failing the whole batch.
-                if n_slots < 2 {
-                    return Err(EngineError::KvExhausted);
-                }
-                s.finish = FinishReason::Length;
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
-                }
-                continue;
-            }
-            need_fwd.push(i);
-        }
+            Ok(true)
+        })?;
 
         invalidate_interleaved(slots, &need_fwd, self.hybrid_pending);
         // Verify each eligible sequence separately. The executor's multi-slot

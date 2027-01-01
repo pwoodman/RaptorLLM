@@ -4,12 +4,10 @@
 flowchart TD
     Clients["Clients: OpenAI / Anthropic SDKs, Claude Code, Web UI, raptor top"] --> Server["raptor-server: axum HTTP + SSE, batcher, power governor"]
     Server --> Engine["raptor-engine: model executors, sampler, MTP, prefix cache"]
-    Server --> Fed["raptor-federation: llama-server bridge, fleet bridge, parity oracle"]
+    Server --> Fed["raptor-federation: fleet connections and HIP probe"]
     Server --> Sysfs["raptor-sysfs: amdgpu telemetry, VRAM budget, idle sleep"]
     Engine --> Tok["raptor-tok: tokenizers, chat templates, JSON grammar"]
     Engine --> Blood["raptor-blood (optional)"]
-    Blood --> Vendor["Borrowed HIP or CUDA function table"]
-    Vendor --> Bridge["llama.cpp and ggml"]
     Tok --> Blood
     GGUF --> Blood
     Engine --> KV["raptor-kv: paged KV allocator, radix prefix tree, disk cache"]
@@ -23,7 +21,7 @@ flowchart TD
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `raptor-blood` | Shared [Blood library](BLOOD.md#execution-boundaries) for the single-request generation loop, sampling, prefix paging, stop filtering, placement, JSON parsing, reasoning limits, token merging and GGUF validation. Blood compiles Qwen4 chunk schedules, plans attention and rollback, sizes Vulkan scratch, drives vendor calls and selects streaming and queue transitions. See the [hardware contract](BLOOD-HARDWARE.md) and [migration inventory](BLOOD-MIGRATION.md). |
+| `raptor-blood` | Shared [Blood library](BLOOD.md#execution-boundaries) for the single-request generation loop, sampling, prefix paging, stop filtering, placement, JSON parsing, reasoning limits, token merging and GGUF validation. Blood compiles Qwen4 chunk schedules, plans attention and rollback, sizes Vulkan scratch, drives desktop transitions and selects streaming and queue transitions. See the [hardware contract](BLOOD-HARDWARE.md) and [migration inventory](BLOOD-MIGRATION.md). |
 | `raptor-gguf` | Zero-copy `mmap` GGUF v2/v3 parsing (validated against malformed files), reference dequantization for all formats, the model catalog and `models-preset.ini`. |
 | `raptor-tok` | SentencePiece and byte-level BPE tokenizers (pre-tokenizers matching llama.cpp's), chat templates (built-in plus the model's own Jinja template), the reasoning-budget governor and the JSON grammar used for JSON mode. |
 | `raptor-kv` | The paged KV allocator (16-token pages), the radix tree that shares prompt prefixes between requests, and the disk-backed prefix cache. |
@@ -32,7 +30,7 @@ flowchart TD
 | `raptor-cpu` | CPU kernels (AVX2/FMA build flags): quantized matvecs and transformer ops, used by the CPU backend, as the reference in tests, and for MoE experts offloaded to the CPU. |
 | `raptor-engine` | Model loading and execution: one executor per backend and model family, the generation loop, sampling, speculative decoding and prefix reuse. |
 | `raptor-server` | The HTTP API, request batching, model residency and idle sleep. |
-| `raptor-federation` | The `llama-server` bridge for architectures RaptorLLM does not implement, the fleet bridge, and the llama.cpp logit oracle used by `raptor parity-test`. |
+| `raptor-federation` | HIP discovery, explicit fleet connections and native CPU/Vulkan logit comparisons. |
 | `raptor-sysfs` | `amdgpu` sysfs / hwmon telemetry (VRAM, GTT, power, temperature, load) and the VRAM / idle governor. |
 | `raptor-app` | The `raptor-server` server binary and the `raptor` command line. |
 
@@ -161,19 +159,7 @@ The host supplies the selected template and model flags, performs file and netwo
 over the original unpenalized row, with caller storage bounded by the requested number of alternatives.
 Sampling masks and penalties affect the draw separately.
 
-The optional [llama.cpp backend](BLOOD.md) uses Blood dispatch to choose a vendor runtime for the selected
-Vulkan adapter. The C++ bridge runs HIP or CUDA in the same process. It owns a single contiguous sequence
-and paired DFlash2 context. At the next position it trims rejected rows from both caches. By default a new request
-clears both contexts. An opt-in prefix mode requires coverage in both live caches. Blood drives text prefill,
-single-request phases, prefix acceptance, rollback decisions and stop matching. Rust polls cancellation,
-owns native handles and delivers emitted text. Batched HIP logits can differ from serial logits on the
-same token prefix. See the [forced-prefix checks](DECODE-EXPERIMENTS.md#forced-prefix-comparison). The target
-sampler verifies greedy proposals against the target logits even when target sampling is enabled.
-For unconstrained requests it borrows contiguous verification rows from llama.cpp and stops at the first mismatch.
-Blood applies repetition, presence and frequency penalties to each visited row using the tail of committed
-history followed by the matching proposals. Only emission commits tokens. The next selected token is
-carried into the regular emission loop. The [timing gate](../crates/raptor-engine/blood/pace.blood) can
-pause expensive speculative passes after a run of poor matches and retry later.
+The native host has no external inference fallback. The [official Windows runtime](OFFICIAL-RUNTIME.md) is an explicit in-process executor with one contiguous sequence per context. Vulkan is the default. CPU and HIP remain available for supported architectures. A missing executor yields an explicit error before model replacement. The [Blood product build](BLOOD.md#desktop-and-distribution) shares the same native model engine across the desktop, CLI and API.
 
 Models without an MTP or DFlash drafter use **prompt lookup** instead: the most recent earlier occurrence of the
 current n-gram in the prompt and output so far proposes following tokens (3 on recurrent/hybrid models including

@@ -7,11 +7,15 @@ fn main() {
     if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return;
     }
-    for key in ["BLOOD", "BLOOD_CC", "BLOOD_CPU"] {
+    for key in ["BLOOD", "BLOOD_CC", "BLOOD_CPU", "BLOOD_LLVM_BIN"] {
         println!("cargo:rerun-if-env-changed={key}");
     }
     let target = env::var("TARGET").unwrap();
-    assert_eq!(target, env::var("HOST").unwrap(), "Blood builds require a native toolchain");
+    let cross = target != env::var("HOST").unwrap();
+    assert!(
+        !cross || target == "x86_64-unknown-linux-gnu",
+        "Only x86-64 Linux builds can cross-compile the Blood static library"
+    );
     let (kind, file, link) = match target.as_str() {
         "x86_64-pc-windows-gnu" | "x86_64-pc-windows-msvc" => ("cdylib", "raptor_blood.dll", "dylib"),
         "x86_64-unknown-linux-gnu" => ("staticlib", "libraptor_blood.a", "static"),
@@ -19,6 +23,11 @@ fn main() {
     };
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut compiler = Command::new(env::var_os("BLOOD").unwrap_or_else(|| "blood".into()));
+    if cross {
+        // Avoid host-specific extensions. Blood emits ELF objects and uses
+        // llvm-ar. The Rust target linker supplies libc and the other OS APIs.
+        compiler.env("BLOOD_CPU", "generic");
+    }
     if target.contains("windows") {
         // Blood 0.0.27 links the dynamic CRT by default. Our portable package
         // must run on a clean machine without the VC++ redistributable.
@@ -27,10 +36,15 @@ fn main() {
             "libcmt.lib libvcruntime.lib libucrt.lib /nodefaultlib:msvcrt.lib /nodefaultlib:vcruntime.lib /nodefaultlib:ucrt.lib",
         );
     }
-    let status = compiler
+    compiler
         .current_dir(".")
         .env_remove("BLOOD_DB")
-        .args(["--frozen", "build", "raptor", "--release", "--emit", kind, "--emit-header"])
+        .args(["--frozen", "build", "raptor", "--release", "--emit", kind]);
+    if cross {
+        compiler.args(["--target", &target]);
+    }
+    let status = compiler
+        .arg("--emit-header")
         .arg(out.join("raptor.h"))
         .arg("-o")
         .arg(out.join(file))

@@ -44,6 +44,12 @@ pub mod profile;
 mod round;
 mod slots;
 mod speculation_mask;
+#[cfg(all(
+    any(windows, all(target_os = "linux", target_env = "gnu")),
+    target_arch = "x86_64",
+    feature = "vulkan"
+))]
+mod stock;
 
 /// Keep the loader's rollback reservation in sync with the generation loop.
 pub(crate) fn mtp_draft_depth() -> usize {
@@ -716,6 +722,20 @@ impl NativeEngine {
     ) -> Result<Self, EngineError> {
         #[cfg(not(feature = "vulkan"))]
         let _ = catalog_dflash;
+        let stock_dir = std::env::var_os("RAPTOR_STOCK_DIR").map(PathBuf::from);
+        if let Some(dir) = &stock_dir {
+            if !cfg!(all(
+                any(windows, all(target_os = "linux", target_env = "gnu")),
+                target_arch = "x86_64",
+                feature = "vulkan"
+            )) || opts.backend == BackendKind::Hip
+                || !dir.is_absolute()
+            {
+                return Err(EngineError::Unsupported(
+                    "RAPTOR_STOCK_DIR requires an absolute path, CPU or Vulkan, and an x86-64 Windows or GNU/Linux Vulkan build".into(),
+                ));
+            }
+        }
         let start = Instant::now();
         let model_path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
         let model_revision = raptor_gguf::digest::model_revision(path.as_ref()).map_err(|e| EngineError::Gguf(e.to_string()))?;
@@ -730,7 +750,9 @@ impl NativeEngine {
         let g = Arc::new(gf);
         let cfg = ModelConfig::from_gguf(&g)?;
         let mut opts = opts;
-        opts.backend = effective_backend(&g, &cfg, opts.backend, true);
+        if stock_dir.is_none() {
+            opts.backend = effective_backend(&g, &cfg, opts.backend, true);
+        }
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
@@ -739,6 +761,11 @@ impl NativeEngine {
             DraftChoice::Off => false,
             DraftChoice::Model { .. } => true,
         };
+        if stock_dir.is_some() && (wants_draft || catalog_dflash.is_some() || cfg.canvas.is_some()) {
+            return Err(EngineError::Unsupported(
+                "stock llama.cpp accepts text without an external drafter".into(),
+            ));
+        }
         if wants_draft && cfg.is_hybrid {
             eprintln!("raptor: draft model ignored: draft models are not supported on hybrid (recurrent) models yet");
         }
@@ -747,7 +774,12 @@ impl NativeEngine {
         } else {
             None
         };
-        let prompt_lookup_on = std::env::var("RAPTOR_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
+        let lookup = std::env::var("RAPTOR_PROMPT_LOOKUP");
+        let prompt_lookup_on = if stock_dir.is_some() {
+            !cfg.is_hybrid && lookup.as_deref() == Ok("1")
+        } else {
+            lookup.as_deref() != Ok("0")
+        };
         let draft_cap = if draft.is_some() {
             match &draft_choice {
                 DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
@@ -760,7 +792,11 @@ impl NativeEngine {
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         #[cfg(feature = "vulkan")]
-        let dflash_path = if draft.is_none() && (!cfg.is_hybrid || cfg.arch == "lfm3") && matches!(opts.backend, BackendKind::Vulkan) {
+        let dflash_path = if stock_dir.is_none()
+            && draft.is_none()
+            && (!cfg.is_hybrid || cfg.arch == "lfm3")
+            && matches!(opts.backend, BackendKind::Vulkan)
+        {
             crate::dflash::resolve(&model_path, catalog_dflash)
         } else {
             None
@@ -822,21 +858,24 @@ impl NativeEngine {
             }
         }
         let planned_at = Instant::now();
-        let mut alternate: Option<Box<dyn Executor>> = None;
-        if let Ok(mode) = std::env::var("RAPTOR_LLAMA_BACKEND") {
-            if matches!(opts.backend, BackendKind::Vulkan) && !mode.is_empty() {
-                #[cfg(all(feature = "blood", feature = "vulkan"))]
-                {
-                    alternate = crate::llama::select(&mode, &model_path, &cfg, max_ctx, wants_draft, dflash_path.as_deref())?;
-                }
-                #[cfg(not(all(feature = "blood", feature = "vulkan")))]
-                if mode != "auto" {
-                    return Err(EngineError::Backend("llama.cpp requires a Blood + Vulkan build".into()));
-                }
-            }
-        }
-        let mut exec: Box<dyn Executor> = if let Some(backend) = alternate.take() {
-            backend
+        #[cfg(all(
+            any(windows, all(target_os = "linux", target_env = "gnu")),
+            target_arch = "x86_64",
+            feature = "vulkan"
+        ))]
+        let stock = stock_dir
+            .as_deref()
+            .map(|dir| stock::Stock::open(dir, &model_path, &g, &cfg, max_ctx, kv_bytes, opts.backend))
+            .transpose()?;
+        #[cfg(not(all(
+            any(windows, all(target_os = "linux", target_env = "gnu")),
+            target_arch = "x86_64",
+            feature = "vulkan"
+        )))]
+        let stock: Option<Box<dyn Executor>> = None;
+        let mut exec: Box<dyn Executor> = if let Some(engine) = stock {
+            progress(1, 1);
+            engine
         } else if cfg.arch.starts_with("nemotron_h") {
             match opts.backend {
                 #[cfg(feature = "vulkan")]
@@ -998,7 +1037,8 @@ impl NativeEngine {
             let leases = crate::swa_pool::SwaLeases::new(p.n_leases);
             (p, leases)
         });
-        let allow_mtp = !exec.contiguous_kv()
+        let allow_mtp = stock_dir.is_none()
+            && !exec.contiguous_kv()
             && std::env::var_os("RAPTOR_DISABLE_MTP").is_none()
             && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip);
         let mut mtp = if allow_mtp {
@@ -1096,6 +1136,8 @@ impl NativeEngine {
                 let mut df = crate::dflash::DFlashDrafter::try_load(dflash_path.as_deref()?, cfg.n_embd, cfg.n_vocab, cfg.n_layer, shared)?;
                 if cfg.is_hybrid {
                     df.short_drafts(HYBRID_DFLASH_DRAFTS);
+                } else {
+                    df.configure_dense_proposals();
                 }
                 exec.set_layer_taps(df.target_layers(), df.sliding_window());
                 draft_cap = df.max_drafts();
@@ -1105,7 +1147,10 @@ impl NativeEngine {
         } else {
             None
         };
-        let raptor = if !exec.contiguous_kv()
+        // Upstream can verify and rewind a dense sequence only if it
+        // advertised multiple rows. The reservation below also excludes
+        // single-token prediction heads and unsupported attention windows.
+        let raptor = if (!contiguous || (stock_dir.is_some() && !cfg.is_hybrid && !native_mtp))
             && crate::raptor::available()
             && !cpu
             && matches!(opts.backend, BackendKind::Vulkan)
@@ -1160,7 +1205,7 @@ impl NativeEngine {
             verify_stop_rollbacks: 0,
             verify_cap,
             raptor,
-            prompt_lookup: std::env::var("RAPTOR_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
+            prompt_lookup: prompt_lookup_on,
             lookup_gate: LookupGate::default(),
             self_gate: Default::default(),
             draft,

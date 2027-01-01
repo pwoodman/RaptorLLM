@@ -17,6 +17,7 @@ fn main() {
     )
     .unwrap();
     let shaders = [
+        "q4_rows",
         "rms_norm",
         "add_rms_norm",
         "add",
@@ -194,6 +195,13 @@ fn main() {
         .success()
     {
         println!("cargo:rustc-cfg=raptor_coop");
+        for (name, grouped) in [("coop_iq3_s_lds", false), ("coop_group_iq3_s_lds", true)] {
+            let mut flags = vec!["-DIQ3_S".into(), "-DSTAGE_IQ3_GRID".into()];
+            if grouped {
+                flags.push("-DGROUPED".into());
+            }
+            jobs.push((name.into(), "shaders/qmm_coop.comp".into(), flags));
+        }
         for format in ["IQ2_S", "IQ3_S", "IQ3_XXS", "Q4_K", "Q5_K", "IQ4_XS", "Q8_0"] {
             jobs.push((
                 format!("coop_{}", format.to_ascii_lowercase()),

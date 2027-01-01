@@ -163,12 +163,8 @@ async fn idle_setting_defaults_to_fifteen_minutes_and_survives_restart() {
 }
 
 fn find_test_tinyllama() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let candidates = [
-        PathBuf::from(&home).join("models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"),
-        PathBuf::from(&home).join("Projeler/mergen/models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+    let path = PathBuf::from(crate::test_fixtures::root()?).join("models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf");
+    path.is_file().then_some(path)
 }
 
 #[tokio::test]
@@ -646,7 +642,7 @@ fn image_parts_and_seed_helpers() {
 #[tokio::test]
 async fn openai_seed_n_and_unsupported_inputs() {
     let _gpu = GPU_TEST_LOCK.lock().await;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
     if !model_path.exists() {
         return;
@@ -707,7 +703,7 @@ async fn openai_seed_n_and_unsupported_inputs() {
 #[tokio::test]
 async fn openai_json_schema_is_enforced() {
     let _gpu = GPU_TEST_LOCK.lock().await;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
     if !model_path.exists() {
         return;
@@ -760,7 +756,7 @@ async fn openai_json_schema_is_enforced() {
 #[tokio::test]
 async fn openai_logprobs() {
     let _gpu = GPU_TEST_LOCK.lock().await;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     let model_path = PathBuf::from(&home).join("models/minicpm5-2b-abliterated-Q4_K_M.gguf");
     if !model_path.exists() {
         return;
@@ -840,7 +836,7 @@ async fn chat_with_images_native_qwen3vl_hip() {
 async fn image_chat_roundtrip(backend: BackendKind) {
     let _gpu = GPU_TEST_LOCK.lock().await;
     use base64::Engine as _;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     let dir = PathBuf::from(&home).join("models/qwen3-vl-2b");
     if !dir.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf").exists() || !dir.join("mmproj-Qwen3VL-2B-Instruct-F16.gguf").exists() {
         return;
@@ -1114,7 +1110,8 @@ fn draft_choice_resolution_from_presets() {
 /// Gemma 4's own template renders our tool declarations, calls and results (skipped without the model).
 #[test]
 fn gemma4_template_renders_native_tool_turns() {
-    let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("models/gemma-4-12b-it-Q4_K_M.gguf");
+    let Some(home) = crate::test_fixtures::root() else { return };
+    let path = std::path::PathBuf::from(home).join("models/gemma-4-12b-it-Q4_K_M.gguf");
     if !path.exists() {
         eprintln!("skipping: {} not found", path.display());
         return;

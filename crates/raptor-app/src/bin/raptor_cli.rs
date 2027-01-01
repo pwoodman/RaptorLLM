@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use raptor_engine::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
-use raptor_federation::{cosine_similarity, eval_with_llama_oracle, hip_probe, StrataBridge};
+use raptor_federation::{cosine_similarity, hip_probe};
 use raptor_gguf::catalog::scan;
 use raptor_gguf::preset::Presets;
 use raptor_server::CliTrace;
@@ -69,7 +69,7 @@ enum Cmd {
         /// Verify and use this Raptor Drive pack for this request only
         #[arg(long)]
         drive_pack: Option<PathBuf>,
-        /// Require this DFlash GGUF on Vulkan or llama.cpp. Overrides sibling discovery for this run.
+        /// Require this DFlash GGUF on Vulkan. Overrides sibling discovery for this run.
         #[arg(long, conflicts_with_all = ["plain", "drive_pack"])]
         dflash_model: Option<PathBuf>,
         /// Draft greedily like BloodInference, or sample proposals and use rejection sampling
@@ -93,8 +93,8 @@ enum Cmd {
         /// Most tokens to generate [default: until the model is done or the context is full; 64 with --raw]
         #[arg(long)]
         max_tokens: Option<usize>,
-        #[arg(long, default_value = "llama-auto")]
-        /// llama-auto uses packaged GPU backends for DFlash2. Also vk, hip, cpu, llama-hip or llama-cuda
+        /// Native inference backend.
+        #[arg(long, default_value = "vk", value_parser = ["vk", "vulkan", "hip", "cpu"])]
         backend: String,
         #[arg(long, default_value_t = 0.0)]
         temp: f32,
@@ -151,7 +151,7 @@ enum Cmd {
         #[arg(long, default_value_t = 64)]
         steps: usize,
     },
-    /// Compare native Vulkan & CPU AVX2 logits against libllama.so C oracle
+    /// Compare native Vulkan & CPU AVX2 logits against each other
     ParityTest {
         #[arg(long)]
         model: PathBuf,
@@ -163,10 +163,6 @@ enum Cmd {
         /// training distribution).
         #[arg(long, default_value_t = 0.999)]
         min_cos: f64,
-        /// Minimum logit cosine similarity of either RaptorLLM path against libllama. Looser: llama.cpp quantizes
-        /// activations its own way (healthy builds score 0.995-0.9997, Qwen3-4B lowest).
-        #[arg(long, default_value_t = 0.99)]
-        min_cos_ref: f64,
     },
     /// Print the token ids of a text with a GGUF model's tokenizer (BOS added, special tokens parsed)
     Tokenize {
@@ -342,7 +338,6 @@ fn top_k_str(logits: &[f32], tok: &raptor_tok::Tokenizer, k: usize) -> String {
 }
 
 fn main() -> Result<()> {
-    raptor_server::legacy::migrate_env();
     // Windows has no $HOME; the rest of the workspace derives config/cache paths from it. Set it before
     // the runtime spawns worker threads: mutating the environment afterwards races with their reads.
     #[cfg(windows)]
@@ -351,16 +346,7 @@ fn main() -> Result<()> {
             std::env::set_var("HOME", p);
         }
     }
-    let mut cli = Cli::parse();
-    if let Cmd::Run { backend, .. } = &mut cli.cmd {
-        if let Some(mode) = backend.strip_prefix("llama-") {
-            anyhow::ensure!(matches!(mode, "auto" | "hip" | "cuda"), "unknown llama.cpp backend");
-            std::env::set_var("RAPTOR_LLAMA_BACKEND", mode);
-            *backend = "vk".into();
-        } else {
-            std::env::remove_var("RAPTOR_LLAMA_BACKEND");
-        }
-    }
+    let cli = Cli::parse();
     if let Some(gpu) = cli.gpu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         std::env::set_var("RAPTOR_GPU", gpu);
     }
@@ -373,10 +359,7 @@ fn main() -> Result<()> {
         ..
     } = &cli.cmd
     {
-        anyhow::ensure!(
-            matches!(backend.as_str(), "vk" | "vulkan"),
-            "--dflash-model requires Vulkan or llama.cpp"
-        );
+        anyhow::ensure!(matches!(backend.as_str(), "vk" | "vulkan"), "--dflash-model requires Vulkan");
         anyhow::ensure!(path.is_file(), "DFlash file missing: {}", path.display());
         std::env::remove_var("RAPTOR_DRAFT_MODEL");
         std::env::set_var("RAPTOR_DFLASH", "1");
@@ -520,8 +503,6 @@ async fn async_main(cli: Cli) -> Result<()> {
             }
             let hip = hip_probe();
             println!("HIP runtime: available={} ({})", hip.available, hip.detail);
-            let strata = StrataBridge::probe();
-            println!("Strata: binary_present={} ({})", strata.binary_present, strata.root.display());
             if measure {
                 if let Err(e) = measure_bandwidth() {
                     println!("Bandwidth: could not measure ({e})");
@@ -544,7 +525,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 let eng = if raptor_engine::is_native_arch(&e.arch) {
                     "native-vk"
                 } else {
-                    "bridge-llama"
+                    "unsupported"
                 };
                 let sha = e.sha256.as_deref().map(|s| &s[..8]).unwrap_or("none");
                 let has_p = if presets.models.contains_key(&e.id) { "*" } else { " " };
@@ -776,7 +757,6 @@ async fn async_main(cli: Cli) -> Result<()> {
             prompt,
             steps,
             min_cos,
-            min_cos_ref,
         } => {
             // RAPTOR_PARITY_CTX: context (and KV size) of both engines, for long-prompt comparisons (default 512).
             let parity_ctx: usize = std::env::var("RAPTOR_PARITY_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
@@ -810,23 +790,6 @@ async fn async_main(cli: Cli) -> Result<()> {
                 failures.push(format!("VK vs CPU cosine similarity too low: {cos_vk_cpu}"));
             }
 
-            match eval_with_llama_oracle(&model, &tokens, eng_vk.cfg.n_vocab) {
-                Ok(l_ref) => {
-                    let cos_vk_ref = cosine_similarity(&l_vk, &l_ref);
-                    let cos_cpu_ref = cosine_similarity(&l_cpu, &l_ref);
-                    println!("Vulkan vs libllama.so cosine_sim = {cos_vk_ref:.6}");
-                    println!("CPU    vs libllama.so cosine_sim = {cos_cpu_ref:.6}");
-                    println!("  REF top-3: {}", top_k_str(&l_ref, &eng_vk.tokenizer, 3));
-                    if cos_vk_ref <= min_cos_ref {
-                        failures.push(format!("VK vs libllama cosine similarity too low: {cos_vk_ref}"));
-                    }
-                    // Without this check a CPU regression passed whenever Vulkan matched the reference.
-                    if cos_cpu_ref <= min_cos_ref {
-                        failures.push(format!("CPU vs libllama cosine similarity too low: {cos_cpu_ref}"));
-                    }
-                }
-                Err(e) => println!("libllama oracle skipped: {e}"),
-            }
             anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
 
             // Greedy multi-step decode benchmark on RX 6700 XT

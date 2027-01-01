@@ -1,6 +1,6 @@
 # Blood execution interfaces
 
-The [Blood build](BLOOD.md) uses two interfaces. A vendor executor passes Blood a table of in-process HIP or CUDA operations. A Vulkan executor asks Blood to produce a schedule and binds the resulting passes to device buffers in the Rust recorder. Both run in the process that loaded the model.
+The [Blood build](BLOOD.md) plans Vulkan execution in process. Native recorders bind the passes to device buffers. The [optional Windows executor](OFFICIAL-RUNTIME.md) uses the public llama.cpp API and its own Vulkan kernels.
 
 ## Shared calling conventions
 
@@ -8,41 +8,6 @@ The [Blood build](BLOOD.md) uses two interfaces. A vendor executor passes Blood 
 - Use C layout and the platform C calling convention. Counts and indices are 64-bit unless declared otherwise. A slice passes a pointer and element count. Independent mutable slices must be disjoint. Neither the device nor the library retains these pointers after return.
 - Check the calling thread's Blood trap status immediately through [the shared bindings](../crates/raptor-engine/blood/lib.rs). Zero can be a successful result, including a graph with no staging copies.
 - Only the native executor owns device resources. An executor can move between threads under exclusive ownership. Batch submissions remain synchronous at the call boundary. Vulkan copy and compute queues can overlap within a submission sequence.
-
-## Vendor execution
-
-[The loader](../crates/raptor-engine/src/llama.rs) verifies `rll_abi() == 2` and binds symbols from the selected [bridge](../crates/raptor-engine/llama/bridge.cpp). Only one vendor runtime may load per process. The library mapping outlives its handles. `rll_open` takes local filenames, vendor and optional PCI address, signed context size, vocabulary size and proposal depth. It returns one exclusive handle plus model, context and compute bytes for each of target and draft. Close that handle exactly once with `rll_close`. Check actual resident dedicated and shared memory separately.
-
-[Blood](../crates/raptor-engine/blood/vendor.blood) borrows the following `Vendor` fields in order. Function pointers, opaque pointers and counts each occupy one 64-bit word. Only trusted native code may construct this table.
-
-| Fields | Meaning |
-| --- | --- |
-| `handle`, `decode` | Live engine and required `rll_decode` address |
-| `greedy` | Optional `rll_greedy` address. Zero disables device selection. |
-| `propose`, `shortlist` | Required `rll_propose` and optional `rll_shortlist` addresses |
-| `poll`, `request` | Nonthrowing control probe and optional borrowed request. A null request skips polling. |
-| `context`, `vocab`, `depth` | Loaded context capacity, vocabulary width and maximum proposals excluding the anchor |
-
-### Dispatch and outputs
-
-| Export | Operations and result |
-| --- | --- |
-| `raptor_vendor_forward` | Check the full span first. Poll control before each chunk of at most 512 IDs. Request one native output row per chunk. Pass null for the destination except when downloading final logits into a vocabulary-sized float slice. Return zero on success. |
-| `raptor_vendor_propose` | Disable a shortlist when the anchor leaves its range. Reserve the full 16-position DFlash2 block even for partial proposals. Poll before execution. Return the proposal count, bounded by depth, capacity and 15. Zero means no proposals. |
-| `raptor_vendor_verify` | Verify one anchor plus drafts. Select device reduction only for greedy decoding without repeat, frequency or presence penalties and with a valid device entry point. Return a positive count for reduced IDs. A trimmed result includes the first mismatch or the bonus row on a complete match. Zero means logits are available in the supplied float buffer or via `rll_rows`. |
-
-Native calls return before output slices are consumed. `rll_rows` lends contiguous mutable scores after a multi-row decode with every row requested. Sample them before the next call on the handle. No pointer can survive a subsequent bridge operation. A device error ends the current attempt. Retrying the decode would advance the sequence twice.
-
-| Dispatch status | Meaning |
-| --- | --- |
-| −1 | Bridge failure. Read the thread-local `rll_error` before another operation. |
-| −2 | Invalid position, capacity, row count or output dimensions |
-| −3, −4 | Request cancelled or deadline exceeded |
-| −5, −6 | Out-of-vocabulary greedy ID or proposal count beyond the supplied capacity |
-
-### Remaining native work
-
-The bridge still initializes llama.cpp, maintains the contiguous sequence and paired history, accepts speculative prefixes and trims target and draft KV. It also submits llama.cpp model graphs, injects features and invokes the upstream DFlash2 proposal machinery. The corresponding kernels, graph capture and allocations use ggml. Removing this dependency requires equivalent model graphs and paired state semantics. The Windows [HIP placement patch](../crates/raptor-engine/llama/hip-placement.patch) still groups draft weights at 64 MiB by default. Keep the disabled control and override behavior described in [vendor controls](BLOOD.md#vendor-verification-controls).
 
 ## Vulkan execution
 
@@ -71,23 +36,10 @@ Use [the build prerequisites](BLOOD.md#build-on-windows-x64) and an isolated emp
 ```powershell
 cargo test --locked --release -p raptor-engine --features blood --lib qwen4_vk::graph::tests -- --test-threads=1
 cargo test --locked --release -p raptor-engine --features blood --lib vk_exec::graph:: -- --test-threads=1
-cargo test --locked --release -p raptor-engine --features blood --lib llama::tests -- --test-threads=1
 ```
 
-Use [the synthetic device tests](BLOOD.md#check-each-vendor-independently) separately on each vendor. Compare sampled and greedy generation, cancellation and retry, prefix restoration and allocation controls. A passing schedule comparison cannot establish numerical parity across different kernel shapes.
+Run the [native package checks](BLOOD.md#desktop-and-distribution) separately from graph tests.
 
 ## Diagnose a verification mismatch
 
-The [row diagnostic](../scripts/diagnose_llama_rows.py) compares HIP or CUDA target logits using the [code prompt](../scripts/gpu_bench.py) and the [reference tokenizer example](../crates/raptor-tok/examples/verify_prompt.rs). It uses the CLI's single-message Muse format with reasoning disabled. Run on Windows with NumPy installed. Set `$library` to the matching vendor's bridge DLL, `$muse` to the directory containing the approved UD-IQ3_XXS target and `$draft` to the approved companion filename with its full path. Use fresh output filenames.
-
-```powershell
-cargo build --locked -p raptor-tok --example verify_prompt
-python -m unittest scripts.test_diagnose_llama_rows
-$renderer = "target/debug/examples/verify_prompt.exe"
-python scripts/diagnose_llama_rows.py --vendor hip --library $library --prompt-helper $renderer --muse-dir $muse --out target/solo-rows.json
-python scripts/diagnose_llama_rows.py --vendor hip --library $library --prompt-helper $renderer --muse-dir $muse --draft $draft --out target/paired-rows.json
-```
-
-The [isolation helper](../scripts/validate_windows.py) checks model names and sizes and verifies the draft hash before loading. The diagnostic reserves the GPU, checks idle state, opens one context at 16,384 tokens and generates a 96-token greedy reference for each width. Use `--vendor cuda` with a CUDA library on NVIDIA. A paired context maintains the draft state but never proposes tokens in this comparison.
-
-After serial decoding, the probe replaces blocks from the end toward the prompt so each block starts with serial KV. Each row sees exactly the same prior token IDs as the reference. The first prediction comes from prompt prefill. Indices 1 through 95 compare the remaining predictions. A short final block may include one extra input to maintain the requested width. The report records the actual row count, winning IDs, their score gaps in each execution, the reference top-two margin, maximum absolute error and RMS error over the vocabulary. Match the serial token hash to the CLI control before interpreting disagreements. Kernel arithmetic and accumulated within-block state can both affect the scores. This experiment isolates a batch-width effect without replaying the adaptive proposal sequence.
+Compare the native build against the previous binary with the [paired procedure](BLOOD.md#compare-two-packaged-blood-builds). Check the token digest, sampled or greedy policy, active backend, allocation, cached input length and stop reason. The [historical row investigation](DECODE-EXPERIMENTS.md#forced-prefix-comparison) involved the removed vendor runtime.

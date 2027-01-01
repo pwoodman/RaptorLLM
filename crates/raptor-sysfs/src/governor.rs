@@ -1,22 +1,24 @@
-//! VRAM admission + idle sleep policy for the 12 GiB RX 6700 XT.
+//! Model lifetime registry. The server holds its load lock while acting on
+//! a plan. A plan is a snapshot and never changes the registry by itself.
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-pub const DEFAULT_SLEEP_IDLE_SECONDS: u64 = 15 * 60;
+pub const DEFAULT_SLEEP_IDLE_SECONDS: u64 = 900;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
 pub enum ModelResidencyState {
-    ColdCatalog,
-    Loading,
-    ActiveGpu,
-    CoResident,
-    WarmSleep,
+    ColdCatalog = 0,
+    Loading = 1,
+    ActiveGpu = 2,
+    CoResident = 3,
+    WarmSleep = 4,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct VramBudgetConfig {
     pub vram_total_bytes: u64,
     pub compositor_headroom_bytes: u64,
@@ -25,54 +27,62 @@ pub struct VramBudgetConfig {
 
 impl Default for VramBudgetConfig {
     fn default() -> Self {
+        // Preserve the public estimate for callers without device telemetry.
+        // The server supplies the selected GPU's budget on every load.
         Self {
-            vram_total_bytes: 12_868_124_672,
-            compositor_headroom_bytes: 900 * 1024 * 1024,
+            vram_total_bytes: 12 << 30,
+            compositor_headroom_bytes: 900 << 20,
             sleep_idle_seconds: DEFAULT_SLEEP_IDLE_SECONDS,
         }
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum Admission {
+    Fits,
+    EvictFirst(Vec<String>),
+    /// No safe plan, even if all reclaimable models were unloaded.
+    TooLarge,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResidentModel {
     pub id: String,
-    pub vram_bytes: u64,
     pub state: ModelResidencyState,
     pub last_used: Instant,
+    pub vram_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Admission {
-    /// Fits next to the current residents.
-    Fits,
-    /// Fits only after sleeping these models (least recently used first).
-    EvictFirst(Vec<String>),
-    /// Larger than the whole usable budget.
-    TooLarge,
+// The governor owns one reference per generation of a model. Resetting the
+// slot detaches outstanding handles, so an old reply cannot touch a reload.
+#[derive(Debug, Default)]
+struct Slot {
+    model: Option<ResidentModel>,
+    completion: Option<Arc<Mutex<Instant>>>,
+}
+
+pub struct ModelUse {
+    completion: Arc<Mutex<Instant>>,
+}
+
+impl Drop for ModelUse {
+    fn drop(&mut self) {
+        let mut stamp = self.completion.lock().unwrap_or_else(|p| p.into_inner());
+        *stamp = Instant::now();
+    }
 }
 
 #[derive(Debug)]
 pub struct VramGovernor {
     pub cfg: VramBudgetConfig,
-    models: BTreeMap<String, ResidentModel>,
-    requests: BTreeMap<String, Arc<Mutex<Instant>>>,
-}
-
-/// A request that can outlive the handler, for example a streamed bridge reply.
-pub struct ModelUse(Arc<Mutex<Instant>>);
-
-impl Drop for ModelUse {
-    fn drop(&mut self) {
-        *self.0.lock().unwrap() = Instant::now();
-    }
+    slots: BTreeMap<String, Slot>,
 }
 
 impl VramGovernor {
     pub fn new(cfg: VramBudgetConfig) -> Self {
         Self {
             cfg,
-            models: BTreeMap::new(),
-            requests: BTreeMap::new(),
+            slots: BTreeMap::default(),
         }
     }
 
@@ -80,180 +90,278 @@ impl VramGovernor {
         self.cfg.vram_total_bytes.saturating_sub(self.cfg.compositor_headroom_bytes)
     }
 
-    pub fn resident_bytes(&self) -> u64 {
-        self.models
-            .values()
-            .filter(|m| {
-                matches!(
-                    m.state,
-                    ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident | ModelResidencyState::Loading
-                )
-            })
-            .map(|m| m.vram_bytes)
-            .sum()
-    }
-
-    pub fn plan(&self, candidate_bytes: u64) -> Admission {
-        let usable = self.usable_bytes();
-        if candidate_bytes > usable {
-            return Admission::TooLarge;
-        }
-        let mut used = self.resident_bytes();
-        if used.saturating_add(candidate_bytes) <= usable {
-            return Admission::Fits;
-        }
-        let mut live: Vec<&ResidentModel> = self
-            .models
-            .values()
-            .filter(|m| matches!(m.state, ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident))
-            .collect();
-        live.sort_by_key(|m| m.last_used);
-        let mut evict = Vec::new();
-        for m in live {
-            if used.saturating_add(candidate_bytes) <= usable {
-                break;
-            }
-            used -= m.vram_bytes.min(used);
-            evict.push(m.id.clone());
-        }
-        if used.saturating_add(candidate_bytes) > usable {
-            return Admission::TooLarge;
-        }
-        Admission::EvictFirst(evict)
+    pub fn state_of(&self, id: &str) -> ModelResidencyState {
+        self.slots
+            .get(id)
+            .and_then(|s| s.model.as_ref())
+            .map_or(ModelResidencyState::ColdCatalog, |m| m.state)
     }
 
     pub fn set_state(&mut self, id: &str, vram_bytes: u64, state: ModelResidencyState, now: Instant) {
-        if matches!(state, ModelResidencyState::ColdCatalog | ModelResidencyState::WarmSleep) {
-            self.requests.remove(id);
+        let slot = self.slots.entry(id.to_owned()).or_default();
+        use ModelResidencyState::*;
+        if matches!(state, ColdCatalog | WarmSleep) {
+            slot.completion = None;
         }
-        let e = self.models.entry(id.to_string()).or_insert(ResidentModel {
-            id: id.to_string(),
-            vram_bytes,
+        slot.model = Some(ResidentModel {
+            id: id.into(),
             state,
             last_used: now,
+            vram_bytes,
         });
-        e.vram_bytes = vram_bytes;
-        e.state = state;
-        e.last_used = now;
+    }
+
+    fn registered(&mut self, id: &str) -> Option<&mut ResidentModel> {
+        self.slots.get_mut(id)?.model.as_mut()
     }
 
     pub fn park(&mut self, id: &str) {
-        if let Some(model) = self.models.get_mut(id) {
-            model.state = ModelResidencyState::CoResident;
+        if let Some(model) = self.registered(id) {
+            if model.state == ModelResidencyState::ActiveGpu {
+                model.state = ModelResidencyState::CoResident;
+            }
         }
     }
 
     pub fn touch(&mut self, id: &str, now: Instant) {
-        if let Some(m) = self.models.get_mut(id) {
-            m.last_used = now;
+        if let Some(model) = self.registered(id) {
+            model.last_used = model.last_used.max(now);
         }
     }
 
     pub fn track_request(&mut self, id: &str) -> ModelUse {
-        let last = self
-            .requests
-            .entry(id.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(Instant::now())));
-        ModelUse(Arc::clone(last))
+        let slot = self.slots.entry(id.into()).or_default();
+        let stamp = slot.completion.get_or_insert_with(|| Arc::new(Mutex::new(Instant::now())));
+        ModelUse { completion: stamp.clone() }
     }
 
-    pub fn state_of(&self, id: &str) -> ModelResidencyState {
-        self.models.get(id).map(|m| m.state).unwrap_or(ModelResidencyState::ColdCatalog)
+    pub fn snapshot(&self) -> Vec<ResidentModel> {
+        self.slots.values().filter_map(|s| s.model.clone()).collect()
     }
 
-    /// Models whose idle time exceeded the sleep threshold (`sleep_idle_seconds == 0` disables idle sleep).
+    fn table(&self, now: Option<Instant>) -> Table<'_> {
+        // A common reference preserves ordering at sub-second precision, even
+        // with a simulated future clock. Idle checks use the supplied clock.
+        let origin = now.unwrap_or_else(|| {
+            self.slots
+                .values()
+                .filter_map(|s| s.model.as_ref().map(|model| model.last_used))
+                .max()
+                .unwrap_or_else(Instant::now)
+                .max(Instant::now())
+        });
+        let mut table = Table::default();
+        for slot in self.slots.values() {
+            let Some(model) = &slot.model else { continue };
+            let mut time = model.last_used;
+            let mut leased = false;
+            if let Some(done) = &slot.completion {
+                leased = Arc::strong_count(done) > 1;
+                time = time.max(*done.lock().unwrap_or_else(|p| p.into_inner()));
+            }
+            let elapsed = origin.saturating_duration_since(time);
+            table.rows.push(Residency {
+                index: table.names.len() as u64,
+                bytes: model.vram_bytes,
+                seconds: elapsed.as_secs(),
+                nanos: elapsed.subsec_nanos(),
+                phase: model.state,
+                leased,
+            });
+            table.names.push(&model.id);
+        }
+        table
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        let data = self.table(None);
+        policy::bytes(&data.rows)
+    }
+
+    pub fn plan(&self, candidate_bytes: u64) -> Admission {
+        let mut table = self.table(None);
+        match policy::admit(&mut table.rows, self.usable_bytes(), candidate_bytes) {
+            u64::MAX => Admission::TooLarge,
+            0 => Admission::Fits,
+            count => Admission::EvictFirst(table.selected(count)),
+        }
+    }
+
     pub fn idle_candidates(&self, now: Instant) -> Vec<String> {
         self.idle_candidates_with_limit(now, self.cfg.sleep_idle_seconds)
     }
 
-    /// Like [`Self::idle_candidates`], using an explicit `limit_secs` threshold (`0` disables idle sleep).
     pub fn idle_candidates_with_limit(&self, now: Instant, limit_secs: u64) -> Vec<String> {
-        if limit_secs == 0 {
-            return Vec::new();
-        }
-        let limit = Duration::from_secs(limit_secs);
-        self.models
-            .values()
-            .filter(|m| matches!(m.state, ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident))
-            .filter(|m| now.duration_since(m.last_used) >= limit)
-            .filter(|m| {
-                // The map holds one reference. Any additional owners are live requests.
-                self.requests
-                    .get(&m.id)
-                    .is_none_or(|last| Arc::strong_count(last) == 1 && now.duration_since(*last.lock().unwrap()) >= limit)
-            })
-            .map(|m| m.id.clone())
+        let mut table = self.table(Some(now));
+        let count = policy::idle(&mut table.rows, limit_secs);
+        table.selected(count)
+    }
+}
+
+#[derive(Default)]
+struct Table<'a> {
+    rows: Vec<Residency>,
+    names: Vec<&'a str>,
+}
+
+impl Table<'_> {
+    fn selected(&self, count: u64) -> Vec<String> {
+        self.rows[..count as usize]
+            .iter()
+            .map(|row| self.names[row.index as usize].to_owned())
             .collect()
     }
+}
 
-    pub fn snapshot(&self) -> Vec<ResidentModel> {
-        self.models.values().cloned().collect()
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Residency {
+    index: u64,
+    bytes: u64,
+    seconds: u64,
+    nanos: u32,
+    phase: ModelResidencyState,
+    leased: bool,
+}
+
+#[cfg(feature = "blood")]
+mod policy {
+    use super::Residency;
+    unsafe extern "C" {
+        fn raptor_resident_bytes(rows: *const Residency, count: usize) -> u64;
+        fn raptor_idle_models(rows: *mut Residency, count: usize, timeout: u64) -> u64;
+        fn raptor_admit_model(rows: *mut Residency, count: usize, budget: u64, demand: u64) -> u64;
+    }
+    // Blood borrows only the flat table for this call. It may reorder or
+    // compact complete rows, never holding pointers to IDs or host clocks.
+    pub fn bytes(rows: &[Residency]) -> u64 {
+        raptor_blood::checked(unsafe { raptor_resident_bytes(rows.as_ptr(), rows.len()) })
+    }
+    pub fn idle(rows: &mut [Residency], timeout: u64) -> u64 {
+        raptor_blood::checked(unsafe { raptor_idle_models(rows.as_mut_ptr(), rows.len(), timeout) })
+    }
+    pub fn admit(rows: &mut [Residency], budget: u64, demand: u64) -> u64 {
+        raptor_blood::checked(unsafe { raptor_admit_model(rows.as_mut_ptr(), rows.len(), budget, demand) })
+    }
+}
+
+// Toolchains without a native Blood runtime (including cross-builds) use
+// exact 128-bit accounting. Each allocation is a u64 on a 64-bit host.
+#[cfg(not(feature = "blood"))]
+mod policy {
+    use super::{ModelResidencyState::*, Residency};
+    use std::cmp::Reverse;
+
+    fn live(r: &Residency) -> bool {
+        matches!(r.phase, ActiveGpu | CoResident) && !r.leased
+    }
+    fn total(rows: &[Residency]) -> u128 {
+        rows.iter()
+            .filter(|r| !matches!(r.phase, WarmSleep | ColdCatalog))
+            .map(|r| u128::from(r.bytes))
+            .sum()
+    }
+    pub fn bytes(rows: &[Residency]) -> u64 {
+        total(rows).try_into().unwrap_or(u64::MAX)
+    }
+    pub fn idle(rows: &mut [Residency], timeout: u64) -> u64 {
+        let mut count = 0;
+        for i in 0..rows.len() {
+            if timeout != 0 && live(&rows[i]) && rows[i].seconds >= timeout {
+                rows.swap(i, count);
+                count += 1;
+            }
+        }
+        count as u64
+    }
+    pub fn admit(rows: &mut [Residency], budget: u64, demand: u64) -> u64 {
+        let excess = (total(rows) + u128::from(demand)).saturating_sub(u128::from(budget));
+        if excess == 0 {
+            return 0;
+        }
+        let reclaim = |r: &Residency| live(r) && r.bytes > 0;
+        rows.sort_unstable_by_key(|r| (!reclaim(r), Reverse((r.seconds, r.nanos)), r.index));
+        let mut freed = 0u128;
+        for (i, row) in rows.iter().take_while(|r| reclaim(r)).enumerate() {
+            freed += u128::from(row.bytes);
+            if freed >= excess {
+                return i as u64 + 1;
+            }
+        }
+        u64::MAX
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    const GIB: u64 = 1 << 30;
+    use super::{Admission::*, ModelResidencyState::*, *};
+    use std::time::Duration;
 
-    #[test]
-    fn admission_fits_evicts_and_rejects() {
-        let t0 = Instant::now();
-        let mut g = VramGovernor::new(VramBudgetConfig::default());
-        assert_eq!(g.plan(6 * GIB), Admission::Fits);
-        g.set_state("main9b", 6 * GIB, ModelResidencyState::ActiveGpu, t0);
-        g.set_state("asr", 2 * GIB, ModelResidencyState::CoResident, t0 + Duration::from_secs(1));
-        assert_eq!(g.plan(2 * GIB), Admission::Fits);
-        match g.plan(10 * GIB) {
-            Admission::EvictFirst(v) => assert_eq!(v, vec!["main9b".to_string(), "asr".to_string()]),
-            o => panic!("{o:?}"),
-        }
-        assert_eq!(g.plan(13 * GIB), Admission::TooLarge);
-        // Un-evictable Loading model consuming VRAM must return TooLarge rather than empty EvictFirst.
-        let mut g2 = VramGovernor::new(VramBudgetConfig::default());
-        g2.set_state("loading", 9 * GIB, ModelResidencyState::Loading, t0);
-        assert_eq!(g2.plan(3 * GIB), Admission::TooLarge);
-    }
-
-    #[test]
-    fn concurrent_requests_keep_model_awake_until_last_reply_ends() {
-        let mut g = VramGovernor::new(VramBudgetConfig::default());
-        let now = Instant::now();
-        g.set_state("chat", GIB, ModelResidencyState::ActiveGpu, now - Duration::from_secs(1000));
-        let first = g.track_request("chat");
-        let second = g.track_request("chat");
-        drop(first);
-        assert!(g.idle_candidates(now + Duration::from_secs(1800)).is_empty());
-        drop(second);
-        assert!(g.idle_candidates(now + Duration::from_secs(899)).is_empty());
-        assert_eq!(g.idle_candidates(Instant::now() + Duration::from_secs(900)), ["chat"]);
-    }
-
-    #[test]
-    fn idle_timeout_runs_from_last_use_and_can_be_disabled() {
-        let mut g = VramGovernor::new(VramBudgetConfig::default());
-        let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
-        g.set_state("chat", GIB, ModelResidencyState::ActiveGpu, start);
-        assert!(g.idle_candidates(at(899)).is_empty());
-        g.touch("chat", at(899));
-        assert!(g.idle_candidates(at(1798)).is_empty());
-        assert_eq!(g.idle_candidates(at(1799)), ["chat"]);
-        g.cfg.sleep_idle_seconds = 0;
-        assert!(g.idle_candidates(at(86400)).is_empty());
-    }
-
-    #[test]
-    fn idle_sleep_selection() {
-        let t0 = Instant::now();
-        let mut g = VramGovernor::new(VramBudgetConfig {
+    fn registry(limit: u64) -> VramGovernor {
+        VramGovernor::new(VramBudgetConfig {
+            vram_total_bytes: limit,
+            compositor_headroom_bytes: 0,
             sleep_idle_seconds: 10,
-            ..Default::default()
-        });
-        g.set_state("a", GIB, ModelResidencyState::ActiveGpu, t0);
-        assert!(g.idle_candidates(t0 + Duration::from_secs(5)).is_empty());
-        assert_eq!(g.idle_candidates(t0 + Duration::from_secs(11)), vec!["a".to_string()]);
-        g.set_state("a", GIB, ModelResidencyState::WarmSleep, t0);
-        assert!(g.idle_candidates(t0 + Duration::from_secs(99)).is_empty());
+        })
+    }
+
+    #[test]
+    fn pressure_reclaims_a_stable_lru_prefix_and_never_a_load() {
+        let mut g = registry(100);
+        let when = Instant::now();
+        assert_eq!(g.plan(100), Fits);
+        g.set_state("a", 40, ActiveGpu, when + Duration::from_millis(1));
+        g.set_state("b", 10, ActiveGpu, when);
+        g.park("b");
+        g.set_state("c", 10, CoResident, when);
+        g.set_state("d", 40, Loading, when);
+        g.set_state("ignored", 99, WarmSleep, when);
+        g.park("ignored");
+        assert_eq!(g.resident_bytes(), 100);
+        assert_eq!(g.plan(0), Fits);
+        assert_eq!(g.plan(10), EvictFirst(vec!["b".into()]));
+        assert_eq!(g.plan(20), EvictFirst(vec!["b".into(), "c".into()]));
+        assert_eq!(g.plan(60), EvictFirst(vec!["b".into(), "c".into(), "a".into()]));
+        assert_eq!(g.plan(61), TooLarge);
+        assert_eq!(g.state_of("b"), CoResident);
+        assert_eq!(g.state_of("ignored"), WarmSleep);
+    }
+
+    #[test]
+    fn accounting_does_not_wrap_or_assume_a_device_capacity() {
+        let mut g = registry(u64::MAX);
+        let t = Instant::now();
+        g.set_state("x", u64::MAX, ActiveGpu, t);
+        g.set_state("y", 1, ActiveGpu, t);
+        assert_eq!(g.resident_bytes(), u64::MAX);
+        assert_eq!(g.plan(0), EvictFirst(vec!["x".into()]));
+        g.cfg.compositor_headroom_bytes = u64::MAX;
+        assert_eq!(g.plan(1), TooLarge);
+        assert_eq!(g.plan(0), EvictFirst(vec!["x".into(), "y".into()]));
+    }
+
+    #[test]
+    fn idle_clock_and_streams_are_scoped_to_one_model_generation() {
+        let mut g = registry(10);
+        let t = Instant::now();
+        g.set_state("m", 10, ActiveGpu, t);
+        let first = g.track_request("m");
+        let second = g.track_request("m");
+        drop(first);
+        assert_eq!(g.plan(1), TooLarge);
+        let future = t + Duration::from_secs(60);
+        assert!(g.idle_candidates(future).is_empty());
+        drop(second);
+        assert!(g.idle_candidates(Instant::now() + Duration::from_secs(9)).is_empty());
+        assert_eq!(g.idle_candidates(Instant::now() + Duration::from_secs(10)), ["m"]);
+        let late = g.track_request("m");
+        g.set_state("m", 0, WarmSleep, t);
+        g.set_state("m", 10, ActiveGpu, future);
+        g.touch("m", future + Duration::from_secs(1));
+        g.touch("m", t);
+        assert!(g.idle_candidates(future + Duration::from_secs(10)).is_empty());
+        assert_eq!(g.idle_candidates(future + Duration::from_secs(11)), ["m"]);
+        assert!(g.idle_candidates_with_limit(future + Duration::from_secs(11), 0).is_empty());
+        drop(late);
     }
 }

@@ -1,0 +1,238 @@
+namespace raptor
+
+// Presentation and interaction model for the in-process native window.
+// Page IDs are stable across the sidebar, keyboard palette and workspaces.
+@derive(std.Json)
+priv struct Interface {
+    priv window: Vec<u32>,
+    priv nav: Vec<u32>,
+    priv labels: Vec<str>,
+    priv palette: Vec<u32>,
+    priv idle: Vec<u64>,
+    priv timers: Vec<str>,
+    priv colors: Vec<u32>,
+    priv icons: Vec<Vec<Vec<i32>>>,
+    priv dialogs: Vec<str>,
+    priv tasks: Vec<str>,
+}
+
+@export("raptor_interface")
+pub fn interface_data(mut out: [u8]) -> u64 {
+    let view = Interface {
+        // A path is a sequence of xy pairs. Three numbers describe a
+        // circle, with a negative radius requesting a filled shape.
+        icons: [
+            [[-7,-6,7,-6,7,4,-1,4,-6,8,-6,4,-7,4,-7,-6]],
+            [[-8,-4,0,0,8,-4],[-8,0,0,4,8,0],[-8,4,0,8,8,4],[-8,-4,0,-8,8,-4]],
+            [[0,0,8],[-4,4,-1,-1,4,-4,1,1,-4,4]],
+            [[0,-8,0,3],[-5,-2,0,3,5,-2],[-7,3,-7,7,7,7,7,3]],
+            [[-9,0,-5,0,-2,-7,2,7,5,0,9,0]],
+            [[-8,-5,8,-5],[-3,-5,-2],[-8,0,8,0],[3,0,-2],[-8,5,8,5],[-3,5,-2]],
+            [[-8,-5,-2,-5,-2,5,6,5,3,2,6,5,3,8]],
+        ],
+        dialogs: ["conversation.md","raptor-run.json","raptor-diagnostics.json"],
+        tasks: ["General chat","Coding","Reasoning","Vision"],
+        window: [1180, 780, 800, 570, 218, 14, 20],
+        nav: [0, 2, 1, 3, 4, 6, 5],
+        labels: ["Chat", "My models", "Model Hub", "Downloads", "Performance", "Settings", "Workflows"],
+        palette: [0, 1, 2, 4, 6, 5],
+        idle: [0, 300, 900, 1800, 3600],
+        timers: ["Never", "5 min", "15 min (default)", "30 min", "1 hour"],
+        colors: [0x0a151f,0x1c4146,0x1b2b37,0x293f4c,0x274e51,0x233947,0xefeffb,0x6d9da9],
+    }
+    let bytes = std.bytes.of_str(std.json.encode(view))
+    if bytes.len() > out.len() { return 0 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len()
+}
+
+// One command per transition. The renderer samples fresh state after
+// every command so events, clicks and modal changes apply in this frame.
+@export("raptor_desktop_next")
+pub fn desktop_next(after: u32, state: u32) -> u32 {
+    let workflow = state & 1 != 0
+    let can_switch = state & 2 != 0
+    let sidebar = state & 4 != 0
+    let welcome = state & 8 != 0
+    if after < 1 { return 1 } // receive asynchronous events
+    if after < 2 { return 2 } // advance workflows
+    if after < 3 && !workflow { return 3 } // queued prompt
+    if after < 4 { return 4 } // palette and composer shortcuts
+    if after < 5 && !workflow && can_switch { return 5 } // new chat
+    if after < 6 && !workflow && can_switch { return 6 } // history search
+    if after < 7 { return 7 } // status
+    if after < 8 && sidebar { return 8 } // navigation
+    if after < 9 { return 9 } // workspace
+    if after < 10 { return 10 } // switch dialog
+    if after < 11 { return 11 } // command palette
+    if after < 12 && welcome { return 12 }
+    if after < 13 { return 13 } // about and setup
+    if after < 14 && !workflow { return 14 } // verified download
+    if after < 15 { return 15 } // persist preferences and drafts
+    if after < 16 { return 16 } // notifications
+    0
+}
+
+// Busy bits in order: failed save, generation, save, prepare, opening
+// history, switch, Drive write, Drive check, search, settings, workflow.
+@export("raptor_workspace")
+pub fn workspace(page: u32, busy: u32, models: u64, transfers: u64, mut badge: u64) -> u32 {
+    badge = if page == 1 { models } else if page == 3 { transfers } else { 0 }
+    let flags = 0u32
+    if busy & 63 == 0 { flags |= 1 }
+    if page == 4 || busy & 974 == 0 { flags |= 2 }
+    if busy & 1599 == 0 { flags |= 4 }
+    if busy & 1024 == 0 { flags |= 8 }
+    flags
+}
+
+// A plan only edits a copy of the saved conversation. The native store
+// applies it after the user chooses between replacing and branching.
+@repr(C) @derive(Copy)
+pub struct ChatEdit {
+    pub keep: u64,
+    pub input: u64,
+    pub remove: bool,
+    pub send: bool,
+    pub continuation: bool,
+}
+
+@export("raptor_chat_edit")
+pub fn chat_edit(kind: u32, at: u64, rows: [u8], mut edit: ChatEdit) -> u32 {
+    if at >= rows.len() || kind > 5 { return 1 }
+    edit = ChatEdit { keep: at + 1, input: rows.len(), remove: false, send: false, continuation: false }
+    if kind == 0 {
+        if rows[at] & 4 != 0 { return 2 }
+        edit.keep = at
+        edit.input = at
+    } else if kind == 1 || kind == 2 {
+        if kind == 2 {
+            if rows[at] & 2 == 0 { return 3 }
+            for i in at + 1..rows.len() { if rows[i] & 2 != 0 { return 3 } }
+        }
+        if at == 0 || rows[at - 1] != 1 { return 4 }
+        edit.keep = at - 1
+        edit.input = at - 1
+        edit.send = true
+    } else if kind == 3 {
+        edit.continuation = true
+        edit.send = true
+    } else if kind == 4 {
+        edit.remove = true
+        edit.keep = rows.len()
+    }
+    0
+}
+
+// Return one fenced region at a time. Boundaries are ASCII within UTF-8.
+// The host borrows the original text for selectable labels and clipboard.
+@export("raptor_message_block")
+pub fn message_block(text: [u8], mut span: [u64]) -> bool {
+    if span.len() < 4 { return false }
+    let i: u64 = 0
+    while i + 3 <= text.len() {
+        if text[i] == 96 && text[i + 1] == 96 && text[i + 2] == 96 { break }
+        i += 1
+    }
+    if i + 3 > text.len() { return false }
+    span[0] = i
+    i += 3
+    while i < text.len() && text[i] != 10 { i += 1 }
+    if i == text.len() { return false }
+    i += 1
+    span[1] = i
+    while i + 3 <= text.len() {
+        if text[i] == 96 && text[i + 1] == 96 && text[i + 2] == 96 {
+            span[3] = i + 3
+            if i > span[1] && text[i - 1] == 10 { i -= 1 }
+            if i > span[1] && text[i - 1] == 13 { i -= 1 }
+            span[2] = i
+            return true
+        }
+        i += 1
+    }
+    span[2] = text.len()
+    span[3] = text.len()
+    true
+}
+
+test "workflow and modal actions are reevaluated in the current frame" {
+    assert desktop_next(2, 3) == 4
+    assert desktop_next(4, 4) == 7
+    assert desktop_next(7, 2) == 9
+    assert desktop_next(13, 7) == 15
+    assert desktop_next(16, 14) == 0
+}
+
+test "retry cannot overwrite an attachment or the wrong assistant reply" {
+    let edit = ChatEdit { keep: 0, input: 0, remove: false, send: false, continuation: false }
+    assert chat_edit(2, 1, [1,2,1,2], mut edit) == 3
+    assert chat_edit(1, 1, [5,2], mut edit) == 4
+    assert chat_edit(2, 3, [1,2,1,2], mut edit) == 0
+    assert edit.keep == 2 && edit.input == 2 && edit.send
+}
+
+@export("raptor_setup_rank")
+pub fn setup_rank(task: u64, description: [u8], vision: bool) -> u8 {
+    let text = std.text.from_utf8_slice(description) ?? ""
+    let good = match task {
+        1 => text.contains("code"),
+        2 => text.contains("reasoning"),
+        3 => vision,
+        _ => false,
+    }
+    if good { 1 } else { 0 }
+}
+
+// Role flags are the same as chat_edit. Resolve the most recent applicable
+// turn before invoking a native command, including on mixed-role histories.
+@export("raptor_chat_shortcut")
+pub fn shortcut(action: u32, roles: [u8]) -> u64 {
+    let i = roles.len()
+    if action > 5 { return i }
+    while i > 0 {
+        i -= 1
+        if action >= 4 || (action == 0 && roles[i] & 1 != 0) ||
+            (action >= 1 && action <= 3 && roles[i] & 2 != 0) { return i }
+    }
+    roles.len()
+}
+
+test "shortcuts find the last applicable message" {
+    let roles = [1u8,2,5,0]
+    assert shortcut(0,roles) == 2 && shortcut(1,roles) == 1 && shortcut(4,roles) == 3
+    assert shortcut(2,[1u8]) == 1
+}
+
+// Only recognized backend families can be displayed in About. A hybrid
+// label does not establish that the GPU actually ran the request.
+@export("raptor_backend_label")
+pub fn backend_label(raw: [u8]) -> u8 {
+    let name = std.text.ascii_lower_str(std.text.from_utf8_slice(raw) ?? "")
+    if name == "vulkan" || name == "vk" || name == "native-vulkan" { return 1 }
+    if name == "hip" || name == "native-hip" { return 2 }
+    if name == "cpu" || name == "native-cpu" || name == "cpu-avx2" { return 3 }
+    if !name.ends_with(")") { return 0 }
+    if name.starts_with("vulkan (") { return 1 }
+    if name.starts_with("hip (") { return 2 }
+    if name.starts_with("cpu (") || name.starts_with("cpu-xing4 (") || name.starts_with("cpu-inkling (") { return 3 }
+    if name.starts_with("xing4-hybrid (") || name.starts_with("vulkan-inkling-1sub (") { return 4 }
+    0
+}
+
+@export("raptor_display_version")
+pub fn display_version(version: [u8]) -> bool {
+    if version.len() == 0 || version.len() > 32 { return false }
+    for c in version {
+        if c != 45 && c != 46 && (c < 48 || c > 57) { return false }
+    }
+    true
+}
+
+test "About reports only known backends and version strings" {
+    assert backend_label("VULKAN (device)") == 1
+    assert backend_label("Xing4-hybrid (device)") == 4
+    assert backend_label("Vulkan (") == 0
+    assert display_version("1.6.0-2")
+    assert !display_version("private/path")
+}

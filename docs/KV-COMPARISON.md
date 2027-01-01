@@ -102,6 +102,38 @@ Set `RAPTOR_KV_QUANT` before starting the process. These experiments use the nat
 - `fib3` implements [FibQuant](https://arxiv.org/html/2605.11478v1) on 32-component blocks of K and V. A fixed Haar orthogonal rotation mixes each block. Each pair maps to the nearest of 64 two-dimensional centroids from a Fibonacci spiral with Lloyd refinement. Each block stores 16 six-bit indices plus a float32 norm. Head widths that are not multiples of 32 use smaller FWHT blocks to stay within each head. The writer searches all 64 centroids. The codebooks can be regenerated with `python scripts/kv_codebooks.py` and NumPy.
 - `tq3v2` is the earlier Raptor [TurboQuant-MSE](https://arxiv.org/abs/2504.19874) adaptation. It uses randomized FWHT, 3-bit keys and 2-bit values, each with a block RMS. It does not include a residual sketch. The name is local to this project.
 
+## Verify the KV codebooks
+
+The [Blood generator](../scripts/kv_blood/codebooks.blood) fits the eight positive Gaussian levels for TurboQuant and the 64 two-dimensional FibQuant centers. It normalizes the input, refines four initial spirals, splits empty cells and selects the run with the lowest mean squared error. The [Python driver](../scripts/kv_codebooks.py) supplies the same seeded NumPy random draws and writes the shared Rust and GLSL literals after rounding to float32. This development tool uses synthetic data only.
+
+From the repository root with Blood 0.0.27, NumPy and an existing Cargo target directory, compare both implementations against the checked-in tables.
+
+```powershell
+Push-Location scripts/kv_blood
+blood check
+blood lint
+blood test --engine native
+blood build -o ../../target/kvtools.exe
+Pop-Location
+python scripts/kv_codebooks.py --check
+python scripts/kv_codebooks.py --blood target/kvtools.exe --check
+```
+
+Both checks compare the exact bytes in [fib.inc](../crates/raptor-vk/shaders/fib.inc) and [tq4.inc](../crates/raptor-vk/shaders/tq4.inc). Omit `--check` only when deliberately regenerating these files.
+
+## Score probes with Blood
+
+The same executable also [scores predictions](../scripts/kv_blood/main.blood). Pass `--blood target/kvtools.exe` to [kv_compare.py](../scripts/kv_compare.py) to compare token IDs and probe positions, accumulate full-vocabulary negative log likelihood, measure the perplexity change and count top-1 agreement and correct predictions. The CLI and layout selection are unchanged.
+
+For previously captured probes, use the [depth comparison tool](../scripts/depth_compare.py). It groups consecutive candidate positions, skips missing reference positions, substitutes the lowest candidate log probability for absent tokens and averages loss only where both observations exist. This is a shortlist estimate of KL divergence. It does not replace the full-vocabulary loss in the KV report.
+
+```powershell
+python scripts/depth_compare.py cmp --blood target/kvtools.exe $reference $candidate
+python -m unittest -v scripts.test_kv_blood
+```
+
+The [offline tests](../scripts/test_kv_blood.py) build the helper with Blood and Clang, compare synthetic probe reports and reject mismatched inputs. The shader byte comparison also needs NumPy.
+
 ## Reproducing the quality check
 
 Build the release CLI with `cargo build --locked --release -p raptor-app --bin raptor-cli` and provide a UTF-8 file long enough for the last depth and its 64 predictions. Use a fresh output directory for each model. The probe script runs each mode in its own process and verifies identical token IDs and positions before computing differences. The `auto` option removes the KV environment override in the child to exercise the default.

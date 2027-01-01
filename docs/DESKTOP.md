@@ -1,6 +1,6 @@
 # Native desktop standard
 
-The default application is **RaptorLLM**. Its Rust UI lives in `crates/raptor-app/src/desktop`. eframe draws native windows using OpenGL on Windows 11 and on Linux through Wayland or X11. The UI uses a Tokio runtime and in-process Axum services. It streams replies directly from the engine. The native application has no dependency on JavaScript, a WebView, or an HTTP listener. A separate `raptor-server` provides the optional [API](SERVER.md). Terminal chat starts a private copy when necessary.
+The default application is **RaptorLLM**. The [Blood desktop](BLOOD.md#desktop-and-distribution) controls frame transitions and layout through the [native renderer](../crates/raptor-app/src/desktop/interface.rs). eframe draws native windows using OpenGL on Windows 11 and on Linux through Wayland or X11. The UI uses a Tokio runtime and in-process Axum services. It streams replies directly from the engine. The native application has no dependency on JavaScript, a WebView, or an HTTP listener. A separate `raptor-server` provides the optional [API](SERVER.md). Terminal chat starts a private copy when necessary.
 
 **Stop** requests cooperative cancellation and keeps the response consumer open until the request ends,
 so received partial text can be saved. Work already submitted to a device must finish before its resources
@@ -14,7 +14,7 @@ Check the SHA-256 digest in the matching platform checksums file. These builds a
 
 On Linux, install the Debian package with apt or the Arch package with pacman as described in the [README](../README.md). Both packages install the three executables under `/usr/bin`, a launcher under `/usr/share/applications`, and an icon in the hicolor theme. Install a Vulkan driver for your graphics device, an OpenGL driver and the desktop portal backend for your environment. Use the same package manager for upgrades.
 
-Chat uses native, selectable Markdown text. Fenced blocks have a language label, copy button and basic coloring for Rust, Python, JavaScript and JSON. Links show their destination and can be copied, but are never opened automatically. This is a lightweight subset, not a full Markdown or HTML renderer. Its rendering and controls still need runtime verification.
+Chat uses native, selectable Markdown text. Fenced blocks have a language label, copy button and basic coloring for Rust, Python, JavaScript and JSON. The Blood build also highlights Blood source. Links show their destination and can be copied, but are never opened automatically. This is a lightweight subset, not a full Markdown or HTML renderer. Its rendering and controls still need runtime verification.
 
 The guided setup ranks local fit-checked starter picks for the selected task, then opens file review before download. Message actions ask whether to create a branch or change the current chat. Editing an attachment-bearing message or retrying one is unavailable rather than silently dropping its files. While a reply runs, **Queue text** holds later text prompts for the same chat and model in memory; attachments and the queue itself are not persisted. Ctrl+P opens the command and shortcut list, including model selection and explicit local Markdown export. Export refuses to replace existing files, includes system instructions and reasoning, and omits attachment data; treat the resulting file as private. Timed notifications distinguish success, warning and error, while persistent errors remain visible. These interactions still need runtime verification.
 
@@ -25,10 +25,10 @@ The guided setup ranks local fit-checked starter picks for the selected task, th
 - Workflows stores definitions and separately attributed prompts and results in `workflows.json` under the per-user state directory. Treat it as private conversation content. Export is explicit and refuses to replace an existing file. Runs use isolated conversations and the normal model-switch and chat flow. Integration and runtime behavior have not yet been verified.
 - Desktop window size, page, sidebar, zoom, high-contrast theme choice, comparison pins, per-model sampling and named presets are stored in `preferences.json` under the state directory. Window position is not restored because the saved monitor may no longer be available. Presets include system instructions; treat this file as private. A damaged or unsupported preferences file is left unchanged and disables saving for the session.
 - Unsent text and system instructions are stored separately under `.raptor-desktop-drafts` in the model profile folder. Changes are saved after a short pause and on normal exit. A sudden exit can lose edits since the last save. Reopen a draft from Recent chats. Attachments are not saved with drafts and must be selected again after restart. The draft file contains plaintext, so keep it private and do not enter secrets in drafts.
-- On startup, the server attempts a no-replacement move of older chat, attachment and download-journal locations to their current names. If both locations exist, both remain intact and a warning identifies them. If a move fails and the new location is absent, the old location remains in use. Download records retain their configured model roots and remote file paths; the move does not rewrite their contents. Keep old backups and browser profiles until you have verified the upgrade.
+- RaptorLLM reads only the current profile names. To recover an older library, close the desktop and server, back up the entire model folder, and copy the old chats directory, attachments directory and download journal to `.raptor-chats`, `.raptor-attachments` and `.raptor-downloads.json` in the base model folder. Copy only to missing destinations. Keep both copies separate if a destination exists. Reopen the same library and check your chats and attachments before retiring any backup.
 - Regenerable HIP kernel and Vulkan pipeline caches are not imported. Their old files remain on disk, and the engine can recreate caches under the current names. No chat, attachment, model, setting or download data is treated as a regenerable cache.
 - Local browser storage is separate. Keep older browser profiles if they contain bookmarks, prompts or conversations you still need. The native interface has no browser guest page, microphone capture, or automatic import of browser data. Attach files with the picker, by dropping local files, or with **Paste image**. Pasted images use private temporary files until the app closes; an abrupt exit can leave a file in the OS temporary directory. A project folder lists its top-level files for explicit selection; subfolders are not included. Up to eight files totaling 32 MiB can be selected. Recent non-temporary paths are saved in desktop preferences; temporary files are excluded. Binary preflight rejects unrecognized files, but document extraction and model compatibility are checked later.
-- Windows on Snapdragon uses ARM64 binaries. Vulkan driver capabilities determine which models run. No NPU backend is included. The Linux packages target x86-64. The release workflow builds on Ubuntu 22.04.
+- Windows and Linux packages require an x86-64 processor. The release workflow builds on Ubuntu 22.04.
 - The optional launcher scripts for Windows set `RAPTOR_KV_QUANT` before starting the same desktop executable. They are shortcuts for alternative cache configurations. See [KV comparison](KV-COMPARISON.md).
 
 ## Performance and local diagnostics
@@ -91,6 +91,8 @@ Keys persist in `api-keys.json` in the per-user state directory (`%LOCALAPPDATA%
 
 ## Build and package
 
+On native Windows x64 use the [Blood build and packaging instructions](BLOOD.md#build-on-windows-x64) for the Blood desktop, CLI, API, setup and updater. The following commands describe the Rust fallback and cross-builds.
+
 Use a current Rust toolchain, a native linker and a Vulkan shader compiler on PATH. On Windows, install Visual Studio C++ Build Tools with the matching architecture. On Ubuntu install build-essential and libvulkan-dev. For Ubuntu 22.04 use the pinned glslangValidator setup in the [package workflow](../.github/workflows/packages.yml). On Arch install base-devel, shaderc and vulkan-headers. Only the development and smoke test scripts need Python 3.
 
 ### Fast desktop iteration
@@ -101,7 +103,7 @@ This profile skips optimization and debug symbols. Use the release build for mod
 
 ### CI builds
 
-CI runs the native test suite and release packaging in separate matrix jobs for Windows x64, Windows ARM64 and Linux. The release workflow waits for all of them before publishing. Each job restores a platform- and task-specific Rust dependency cache; successful runs on `main` save it for later main, pull request and tag runs. GitHub's cache eviction and branch-scope rules can still produce cold builds.
+CI runs the native test suite and release packaging in separate matrix jobs for Windows x64 and Linux x86-64. The release workflow waits for all of them before publishing. Each job restores a platform- and task-specific Rust dependency cache; successful runs on `main` save it for later main, pull request and tag runs. GitHub's cache eviction and branch-scope rules can still produce cold builds.
 
 CI disables dev and test debug information, and uses lld for Linux test and check jobs. Windows release builds explicitly target the native MSVC architecture and request static C runtime linkage. The AMD telemetry allocator uses the runtime selected by the build rather than requesting the dynamic runtime separately. Package checks reject direct or delayed Visual C++ runtime DLL imports; clean package verification on both Windows architectures remains required. Release builds keep the workspace's release optimization, thin LTO, codegen units and native linker. The CI test wrapper uses a temporary model-free home and clears model overrides. Nextest groups the tests that use the in-process GPU mutex, while retaining parallel CPU tests and serialized integration tests. Workspace doctests run separately with `cargo test --doc`.
 
@@ -123,11 +125,11 @@ cargo run --locked --release -p raptor-package --bin raptor-notices -- target/TH
 target/release/raptor-package linux target/release target/THIRD-PARTY-LICENSES.txt target/packages
 ```
 
-On Windows, use a native PowerShell session and select `x64` or `arm64` to match the host. Explicitly setting the target keeps the static C runtime flag off host build scripts and procedural macros. Run the notices generator and packager built for the same host and checkout:
+On Windows, use a native x64 PowerShell session. Explicitly setting the target keeps the static C runtime flag off host build scripts and procedural macros. Run the notices generator and packager built for the same host and checkout:
 
 ```powershell
-$architecture = "x64" # Use "arm64" on Windows ARM64.
-$triple = if ($architecture -eq "x64") { "x86_64-pc-windows-msvc" } else { "aarch64-pc-windows-msvc" }
+$architecture = "x64"
+$triple = "x86_64-pc-windows-msvc"
 $oldFlags = $env:RUSTFLAGS
 $oldEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {

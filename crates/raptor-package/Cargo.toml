@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 default-run = "raptor-package"
 
+[features]
+blood = ["dep:libloading", "dep:serde"]
+
 [dependencies]
+libloading = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 serde_json.workspace = true
 anyhow.workspace = true
 sha2.workspace = true

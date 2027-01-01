@@ -1,223 +1,180 @@
-//! A minimal zip reader for the office formats (stored and deflated entries, bounded output against zip bombs).
+//! In-memory package parts for Office, OpenDocument and EPUB attachments.
+//! The ZIP library owns format parsing, compression and checksum verification.
+//! Relationship names are lookup keys only. Nothing is extracted to disk.
+use ::zip::{CompressionMethod, ZipArchive};
+use std::cell::{Cell, RefCell};
+use std::io::{Cursor, Read};
 
 pub(crate) struct Zip<'a> {
-    data: &'a [u8],
-    /// (name, compression method, compressed size, local header offset)
-    entries: Vec<(String, usize, usize, usize)>,
-    /// Bytes handed out by `read` so far, against `MAX_TOTAL`.
-    read_total: std::cell::Cell<u64>,
+    package: RefCell<ZipArchive<Cursor<&'a [u8]>>>,
+    expanded: Cell<u64>,
 }
 
-/// Most bytes one entry may inflate to.
-const MAX_ENTRY: u64 = 64 << 20;
-/// Most bytes all the entries read from one archive may add up to (many sheets / chapters of 64 MiB each would otherwise
-/// be held one after the other).
-const MAX_TOTAL: u64 = 256 << 20;
-
-fn u16_at(b: &[u8], o: usize) -> Result<usize, String> {
-    b.get(o..o + 2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]) as usize)
-        .ok_or_else(|| "truncated zip".to_string())
-}
-fn u32_at(b: &[u8], o: usize) -> Result<usize, String> {
-    b.get(o..o + 4)
-        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
-        .ok_or_else(|| "truncated zip".to_string())
+fn claim(expanded: &mut u64, size: u64) -> Result<(), String> {
+    #[cfg(feature = "blood")]
+    let status = {
+        unsafe extern "C" {
+            fn raptor_document_claim(expanded: *mut u64, size: u64) -> u8;
+        }
+        raptor_blood::checked(unsafe { raptor_document_claim(expanded, size) })
+    };
+    #[cfg(not(feature = "blood"))]
+    let status = if size > 64 << 20 {
+        1
+    } else if *expanded > (256 << 20) - size {
+        2
+    } else {
+        *expanded += size;
+        0
+    };
+    match status {
+        0 => Ok(()),
+        1 => Err("Document part exceeds 64 MiB".into()),
+        _ => Err("Document parts add up to more than 256 MiB".into()),
+    }
 }
 
 impl<'a> Zip<'a> {
-    pub(crate) fn open(data: &'a [u8]) -> Result<Self, String> {
-        // End of central directory: the last `PK\x05\x06` within 64 KiB of the end.
-        let tail = data.len().saturating_sub(65_557);
-        let eocd = (tail..data.len().saturating_sub(21))
-            .rev()
-            .find(|&i| data[i..i + 4] == *b"PK\x05\x06")
-            .ok_or("not a zip file")?;
-        let n = u16_at(data, eocd + 10)?;
-        let mut at = u32_at(data, eocd + 16)?;
-        let mut entries = Vec::with_capacity(n);
-        for _ in 0..n {
-            if data.get(at..at + 4) != Some(b"PK\x01\x02") {
-                return Err("bad zip directory".into());
-            }
-            let method = u16_at(data, at + 10)?;
-            let csize = u32_at(data, at + 20)?;
-            let (nl, el, cl) = (u16_at(data, at + 28)?, u16_at(data, at + 30)?, u16_at(data, at + 32)?);
-            let local = u32_at(data, at + 42)?;
-            let name = data.get(at + 46..at + 46 + nl).ok_or("truncated zip")?;
-            entries.push((String::from_utf8_lossy(name).into_owned(), method, csize, local));
-            at += 46 + nl + el + cl;
+    pub(crate) fn open(bytes: &'a [u8]) -> Result<Self, String> {
+        let mut package = ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Invalid ZIP directory")?;
+        if package.len() > u16::MAX as usize || package.has_overlapping_entries().map_err(|_| "Invalid ZIP offsets")? {
+            return Err("Invalid ZIP part table".into());
         }
         Ok(Self {
-            data,
-            entries,
-            read_total: std::cell::Cell::new(0),
+            package: RefCell::new(package),
+            expanded: Cell::new(0),
         })
     }
 
     pub(crate) fn has(&self, name: &str) -> bool {
-        self.entries.iter().any(|e| e.0 == name)
+        self.package.borrow().index_for_name(name).is_some()
     }
 
-    /// The bytes of entry `name` (None when absent).
     pub(crate) fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        use std::io::Read;
-        let Some(&(_, method, csize, local)) = self.entries.iter().find(|e| e.0 == name) else {
+        let mut archive = self.package.borrow_mut();
+        let Some(index) = archive.index_for_name(name) else {
             return Ok(None);
         };
-        if self.data.get(local..local + 4) != Some(b"PK\x03\x04") {
-            return Err("bad zip entry".into());
+        let entry = archive.by_index(index).map_err(|_| "Unreadable ZIP part")?;
+        if !entry.is_file() || entry.encrypted() || !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated)
+        {
+            return Err("Unsupported ZIP part".into());
         }
-        let start = local + 30 + u16_at(self.data, local + 26)? + u16_at(self.data, local + 28)?;
-        let raw = self.data.get(start..start + csize).ok_or("truncated zip")?;
-        let take = |out: Vec<u8>| -> Result<Option<Vec<u8>>, String> {
-            let total = self.read_total.get() + out.len() as u64;
-            if total > MAX_TOTAL {
-                return Err(format!("the document's parts add up to more than {} MiB", MAX_TOTAL >> 20));
-            }
-            self.read_total.set(total);
-            Ok(Some(out))
-        };
-        match method {
-            0 => take(raw.to_vec()),
-            8 => {
-                let mut out = Vec::new();
-                flate2::read::DeflateDecoder::new(raw)
-                    .take(MAX_ENTRY + 1)
-                    .read_to_end(&mut out)
-                    .map_err(|_| "corrupt zip entry")?;
-                if out.len() as u64 > MAX_ENTRY {
-                    return Err("zip entry too large".into());
-                }
-                take(out)
-            }
-            _ => Err("unsupported zip compression".into()),
+        let declared = entry.size();
+        let mut total = self.expanded.get();
+        claim(&mut total, declared)?;
+        self.expanded.set(total);
+        // The size field is untrusted. Allow one extra byte to detect an
+        // understated length and force the reader's EOF checksum check.
+        let mut bytes = Vec::new();
+        entry.take(declared + 1).read_to_end(&mut bytes).map_err(|_| "Corrupt ZIP part")?;
+        if bytes.len() as u64 != declared {
+            return Err("ZIP part length mismatch".into());
         }
+        Ok(Some(bytes))
     }
 
-    /// Entry `name` as text (lossy UTF-8), None when absent.
     pub(crate) fn text(&self, name: &str) -> Result<Option<String>, String> {
-        Ok(self.read(name)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
+        self.read(name)
+            .map(|part| part.map(|bytes| String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
     }
 }
 
-/// `target` of a relationship or manifest entry, resolved against the folder of `base` (`../` and `/` handled,
-/// `%20`-style escapes decoded).
+// Fragments refer to locations within an EPUB chapter. Split before decoding
+// so an encoded '#' in an actual filename survives.
 pub(crate) fn resolve(base: &str, target: &str) -> String {
-    let target = percent_decode(target);
-    let mut parts: Vec<&str> = if let Some(abs) = target.strip_prefix('/') {
-        return abs.to_string();
-    } else {
-        base.rsplit_once('/').map_or(Vec::new(), |(dir, _)| dir.split('/').collect())
-    };
-    for seg in target.split('/') {
-        match seg {
-            "." | "" => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s),
-        }
+    let path = target.split_once('#').map_or(target, |(part, _)| part);
+    let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+    if decoded.contains('\0') || decoded.contains("://") || decoded.starts_with("//") {
+        return String::new();
     }
-    parts.join("/")
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3])
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-            {
-                out.push(v);
-                i += 3;
-                continue;
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_document_target(base: *const u8, n: usize, target: *const u8, m: usize, output: *mut u8, capacity: usize) -> usize;
+        }
+        let mut output = vec![0; base.len() + decoded.len() + 1];
+        let size = raptor_blood::checked(unsafe {
+            raptor_document_target(
+                base.as_ptr(),
+                base.len(),
+                decoded.as_ptr(),
+                decoded.len(),
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        });
+        output.truncate(size);
+        String::from_utf8(output).expect("Blood returned an invalid package key")
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let folder = base.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let prefix = if decoded.starts_with('/') { "" } else { folder };
+        let mut key = Vec::new();
+        for component in prefix.split('/').chain(decoded.split('/')) {
+            if component == ".." {
+                key.pop();
+            } else if !matches!(component, "" | ".") {
+                key.push(component);
             }
         }
-        out.push(b[i]);
-        i += 1;
+        key.join("/")
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn resolves_relative_targets() {
-        assert_eq!(
-            super::resolve("xl/workbook.xml", "worksheets/sheet1.xml"),
-            "xl/worksheets/sheet1.xml"
-        );
-        assert_eq!(
-            super::resolve("ppt/slides/slide1.xml", "../notesSlides/n1.xml"),
-            "ppt/notesSlides/n1.xml"
-        );
-        assert_eq!(super::resolve("x/y.xml", "/xl/a.xml"), "xl/a.xml");
-        assert_eq!(super::resolve("OEBPS/content.opf", "Text/ch%201.xhtml"), "OEBPS/Text/ch 1.xhtml");
-    }
+    use super::*;
+    use ::zip::{write::SimpleFileOptions, ZipWriter};
+    use std::io::Write;
 
-    /// A zip of `n` deflated entries, each `size` zero bytes (a few KB apiece when packed).
-    fn zero_zip(n: usize, size: usize) -> Vec<u8> {
-        use std::io::Write;
-        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-        let zeros = vec![0u8; 1 << 20];
-        for _ in 0..size >> 20 {
-            enc.write_all(&zeros).unwrap();
-        }
-        let packed = enc.finish().unwrap();
-        let (mut out, mut dir) = (Vec::new(), Vec::new());
-        for i in 0..n {
-            let name = format!("part{i}.xml");
-            let off = out.len() as u32;
-            out.extend_from_slice(b"PK\x03\x04");
-            out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(size as u32).to_le_bytes());
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(&[0, 0]);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&packed);
-            dir.extend_from_slice(b"PK\x01\x02");
-            dir.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            dir.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-            dir.extend_from_slice(&(size as u32).to_le_bytes());
-            dir.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            dir.extend_from_slice(&[0; 12]);
-            dir.extend_from_slice(&off.to_le_bytes());
-            dir.extend_from_slice(name.as_bytes());
-        }
-        let dir_at = out.len() as u32;
-        out.extend_from_slice(&dir);
-        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
-        out.extend_from_slice(&(n as u16).to_le_bytes());
-        out.extend_from_slice(&(n as u16).to_le_bytes());
-        out.extend_from_slice(&(dir.len() as u32).to_le_bytes());
-        out.extend_from_slice(&dir_at.to_le_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out
+    fn archive(method: CompressionMethod) -> Vec<u8> {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        w.start_file("part.txt", SimpleFileOptions::default().compression_method(method))
+            .unwrap();
+        w.write_all(b"abcdef").unwrap();
+        w.finish().unwrap().into_inner()
     }
 
     #[test]
-    fn the_entries_of_one_archive_share_an_inflate_budget() {
-        let z = zero_zip(6, 60 << 20); // 360 MiB in all, every entry under the per-entry cap
-        assert!(z.len() < 8 << 20, "{} bytes", z.len());
-        let zip = super::Zip::open(&z).unwrap();
-        let mut ok = 0;
-        let mut err = None;
-        for i in 0..6 {
-            match zip.read(&format!("part{i}.xml")) {
-                Ok(Some(_)) => ok += 1,
-                Ok(None) => panic!("missing entry {i}"),
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
+    fn stored_and_deflated_parts_share_one_read_limit() {
+        for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+            let data = archive(method);
+            let parts = Zip::open(&data).unwrap();
+            assert!(parts.has("part.txt"));
+            assert_eq!(parts.read("absent").unwrap(), None);
+            parts.expanded.set((256 << 20) - 6);
+            assert_eq!(parts.text("part.txt").unwrap().as_deref(), Some("abcdef"));
+            assert!(parts.read("part.txt").unwrap_err().contains("add up"));
+            assert_eq!(parts.expanded.get(), 256 << 20);
         }
-        assert_eq!(ok, 4, "256 MiB fit four 60 MiB entries");
-        assert!(err.unwrap().contains("add up"));
+        let mut bytes = 0;
+        assert!(claim(&mut bytes, (64 << 20) + 1).is_err());
+        assert_eq!(bytes, 0);
+        for _ in 0..4 {
+            claim(&mut bytes, 64 << 20).unwrap();
+        }
+        assert!(claim(&mut bytes, 1).is_err());
+    }
+
+    #[test]
+    fn checksum_and_directory_damage_are_errors() {
+        let mut bytes = archive(CompressionMethod::Stored);
+        let offset = bytes.windows(6).position(|s| s == b"abcdef").unwrap();
+        bytes[offset] ^= 1;
+        assert!(Zip::open(&bytes).unwrap().read("part.txt").is_err());
+        assert!(Zip::open(&bytes[..offset]).is_err());
+    }
+
+    #[test]
+    fn links_use_package_paths_even_on_windows() {
+        let base = "book/sections/chapter.opf";
+        assert_eq!(resolve(base, "../text/a%20b.xhtml#first"), "book/text/a b.xhtml");
+        assert_eq!(resolve(base, "/text/a%23b.xhtml"), "text/a#b.xhtml");
+        assert_eq!(resolve(base, "../../../root.xml"), "root.xml");
+        assert_eq!(resolve(base, "./x.xml"), "book/sections/x.xml");
+        assert_eq!(resolve("book.opf", "word.xml"), "word.xml");
+        assert_eq!(resolve(base, "https://example.org/x.xml"), "");
     }
 }

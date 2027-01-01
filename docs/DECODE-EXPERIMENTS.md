@@ -2,6 +2,171 @@
 
 Check this log before repeating a trial. For each new result record the date, code or binary identity, control, changed variable, workload, output checks, timing, decision and reason to retry. Keep raw traces local.
 
+## Muse generation on Vulkan
+
+31 December 2026, Windows x64, Radeon RX 9060 XT, driver 32.0.32031.5009. Follow the [fresh paired protocol](#vulkan-throughput-trials) below with the same control. The Muse UD-IQ3_XXS target and DFlash2 INT4 Q4_K checkpoint have the exact filenames, lengths and local revision in [the testing guide](../AGENTS.md). Each draft test checks its full SHA-256 before linking it into an isolated test library. Vulkan retained all 52 layers and Q4 KV. The original default uses lookup and Drive without an external checkpoint.
+
+A serialized timestamp trace on the 179-token code prompt with `e98aac993e` attributed 38.3% of device time to single-row IQ3_S and 36.5% to Q4_K. The two RMS normalization pipelines accounted for 116.88 ms combined. A separate run with `RAPTOR_VK_PROF_RECORD=1` measured 1.11 ms of command recording and 42.00 ms of submission, GPU and readback per token. Profiling timings are diagnostic only.
+
+With the full block and `--candidate-dflash`, both audit controls generated 23.1 tok/s. The two candidates generated 19.4 and 25.1, accepting 8/75 and 53/140 draft tokens. The code runs accepted 21/135 each. All 1,585 MiB of draft matrices fit in device memory. Median input/output rates were 588.25/23.10 to 547.65/22.25 for audit and 561.35/23.30 to 526.45/19.75 for code. Both tasks diverged from their control output. Even the audit candidates differed from one another. The first five full-block verifications cost 1,017 ms in total on the first audit candidate. Test shorter blocks and an optional cumulative likelihood cutoff to reduce wasted verification. Keep full-width results separate from any timing under changed verification arithmetic.
+
+### Three proposals with the Vulkan verifier
+
+Screening build `7c9708ed7b` limited the number of masks and verification rows before running the draft. Three proposals without a specialized verifier reached 28.3 and 31.3 output tokens/s on audit and code. Seven with a 0.1 cumulative probability cutoff reached 28.2 and 28.6. Four without the cutoff reached 28.5 and 16.8. The last code run overlapped compilation and was much slower. Three with `RAPTOR_VK_VERIFY=1` reached 31.0 and 36.4. The short runs matched the target outputs. These were single screening observations, some during compilation. Use the fresh isolated results below for comparisons.
+
+A separate register-based RMS shader reduced normalization time in a serialized trace but failed the 6,656-wide numerical test by one bit and the combined shader trial changed the generated text. The odd-byte IQ3_S sign mask saved less than 1 ms in a 96-token trace. Removed both experiments from the final build and retained the one-row versus two-row numerical regression test. Revisit only with exact accumulation order and a measurable isolated gain.
+
+Final release-mode CLI `7d7ee6e48c`, Blood DLL `13b65d7254`, previous CLI `79ff2e63da`, previous DLL `d85b04ced9`. The trial used `--candidate-dflash $draft --dflash-max-proposals 3 --trial vk-verify`. The control used its ordinary Drive and prompt lookup with external draft discovery disabled. The first token of each round is the anchor. Up to three masked predictions fit the existing four-row Q4_K and IQ3_S verification kernels. The feature remains opt-in. The target still determines which tokens are committed.
+
+| Prompt | Input tok/s A / B | Output tok/s A / B | First token ms A / B | Completion ms A / B | Output wins |
+|---|---:|---:|---:|---:|---:|
+| Audit, 1,779 tokens | 591.20 / 546.40 | 23.20 / 32.85 | 3009.76 / 3264.04 | 7156.56 / 6187.12 | 2/2 |
+| Code, 179 tokens | 562.75 / 530.10 | 23.40 / 36.30 | 318.54 / 344.05 | 4415.30 / 2982.32 | 2/2 |
+
+One ABBA block per workload. Medians exclude startup. All eight outputs had 96 generated tokens, zero cached or dropped prompt tokens, matching token, text and console hashes within each workload, and no contention flags. The draft accepted 54/114 and 46/102 proposals on audit and 51/121 twice on code. All 1,585 MiB of draft matrices fit in local memory. The recorded draft allocation was 1,779,919,888 bytes. Sampled peak process dedicated memory rose from 13.02 GB to 14.84 GB. The first control took 42.17 seconds to load, the other controls 6.32 to 6.49 seconds and the candidates 6.78 to 7.24 seconds. Do not use that cold start to infer a startup speedup.
+
+Generation gained 41.59% and 55.13%. Input regressed 7.58% and 5.80%. Completion fell 13.55% and 32.45% for the tested reply lengths. Neither comparison doubled throughput. Keep the three-proposal profile available for this checkpoint and GPU. Retain the normal defaults for other sessions. Reassess first-token cost, longer prompts, sampling, different memory budgets and sustained workloads before enabling automatically.
+
+The same Windows package passed Muse API generation, desktop generation, stop, retry and unload with the draft attached. The desktop and server loaded 1,443 of 1,585 MiB of draft matrices in VRAM, leaving 142 MiB GPU-readable in host memory. This describes placement. It does not show CPU execution. The rates above measure fresh CLI processes. Do not extrapolate them to the desktop without measuring its placement and timing.
+
+## Vulkan throughput trials
+
+31 December 2026, Windows x64, Radeon RX 9060 XT 16 GiB, driver 32.0.32031.5009. Compare against the preserved native Blood migration release (CLI SHA-256 prefix `79ff2e63da`, DLL `d85b04ced9`). The candidates use the native Vulkan backend, with DLL `13b65d7254`. These studies do not prove independent provenance or measure the official llama.cpp preview. Preserve both quantized models and Q4 cache. Muse fit fully. Qwen used GPU computations with host-backed experts, no CPU expert layers and its native MTP head.
+
+Follow the [paired release procedure](GPU-TESTING.md). Add `--trial NAME --sample-resources --measure --workloads audit code --ctx 16384 --tokens 96 --require-double`, specify both executable paths, device and driver, and use a separate report and capture directory per model with a shared history. Require MTP on Qwen. Use fresh temperature-zero requests with seed 42 and thinking disabled. Compare token and text digests, both run orders, placement, cache misses and contention. Load time is excluded. A single ABBA block is exploratory.
+
+First candidate `b96f455410`, one block per workload. All 16 outputs had 96 fresh tokens and matched their corresponding control. Both code blocks flagged high CPU use on one control, so they need a clean repeat.
+
+| Trial | Model and task | Input A / B | Output A / B | Contention flags |
+|---|---|---:|---:|---:|
+| iq3-grid | Muse audit | 588.75 / 592.85 | 23.25 / 23.20 | 0 |
+| iq3-grid | Muse code | 558.60 / 561.15 | 23.35 / 23.30 | 1 |
+| keep-staged | Qwen audit | 2110.80 / 2021.60 | 82.55 / 82.10 | 0 |
+| keep-staged | Qwen code | 267.20 / 283.80 | 88.90 / 92.70 | 1 |
+
+The IQ3_S trial stages the grid in shared memory for cooperative prefill and reads it directly for single-token decode. No decode gain. Revisit only with a different memory-access strategy. On Qwen the first implementation discarded both staged identities whenever a chunk exceeded four rows. The tail after a recurrent checkpoint can exceed that size without writing either buffer. The audit candidate still recorded 3,976 misses at 32 slots, exactly the control count. Retest after invalidating on actual staging writes and placement changes. Never publish an identity until all queued copies and computation finish. Staged hits bypass the LRU counters. Use fill bytes only to describe cache fills, not overall PCIe traffic.
+
+Second candidate `410c0fedc9`, one ABBA block per workload. No contention flags. Qwen preserved all output token and text digests and improved both phases in both orders. All 40 layers ran on Vulkan, with 25 using device-local experts and 15 using host-backed experts. The control had 32 or 33 cache slots and B had 33. Both equal-slot pairs also improved. The native head accepted 55 of 68 proposals on audit and 57 of 66 on code. Median cache misses fell from 3,923 to 3,214 and from 3,640 to 2,987 respectively.
+
+| Trial | Model and task | Input A / B | Output A / B | Paired wins, input / output |
+|---|---|---:|---:|---:|
+| dense-vector | Muse audit | 589.95 / 591.65 | 23.15 / 23.30 | 1 / 2 |
+| dense-vector | Muse code | 561.50 / 562.00 | 23.40 / 23.35 | 1 / 0 |
+| staged-batch | Qwen audit | 1996.50 / 2105.00 | 80.95 / 88.15 | 2 / 2 |
+| staged-batch | Qwen code | 270.85 / 282.00 | 86.50 / 93.50 | 2 / 2 |
+
+Muse audit outputs were identical within each pair, but both arms changed between pairs as the run crossed midnight UTC. The chat template can include the current date. The unrendered input hash alone cannot establish identical rendered input. Exclude this block from speed claims. The benchmark now records per-request UTC boundaries and warns on a change of date. Retired the direct-grid and vector/fusion variants after the code decode result. The third candidate tests shared activations across two Q4_K output rows, cooperative prompt IQ3_S tables in shared memory and a first submission at layer 2.
+
+To reproduce Qwen B, use `--trial staged-batch`. For a single native Vulkan process set `RAPTOR_QWEN4_KEEP_STAGED=1`, `RAPTOR_QWEN4_DOWN_BATCH=1` and `RAPTOR_QWEN4_SPLIT=5`. This retains two fully copied host-backed layers across the prompt boundary, batches two to four routed down-projection verification rows and starts GPU work earlier. There is no extra staging allocation. The combined run cannot attribute the gains to individual switches. These settings remain experimental. Test longer sessions and different memory budgets before considering a wider default.
+
+A separate offline b13865 Vulkan probe on Muse code used GPU token embeddings, a one-row output reservation and reduced debug logging. The reply matched the prior official build, with 179 prompt and 96 generated tokens. The graph went from two splits to one but device weight and scratch use together grew by about 599 MiB. Rates of 31.2 input and 5.2 output were uncompetitive. This was a single diagnostic during compilation. The settings were removed. Revisit after measuring actual device residency and traffic in isolation.
+
+Third candidate `e98aac993e`, native packaged build. One ABBA block per workload. All 16 processes produced 96 tokens, no prompt cache hits, no dropped input and identical outputs within each workload. No contention flags. One Windows GPU utilization counter error on the last Muse code control left 20 valid utilization readings in 23 samples. Treat that resource series as incomplete.
+
+| Trial | Model and task | Input A / B | Output A / B | Paired wins, input / output |
+|---|---|---:|---:|---:|
+| dense-rows | Muse audit | 588.80 / 593.05 | 23.10 / 23.05 | 2 / 0 |
+| dense-rows | Muse code | 564.30 / 560.85 | 23.40 / 23.40 | 0 / 0 |
+| staged-batch | Qwen audit | 2009.65 / 2160.15 | 82.15 / 87.90 | 2 / 2 |
+| staged-batch | Qwen code | 269.70 / 287.75 | 88.00 / 94.35 | 2 / 2 |
+
+Qwen reduced median misses from 3,954 to 3,214 on audit and 3,596 to 2,987 on code. The first audit control had 31 slots. All other Qwen runs had 33. The same placement as above and the same native acceptance counts held. Relative gains of 7.49% and 6.69% for input and 7.00% and 7.22% for output repeat the direction seen in the preceding build. Leave this bundle opt-in. The Windows native window and API exercised both profiles with isolated state, correct replies and unload. Desktop stop and retry passed with 8,856 fresh input tokens for Qwen and 7,886 for Muse.
+
+The two-row Muse variant did not beat decode. Leave it off. Test a separate `dense-local` bundle with device-resident embedding lookup, first submission at layer 1, the cooperative IQ3_S table and the existing Q4_K short verifier. This tests a placement and submission change, keeping the original single-token projection and prompt partition. Revisit only when the table fits without forcing any layer out of local memory.
+
+Fourth trial, same packaged executable, Muse only. All 52 layers remained on Vulkan and the reported weight allocation grew from 12,354,814,208 to 13,111,281,920 bytes, about 721 MiB more. All outputs matched. No contention flags.
+
+| Trial | Model and task | Input A / B | Output A / B | Paired wins, input / output |
+|---|---|---:|---:|---:|
+| dense-local | Muse audit | 588.30 / 593.20 | 23.10 / 23.05 | 2 / 0 |
+| dense-local | Muse code | 557.45 / 564.25 | 23.35 / 23.35 | 2 / 1 |
+
+Prompt throughput rose by 0.83% and 1.22% but generation fell by 0.22% on audit and tied on code. Keep the Muse default. Further work should isolate the cost of reading the dense weights for each generated token and require an independent improvement in both orders without increasing memory pressure. No trial reached the twofold target.
+
+## 31 December 2026 - Uncontended release comparison with process counters
+
+The control was the active Blood migration release before these changes, CLI `79ff2e63da`, DLL `d85b04ced9`. The preview used the corrected Windows build, CLI `a2e2ff31f5`, DLL `13b65d7254`, b13865 adapter `2b74603af7`. These are SHA-256 prefixes. This comparison measures a complete runtime configuration change. It does not isolate a single patch or measure an original upstream checkout.
+
+The previous exploratory block overlapped compilation. Repeat with corrected F16 accounting and the final packaged adapter. Use [the paired harness](GPU-TESTING.md) with `--workloads audit code --ctx 16384 --tokens 96 --measure --sample-resources --require-double`, a shared `--history` and explicit `--repeat-reason`. Require native MTP for Qwen. Use an independent output and capture directory per model. Windows x64, RX 9060 XT 16 GiB, driver 32.0.32031.5009, temperature 0, seed 42, thinking off. All 16 fresh processes completed their full outputs. Each row had zero cache hits and zero dropped input. None flagged contention. Every process had CPU, GPU, host, shared and dedicated memory samples.
+
+Medians in tokens per second, one ABBA block per workload. A is the control and B the preview. Audit and code prompt lengths were 1,779 and 179 tokens for Muse, 1,937 and 47 for Qwen. One block cannot establish a confidence interval.
+
+| Model | Workload | A input | B input | A output | B output | First token A / B ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Muse | audit | 589.05 | 163.60 | 23.30 | 7.50 | 3020.6 / 11166.4 |
+| Muse | code | 557.70 | 89.95 | 23.40 | 8.20 | 321.4 / 2004.0 |
+| Qwen | audit | 2037.50 | 128.40 | 81.75 | 9.30 | 994.5 / 15589.8 |
+| Qwen | code | 272.15 | 8.05 | 87.00 | 13.25 | 214.6 / 6410.7 |
+
+Each arm repeated its own token and text digests. A and B differed on all four workloads. Both phases missed 2x in both orders for each model. Keep B opt-in. First-token timing excludes loading. The first A launch of each model included substantial startup work. Do not pool load time with inference. Sampled peak GPU dedicated/shared memory for Qwen was about 14,804/6,835 MiB on A and 10,872/34 MiB on B. Shared allocations do not imply CPU computation.
+
+For Muse both arms fit all layers. The preview uses F16 instead of Q4 cache, more shared memory and bounded submissions. For Qwen A had 25 local and 15 host-visible expert layers with GPU computation and 32 or 33 slots. B selected 23 layers with host expert overrides and 71/48 prompt/decode splits. Native accepted/proposed counts were 55/68 and 39/53 on audit, 57/66 and 44/47 on code (A and B respectively). Verification averaged about 26/130 ms per step on audit and 25/100 ms on code. The preview verified one native proposal at a time. Rejection recovery took less than 1 ms per request. Revisit after isolating dense kernel throughput, prefill submission size and upstream expert placement or verification cost. Retain the independent output check and approved quantizations.
+
+## 31 December 2026 - Packaged Stop, retry and output checks
+
+On the same Windows x64 RX 9060 XT, driver 32.0.32031.5009, compare the default portable ZIP (`569e36c03583`) and b13865 preview (`afee8f6f8687`). The executables and Blood DLL (`13b65d72548f`) match. Only the preview selects the upstream directory. Both use a 16,384-token context. Use the [packaged validator](GPU-TESTING.md) with a separate output folder per arm, `--contexts 4096 --single-retrieval --clients 1 2 --batch-tokens 24 --switch`. Each desktop timing below is one observation. Earlier functional observations are not paired controls. Release test compilation overlapped portions of the preview validation.
+
+| Model and executor | Stop acknowledgement ms | Prefill drain ms | Ready for retry ms | Fresh retry prompt tokens | Actual retry prefill s | API retrieval first text s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Muse default | 8.94 | 69.67 | 78.48 | 7886 | 16.16 | 6.515 |
+| Muse official | 9.91 | 0.54 | 9.92 | 7886 | 40.33 | 17.844 |
+| Qwen default | 2.92 | 50.45 | 62.09 | 8856 | 5.60 | 1.984 |
+| Qwen official | 8.89 | 21.12 | 29.46 | 8856 | 32.70 | 10.219 |
+
+The official adapter polls cancellation and checks the boundary between chunks. A readiness measurement ends before the new prompt has been processed. Chunk boundaries, queue timing and work in flight differ across trials. The lower observed retry times do not establish a repeatable gain. The longer fresh prefill remains a concern. The API Qwen session placed 23 layers of experts on CPU, the desktop session 24. The measured F16 KV buffers match the revised estimate of 832 MiB for Muse and 440 MiB for Qwen. Qwen additionally allocated recurrent state. The separate whole-model fit estimate can include mapped weights and is unsuitable as a direct measure of GPU residency.
+
+Each arm passed 66 of 67 checks including first load, reuse, replacement, reload and unload. Qwen returned the right number with Markdown and a derivation on the code-format task. The test requires exactly `30`. Fresh isolated replays on both executors with native MTP enabled and disabled yielded the same response digest (`89fab3d09e0d`). In the plain diagnostic both executors ranked the Markdown opening token first. Retain the original failure. This observation gives no basis for disabling native MTP or rewriting a user's answer.
+
+## 31 December 2026 - Paired official Vulkan integration
+
+The preliminary ABBA used the active Blood release as A (CLI SHA-256 prefix `79ff2e63da`, DLL `d85b04ced9`). B used CLI `90208af02f`, DLL `36142db731` and the b13865 adapter `f4b4db7ffe`. The comparison changes the executor, integration build and KV format together. It cannot isolate the cost of any one of them. The RX 9060 XT had 16 GiB, driver 32.0.32031.5009. Each process started fresh with context 16,384, seed 42, greedy sampling and no thinking. All requests completed 96 output tokens without cached or dropped input. Native MTP was required for Qwen. See [test controls](GPU-TESTING.md).
+
+| Model | Workload | A input | B input | A output | B output |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Muse | audit | 587.95 | 162.95 | 23.25 | 7.35 |
+| Muse | code | 555.90 | 82.00 | 23.15 | 7.55 |
+| Qwen | audit | 2009.30 | 104.65 | 79.55 | 6.50 |
+| Qwen | code | 256.90 | 6.15 | 84.25 | 12.15 |
+
+Rates are medians of two observations per arm in tokens/s. Four of eight Muse rows and five of eight Qwen rows flagged contention during overlapping compilation. Outputs repeated within arms but differed between arms on both workloads. Both speed and agreement gates failed. Keep these results exploratory.
+
+Muse fit all 52 layers in GPU memory. The upstream F16 KV allocation was 832 MiB. Qwen used 25 local and 15 host-visible GPU expert layers on A. B ran 22 layers of experts on CPU, with 68 prompt and 46 generation graph splits. Its first audit observed 6,425 ms of MTP setup and 14,393 ms of verification. Restore took less than one millisecond. A host mapping is distinct from CPU execution. These observations point to placement, setup and verification cost, without establishing a unique cause.
+
+Retain the existing default. Repeat after the final adapter, full-context F16 accounting and removal of build contention. Keep the same experiment history, capture both orders and reject a speed claim on any output difference.
+
+## 31 December 2026 - Official Vulkan runtime placement check
+
+Tested [b13865](OFFICIAL-RUNTIME.md) on a Windows x64 Radeon RX 9060 XT, 16 GiB. The Blood CLI was `dd9a4a2a3026` and its DLL was `8dc22930d027` (SHA-256 prefixes). Use the approved Qwen4 Q3_K_XL shards, context 16,384, temperature 0, seed 42, thinking off, 32 tokens and the prompt "Count from 1 to 50, using a comma and a space between each number. Begin with 1." The original placement estimate rejected the model until the memory plan distinguished its lazily mapped embedding table from resident tensors.
+
+The first adapter (`d06d26e8dca3`) placed the experts of 14 layers on the CPU. A test adapter (`b6966c41d531`) moved eight more layers there, reducing the Vulkan weight buffer from 13,084.53 to 10,172.53 MiB. Individual Windows samples showed 2,943,295,488 and 25,944,064 shared bytes for these processes. Both runs accepted all 15 single-token proposals and returned identical stdout to the 14-layer run without MTP (SHA-256 prefix `a43ab8b653ea`). A separate rejected-proposal probe returned token 45 both after rollback and on a fresh run.
+
+The CLI reported 1.8 input and 1.3 output tokens/s for 14 layers, 1.8 and 2.5 without MTP, and 3.0 and 2.9 for 22 layers. Release builds were active and these short, cold functional probes included pipeline setup. Do not use these figures to rank engines or claim acceleration. Keep the option experimental, use a bounded extra margin on split placements and leave fully fitting models alone. Revisit the reserve with live desktop telemetry and the idle paired benchmark before considering a default change.
+
+## 31 December 2026 - Blood Drive and memory planning on Vulkan
+
+A is a fresh Windows x64 GNU release build of the previous Blood port at `16b5e3c` (CLI SHA-256 prefix `90e246a23968`, DLL `2eb938f50695`). B is the [Drive and memory](BLOOD.md#drive-and-memory-checks) revision (CLI `56a545409d31`, DLL `11050861a5ba`, portable ZIP `b0ca9bebaff8`). Both use Blood 0.0.27. Repeat to check rule selection, dense spill, expert placement, KV sizing and window reuse with the same Vulkan executor. The earlier vendor comparison used a different backend and a companion model.
+
+Run [gpu_bench.py](../scripts/gpu_bench.py) with shared history, an idle check, `--candidate-cli`, `--workloads audit code --ctx 16384 --tokens 96 --measure --require-double` and `--require-mtp` for Qwen. Hardware was a Radeon RX 9060 XT (15.92 GiB), driver `32.0.32031.5009`, 16 logical CPUs and 63.92 GiB RAM. Use only Muse Glimmer 1.5 30B UD-IQ3_XXS and both shards of Qwen4 35B A3B UD-Q3_K_XL. Use the default Drive packs and no external drafts.
+
+One ABBA block per workload, fresh process per request, automatic policy, Q4 KV, temperature zero, seed 42 and thinking disabled. The table shows medians for two observations per build. Input and output rates exclude loading. The first control loads took 41.76 s on Muse and 42.88 s on Qwen. This makes the audit load medians sensitive to run order.
+
+| Model and workload | Input tokens | Input tok/s A to B | Output tok/s A to B | Load s A to B | Drive scan ms A to B | Token SHA-256 prefix |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Muse audit | 1,779 | 588.20 to 589.15 | 23.30 to 23.25 | 24.07 to 6.54 | 0.171 to 1.143 | `edabd5f578db` |
+| Muse code | 179 | 558.55 to 555.50 | 23.25 to 23.35 | 6.49 to 6.51 | 0.186 to 1.229 | `2e79332236f5` |
+| Qwen audit | 1,937 | 2,044.20 to 2,052.50 | 81.40 to 83.05 | 24.54 to 6.54 | 0.028 to 0.148 | `60bdc61ac5df` |
+| Qwen code | 47 | 271.20 to 276.50 | 88.00 to 89.90 | 6.03 to 6.07 | 0.015 to 0.095 | `7c321224715c` |
+
+Across all 16 requests the harness reported zero cached or dropped prompt tokens and no contention. Each generated 96 tokens. For each workload, counts and SHA-256 digests of stdout, generated tokens and decoded text matched in both orders. Drive pack fingerprints were unchanged.
+
+Muse kept all 52 layers on the GPU. Qwen placed 25 expert layers in VRAM and 15 in GPU-accessible host RAM, with zero expert layers on the CPU. Native MTP ran with maximum depth two, 48 head slots and 135,002,128 bytes reserved for verification. Each audit run accepted 55 of 68 native drafts, used 33 target slots and recorded 9,090 expert hits and 3,870 misses. Each code run accepted 57 of 66. The first B code run used 32 target slots (8,796 hits and 3,684 misses). The other three used 33 slots (8,884 hits and 3,596 misses). The default code comparison therefore mixes cache budgets.
+
+Repeat Qwen code with `--cache-ceiling 32` on both sides to control for the slot change. All four runs used the same allocation, 25/15/0 placement and verifier reservation. Hits (8,796), misses (3,684), native acceptance (57/66), token counts (47 input, zero cached or dropped, 96 output) and all three digests matched the first B code run. No contention was detected. Median input went from 271.50 to 274.30 tok/s and output from 88.40 to 89.35 tok/s. Load medians were 24.00 and 6.16 s, including a 42.05 s first control. Both rates increased in AB and decreased in BA. This matched trial also failed the 2x check.
+
+No default pair reached twice the control rate in either phase. Muse code input fell 0.55% and Muse audit output fell 0.21% by median. Qwen audit improved by median but both rates fell in the reverse pair. Drive scanning added about 1 ms per Muse request and 0.08 to 0.12 ms per Qwen request. Keep the opt-in port for its tested behavior. Retain the Rust fallback. Revisit indexed search if larger packs or longer histories make the scan material, using fixed placement and repeated blocks before attributing a speed change.
+
+The Windows x64 package passed portable and installer smoke tests. Each isolated model answered Paris in the CLI and generated a greeting in the desktop window. After cancellation each returned COBALT from an uncached retry (7,886 and 8,856 input tokens respectively) and unloaded. API health, status, absence of HTML routes, unknown model handling, schema output, streamed tool use, tool result round trips and unloading passed on both models.
+
 ## 31 December 2026 - Integrated Blood planner and tokenizer
 
 The Windows x64 candidate has CLI SHA-256 prefix `fa6a667c3ac2`, Blood `2eb938f50695`, server `23c02ea34201` and ZIP `3b7e50a4f5f2`. Preserve the original speed12 control and HIP DLLs from the [first comparison](#30-december-2026---blood-schedules-tokenization-and-vendor-dispatch). Use the same RX 9060 XT, driver `32.0.32031.5009`, Muse IQ3_XXS with INT4 Q4_K companion, and Qwen4 UD-Q3_K_XL with native MTP. Repeat because the previous Muse code block encountered contention and the new build changes Qwen attention and recurrent restore plans, GGUF block layouts, log probabilities, request processing and tokenizer fast paths.
@@ -69,7 +234,7 @@ In a separate local API process per model, warm with a short unrelated request, 
 | Muse | 3,763 | 149 / 10,645 | 0 / 11,156 | 0 / 11,677 | 0 / 11,756 |
 | Qwen | 3,634 | 0 / 2,138 | 3,629 / 76 | 2,048 / 1,160 | 0 / 2,097 |
 
-Entries are cached tokens / prompt milliseconds. The [paired cache](../crates/raptor-engine/llama/bridge.cpp) requires live coverage in both contexts. The prior synthetic test reused 125 tokens. The real long Muse prompt failed to reuse the repeated prefix. Keep this option disabled by default. Instrument both live ranges before considering a change. Qwen reused most of the repeated prompt and invalidated the early edit.
+Entries are cached tokens / prompt milliseconds. The paired cache (historical revision 16b5e3c) requires live coverage in both contexts. The prior synthetic test reused 125 tokens. The real long Muse prompt failed to reuse the repeated prefix. Keep this option disabled by default. Instrument both live ranges before considering a change. Qwen reused most of the repeated prompt and invalidated the early edit.
 
 ### Concurrent requests
 
@@ -162,7 +327,7 @@ Keep the shortcuts for integrated testing. Revisit if a different tokenizer chan
 
 ## 30 December 2026 - Windows HIP DFlash2 weight placement
 
-**Keep 64 MiB groups for DFlash2 draft weights on Windows HIP.** The [allocation patch](../crates/raptor-engine/llama/hip-placement.patch) changes the buffer plan only for a numbered ROCm device with the DFlash2 predecessor table. It preserves individual tensors, quantization, KV precision and target placement. Use `RAPTOR_HIP_DRAFT_CHUNK_MIB=0` for the original plan. CUDA and Vulkan do not use this change.
+**Keep 64 MiB groups for DFlash2 draft weights on Windows HIP.** The allocation patch (historical revision 16b5e3c) changes the buffer plan only for a numbered ROCm device with the DFlash2 predecessor table. It preserves individual tensors, quantization, KV precision and target placement. Use `RAPTOR_HIP_DRAFT_CHUNK_MIB=0` for the original plan. CUDA and Vulkan do not use this change.
 
 ### Why the prototype slowed down
 
@@ -212,9 +377,9 @@ Repeat the code prompt with DFlash2, first disabling the new allocation limit, t
 
 ## 30 December 2026 - HIP verification kernels and paired state
 
-Windows x64, RX 9060 XT, driver `32.0.32031.5009`, gfx1200 HIP with graphs, pinned llama.cpp `2a9fb59e7bac`. The [synthetic paired check](../scripts/test_llama_pair.py) starts with 32 input rows and ends a verification with 15 outstanding proposals. Only the first 33 evaluated IDs are eligible for reuse. Editing after token 20 produced the same logits as clearing both contexts and evaluating all 25 tokens. Changing the prefix changed the logits. A separate synthetic draft switched from ID 150000 to 293 under the 128,000-row projection and returned to 150000 after restoring the full head.
+Windows x64, RX 9060 XT, driver `32.0.32031.5009`, gfx1200 HIP with graphs, pinned llama.cpp `2a9fb59e7bac`. The synthetic paired check (retired harness) starts with 32 input rows and ends a verification with 15 outstanding proposals. Only the first 33 evaluated IDs are eligible for reuse. Editing after token 20 produced the same logits as clearing both contexts and evaluating all 25 tokens. Changing the prefix changed the logits. A separate synthetic draft switched from ID 150000 to 293 under the 128,000-row projection and returned to 150000 after restoring the full head.
 
-The first [SwiGLU test](../scripts/test_verify_mlp.py) on synthetic quantized weights found a relative logit error of 0.002879 and one changed greedy ID in 127 positions. The largest individual error came from IQ2_S at width 16. Retaining its rounded MMQ scale computation reduced relative error to 0.000663 and restored every synthetic ID. The next check on the approved Muse UD-IQ3_XXS target rejected that candidate too.
+The first SwiGLU test (retired harness) on synthetic quantized weights found a relative logit error of 0.002879 and one changed greedy ID in 127 positions. The largest individual error came from IQ2_S at width 16. Retaining its rounded MMQ scale computation reduced relative error to 0.000663 and restored every synthetic ID. The next check on the approved Muse UD-IQ3_XXS target rejected that candidate too.
 
 For the target-only check, open the paired-capacity bridge with no draft attached, a 2,048-token F16 KV context and 16 output rows. All 53 layers offloaded. The runtime reported 11,782.47 MiB of ROCm model allocation and 721.42 MiB of CPU mapping. Use deterministic input IDs `100 + (37*i + 19) % 3000`. After each fresh 64-token prefill, verify the same 128 positions in groups of 8 or 16. Within each width compare retrieval of full score rows and greedy device IDs in ABBA order. Exclude the first two groups of each trial from timing. Host argmax for checking the full rows runs outside the timer. Reverse width order across processes. No sampling, trained drafter or prompt reuse enters this measurement.
 
@@ -227,7 +392,7 @@ The final HIP library `66bc0c8cf8cd` and bridge `b0b281a08dfc` used the same off
 | 8 | 96.77 | 83.02 | 96.43 | 82.57 |
 | 16 | 68.06 | 68.36 | 67.49 | 67.27 |
 
-All within-width comparisons retained every greedy ID. The final eight-position device check took 14.4% less time with fusion. Sixteen-position checks deliberately bypass fusion. Two IDs differed between stock widths. Preserve the full-width default, gate the [width experiment and fused kernel](BLOOD.md#vendor-verification-controls) independently and retain full-vocabulary verification. Repeat on other hardware and longer contexts before changing defaults. A trained draft is necessary to measure accepted tokens per round and end-to-end speculative throughput. These target timings alone do not measure generation speed.
+All within-width comparisons retained every greedy ID. The final eight-position device check took 14.4% less time with fusion. Sixteen-position checks deliberately bypass fusion. Two IDs differed between stock widths. Preserve the full-width default, gate the width experiment and fused kernel (historical revision 16b5e3c) independently and retain full-vocabulary verification. Repeat on other hardware and longer contexts before changing defaults. A trained draft is necessary to measure accepted tokens per round and end-to-end speculative throughput. These target timings alone do not measure generation speed.
 
 ### Packaged regression checks
 
@@ -250,7 +415,7 @@ Muse placed 52 of 52 layers on the GPU. Qwen used 25 VRAM layers, 15 layers with
 
 For a target-only control use the 212-token raw Python interval prompt on plain HIP with Muse UD, context 2,048, seed 42, temperature 0.6, top-k 40, top-p 0.95, min-p 0 and no penalties. An initial 406.7 input tokens/s result prompted a paired recheck against the previous package. Fresh previous/new/new/previous runs gave 420.7, 442.5, 449.6 and 444.1 input tokens/s. All four returned the same 96 IDs and output bytes at 21.8 output tokens/s with zero cache hits. The initial input slowdown did not repeat. Plain decoding does not exercise speculative verification.
 
-With the same two packages, use the [synthetic fixtures](../scripts/test_llama_backend.py) with 202,048 tokens in the vocabulary, a 2,048-token context, seed 42, greedy sampling, no penalties, no prompt reuse and 96 generated tokens. Compare previous/new/new/previous in fresh processes. The candidate uses device greedy selection by default. All other experimental controls were off. Both builds emitted identical token sequences and made the same number of proposals. The table gives median milliseconds per request, excluding model load and prompt processing but including initial draft setup in total decode time.
+With the same two packages, use the synthetic fixtures (retired harness) with 202,048 tokens in the vocabulary, a 2,048-token context, seed 42, greedy sampling, no penalties, no prompt reuse and 96 generated tokens. Compare previous/new/new/previous in fresh processes. The candidate uses device greedy selection by default. All other experimental controls were off. Both builds emitted identical token sequences and made the same number of proposals. The table gives median milliseconds per request, excluding model load and prompt processing but including initial draft setup in total decode time.
 
 | Synthetic matches | Accepted / proposed | Previous verification | New verification | Previous decode | New decode |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -258,11 +423,11 @@ With the same two packages, use the [synthetic fixtures](../scripts/test_llama_b
 | None | 0 / 135 | 33.46 | 27.44 | 303.86 | 285.69 |
 | Partial | 45 / 634 | 118.43 | 85.57 | 385.55 | 351.86 |
 
-Device selection cuts a full 16-row readback from 12,931,072 bytes to 64 bytes. Keep it for unconstrained greedy requests on compatible backends. Recheck first-index ties and output agreement on each new device. The synthetic model spends much of its time on setup, so these timings do not predict trained-model throughput. A separate [loopback API test](../scripts/test_llama_pair.py) found a companion in a different catalog folder, reused 0, 125 and 125 prompt tokens on three turns, returned identical 35-token answers and unloaded.
+Device selection cuts a full 16-row readback from 12,931,072 bytes to 64 bytes. Keep it for unconstrained greedy requests on compatible backends. Recheck first-index ties and output agreement on each new device. The synthetic model spends much of its time on setup, so these timings do not predict trained-model throughput. A separate loopback API test (retired harness) found a companion in a different catalog folder, reused 0, 125 and 125 prompt tokens on three turns, returned identical 35-token answers and unloaded.
 
 ## DFlash2 verification width on HIP
 
-30 December 2026, Windows x64, Radeon RX 9060 XT. The [Apple Silicon study](https://huggingface.co/blog/alexpospekhov/muse-glimmer-30b-apple-silicon) motivated a check of 8 positions against the 16-position control. The packaged HIP bridge `96cc462d5ae4` and Blood library `4668c3552790` used the [large synthetic fixtures](../scripts/test_llama_backend.py) with 202,048 vocabulary entries. The paired context had 2,048 slots and a fixed draft depth of 15. Cap the returned proposals at 7 or 15 and verify the anchor plus those proposals. This isolates verification width while retaining the full draft computation.
+30 December 2026, Windows x64, Radeon RX 9060 XT. The [Apple Silicon study](https://huggingface.co/blog/alexpospekhov/muse-glimmer-30b-apple-silicon) motivated a check of 8 positions against the 16-position control. The packaged HIP bridge `96cc462d5ae4` and Blood library `4668c3552790` used the large synthetic fixtures (retired harness) with 202,048 vocabulary entries. The paired context had 2,048 slots and a fixed draft depth of 15. Cap the returned proposals at 7 or 15 and verify the anchor plus those proposals. This isolates verification width while retaining the full draft computation.
 
 After a 32-token prefill, time proposal, target decode, row access and greedy Blood selection directly through the libraries. Bypass the scheduling gate. Check every emitted ID and advance by exactly 96 tokens per trial. Warm each width once, then run 8/16/16/8 followed by 16/8/8/16. Median totals in ms over four runs per width follow.
 
@@ -280,7 +445,7 @@ On Windows x64 with the Radeon RX 9060 XT and driver `32.0.32031.5009`, compare 
 
 The prior Muse audit trace spent 4,077.5 ms in 92 ordinary steps and 64.1 ms in a single lookup verification, out of 4,144.4 ms of decode. It made no DFlash proposals. In a separate host check, a 202,048-score random row took about 86 microseconds for greedy selection and 94 microseconds for top-40 selection. Optimizing the host scan alone cannot account for the difference from the warmed speculative prototype.
 
-The [generation loop](../crates/raptor-engine/src/engine/generate.rs) used to bypass the cost gate for a contiguous KV cache. A [large synthetic fixture](../scripts/test_llama_backend.py) with no accepted proposals took 560.25 ms to decode 96 tokens versus 114.51 ms with plain HIP. Both gave the same output. The [new gate](../crates/raptor-engine/blood/pace.blood) starts immediately, samples the alternative after two consecutive rounds with zero or one accepted proposal, and retries using the measured cost per token. Plain steps and lookup can fill the gaps. The separate 35-token rejection test disables lookup. It took 7 draft rounds and 27 plain steps with the gate, versus 33 draft rounds and 1 plain step with `RAPTOR_SELF_DRAFT=always`.
+The [generation loop](../crates/raptor-engine/src/engine/generate.rs) used to bypass the cost gate for a contiguous KV cache. A large synthetic fixture (retired harness) with no accepted proposals took 560.25 ms to decode 96 tokens versus 114.51 ms with plain HIP. Both gave the same output. The [new gate](../crates/raptor-engine/blood/pace.blood) starts immediately, samples the alternative after two consecutive rounds with zero or one accepted proposal, and retries using the measured cost per token. Plain steps and lookup can fill the gaps. The separate 35-token rejection test disables lookup. It took 7 draft rounds and 27 plain steps with the gate, versus 33 draft rounds and 1 plain step with `RAPTOR_SELF_DRAFT=always`.
 
 Previously, a repeat, presence or frequency penalty sent every row through two host copies before drawing. At 16 rows of 202,048 floats this costs 24.7 MiB in copies per full pack, even on a first-token mismatch. The [Blood sampler](../crates/raptor-engine/blood/candidates.blood) now visits borrowed rows until the first mismatch, with a bounded history window containing only committed tokens and matching predecessors. GPU-to-host transfer still occurs. The new and previous samplers agreed on outputs, RNG state and modified logits for 5,000 randomized batches.
 
@@ -345,7 +510,7 @@ Neither model passed the 2x gate. Muse decode stayed flat and code prefill fell 
 
 On the packaged CLI, plain HIP decoded the 212-token Python intervals prompt on the approved Muse target at 421.4 input and 21.8 output tokens/s for 96 generated tokens, with no cache hits. This control uses a different prompt and backend from the Vulkan study. No external draft checkpoint was used for the real models.
 
-On the synthetic HIP fixture, [the isolated trial](../scripts/gpu_bench.py) used the same CLI and backend in both orders. Both plain runs proposed zero tokens. Both DFlash2 runs accepted 89 of 89 proposals and all four 96-token outputs matched. The [large vocabulary checks](../scripts/test_llama_backend.py) also exercised rejection, partial acceptance and rollback. The fixture verifies activation and correctness. It cannot predict a trained draft's acceptance or throughput on Muse. Repeat with real speculation only if a compatible draft is explicitly approved. NVIDIA selection was unit tested. CUDA execution requires separate hardware validation.
+On the synthetic HIP fixture, [the isolated trial](../scripts/gpu_bench.py) used the same CLI and backend in both orders. Both plain runs proposed zero tokens. Both DFlash2 runs accepted 89 of 89 proposals and all four 96-token outputs matched. The large vocabulary checks (retired harness) also exercised rejection, partial acceptance and rollback. The fixture verifies activation and correctness. It cannot predict a trained draft's acceptance or throughput on Muse. Repeat with real speculation only if a compatible draft is explicitly approved. NVIDIA selection was unit tested. CUDA execution requires separate hardware validation.
 
 ## 30 December 2026 - Isolating DFlash2 activation and verification costs
 
@@ -366,7 +531,7 @@ These are single-run synthetic diagnostics at 2,048 context and 202,048 vocabula
 | Greedy, accepted 0/1320 | 466.7 | 230.0 | 856.1 | 617.3 |
 | Temperature 0.6, accepted 0/1320 | 451.6 | 240.2 | 861.9 | 632.7 |
 
-The [large vocabulary test](../scripts/test_llama_backend.py) also forces partial rejection. At zero and nonzero temperature and with a repeat penalty it retained 16 of 206 proposals and generated the expected alternating target tokens. Keep direct sampling restricted to independent draws. Revisit the penalty path only with an interleaved history parity test.
+The large vocabulary test (retired harness) also forces partial rejection. At zero and nonzero temperature and with a repeat penalty it retained 16 of 206 proposals and generated the expected alternating target tokens. Keep direct sampling restricted to independent draws. Revisit the penalty path only with an interleaved history parity test.
 
 ### What limits real target verification
 
@@ -415,7 +580,7 @@ For the four earlier rendered prompts, fresh in-process HIP runs with `--plain` 
 | Blue sky | 382.7 | 21.6 |
 | Bread rising | 410.9 | 21.9 |
 
-The [synthetic integration test](../scripts/test_llama_backend.py) exercises DFlash2 proposal verification with deterministic fixtures. A matching draft accepted 31 of 31 proposals and a disagreeing draft accepted zero of 390. Both generated exactly 35 target tokens. The packaged build repeated the checks with explicit HIP at temperature 0 and automatic vendor selection at temperature 0.6. Both modes passed. A final plain Python prompt after the logging fix measured 423.6 input and 21.9 output tokens/s. These synthetic tests establish behavior only. The paired HIP study did not measure a trained DFlash2 draft. The NVIDIA build reached CUDA configuration but this host lacks nvcc and an NVIDIA GPU. Require a separate CUDA build and hardware measurements before drawing conclusions about NVIDIA.
+The synthetic integration test (retired harness) exercises DFlash2 proposal verification with deterministic fixtures. A matching draft accepted 31 of 31 proposals and a disagreeing draft accepted zero of 390. Both generated exactly 35 target tokens. The packaged build repeated the checks with explicit HIP at temperature 0 and automatic vendor selection at temperature 0.6. Both modes passed. A final plain Python prompt after the logging fix measured 423.6 input and 21.9 output tokens/s. These synthetic tests establish behavior only. The paired HIP study did not measure a trained DFlash2 draft. The NVIDIA build reached CUDA configuration but this host lacks nvcc and an NVIDIA GPU. Require a separate CUDA build and hardware measurements before drawing conclusions about NVIDIA.
 
 ## 30 December 2026 - Blood DFlash2 retest
 

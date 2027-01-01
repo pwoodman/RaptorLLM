@@ -1,5 +1,4 @@
-//! Server-side chat history persistence for the web UI (`.raptor-chats/` next to the models directory,
-//! matching `.raptor-attachments/`). Allows accessing the same conversations across browsers/devices.
+//! Chat history shared by the native desktop and API.
 use crate::*;
 use axum::body::Bytes;
 use axum::extract::{Path as AxPath, Query, State};
@@ -14,16 +13,44 @@ const MAX_CHAT_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_CHATS: usize = 200;
 // A compact deletion marker has a 64-byte ASCII ID, a u64 revision and
 // fixed JSON keys. Larger files are live chats. Avoid rereading every body.
+#[cfg(not(feature = "blood"))]
 const MAX_MARKER_BYTES: u64 = 128;
 
 static CHATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn chats_dir(st: &AppState) -> Option<PathBuf> {
-    st.cfg.models_dirs.first().map(|d| crate::legacy::profile_path(d, ".raptor-chats"))
+    st.cfg.models_dirs.first().map(|root| root.join(".raptor-chats"))
+}
+
+#[cfg(feature = "blood")]
+#[repr(C)]
+#[derive(Default, Copy, Clone)]
+struct ChatFile {
+    high: u64,
+    low: u64,
+    start: usize,
+    end: usize,
+    index: usize,
+    size: u64,
+    eligible: bool,
+}
+
+#[cfg(feature = "blood")]
+unsafe extern "C" {
+    fn raptor_chat_id(id: *const u8, len: usize) -> bool;
+    fn raptor_history_index(files: *mut ChatFile, n: usize, ids: *const u8, len: usize, cursor: &ChatFile);
+    fn raptor_history_read(file: &ChatFile, live: usize, limit: usize) -> u32;
 }
 
 fn valid_chat_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    #[cfg(feature = "blood")]
+    {
+        raptor_blood::checked(unsafe { raptor_chat_id(id.as_ptr(), id.len()) })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
 }
 
 fn err(code: StatusCode, msg: &str) -> Response {
@@ -46,7 +73,7 @@ fn parse_cursor(value: &str) -> Option<(u128, String)> {
 
 fn list_page(dir: &Path, before: Option<(u128, String)>, limit: usize) -> Vec<Value> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut paths: Vec<_> = rd
+    let paths: Vec<_> = rd
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
             if !entry.file_name().to_string_lossy().ends_with(".json") {
@@ -62,25 +89,71 @@ fn list_page(dir: &Path, before: Option<(u128, String)>, limit: usize) -> Vec<Va
             Some((modified, id, meta.len(), path))
         })
         .collect();
-    paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    #[cfg(feature = "blood")]
+    let order = {
+        let mut ids = Vec::new();
+        let mut record = |time: u128, id: &str, index, size| {
+            let start = ids.len();
+            ids.extend_from_slice(id.as_bytes());
+            ChatFile {
+                high: (time >> 64) as u64,
+                low: time as u64,
+                start,
+                end: ids.len(),
+                index,
+                size,
+                eligible: false,
+            }
+        };
+        let cursor = before.as_ref().map(|(time, id)| record(*time, id, 0, 0)).unwrap_or_default();
+        let mut rows: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, (time, id, len, _))| record(*time, id, i, *len))
+            .collect();
+        unsafe { raptor_history_index(rows.as_mut_ptr(), rows.len(), ids.as_ptr(), ids.len(), &cursor) };
+        raptor_blood::checked(());
+        rows
+    };
+    #[cfg(not(feature = "blood"))]
+    let order = {
+        let mut rows: Vec<_> = (0..paths.len()).collect();
+        rows.sort_by(|&a, &b| paths[b].0.cmp(&paths[a].0).then_with(|| paths[a].1.cmp(&paths[b].1)));
+        rows
+    };
     let mut live = 0usize;
     let mut items = Vec::new();
-    for (modified, id, len, path) in paths {
-        let after_cursor = before
-            .as_ref()
-            .is_none_or(|(time, cursor_id)| modified < *time || (modified == *time && id > *cursor_id));
-        if len > MAX_MARKER_BYTES && (!after_cursor || live >= limit) {
-            continue;
-        }
+    for row in order {
+        #[cfg(feature = "blood")]
+        let (index, include) = {
+            let read = raptor_blood::checked(unsafe { raptor_history_read(&row, live, limit) });
+            if read == 0 {
+                continue;
+            }
+            (row.index, read == 2)
+        };
+        #[cfg(not(feature = "blood"))]
+        let (index, include) = {
+            let (modified, id, len, _) = &paths[row];
+            let include = live < limit
+                && before
+                    .as_ref()
+                    .is_none_or(|(time, cursor_id)| modified < time || (modified == time && id > cursor_id));
+            if *len > MAX_MARKER_BYTES && !include {
+                continue;
+            }
+            (row, include)
+        };
+        let (modified, id, _, path) = &paths[index];
         let Some(mut value) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
             continue;
         };
-        if !value.is_object() || value["id"] != id {
+        if !value.is_object() || value["id"] != id.as_str() {
             continue;
         }
         if value["deleted"] == true {
             items.push(value);
-        } else if after_cursor && live < limit {
+        } else if include {
             value["_history_cursor"] = json!(format!("{modified}-{id}"));
             items.push(value);
             live += 1;
@@ -151,23 +224,87 @@ fn store_chat(dir: &Path, id: &str, mut value: Value) -> std::io::Result<u64> {
         Err(e) => return Err(e),
     };
     let revision = previous["revision"].as_u64().unwrap_or(0);
-    if value["deleted"] != true && (previous["deleted"] == true || value["revision"].as_u64().unwrap_or(0) != revision) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "Chat changed or was deleted",
-        ));
+    #[cfg(not(feature = "blood"))]
+    {
+        if value["deleted"] != true && (previous["deleted"] == true || value["revision"].as_u64().unwrap_or(0) != revision) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Chat changed or was deleted",
+            ));
+        }
+        let next = revision
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("Chat revision exhausted"))?;
+        value["revision"] = next.into();
+        value["id"] = id.into();
+        let tmp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+        if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&value)?).and_then(|_| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e);
+        }
+        Ok(next)
     }
-    let next = revision
-        .checked_add(1)
-        .ok_or_else(|| std::io::Error::other("Chat revision exhausted"))?;
-    value["revision"] = next.into();
-    value["id"] = id.into();
-    let tmp = dir.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(e) = std::fs::write(&tmp, serde_json::to_vec(&value)?).and_then(|_| std::fs::rename(&tmp, &path)) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(e);
+    #[cfg(feature = "blood")]
+    {
+        struct Transaction<'a> {
+            id: &'a str,
+            path: PathBuf,
+            tmp: PathBuf,
+            body: &'a mut Value,
+            error: Option<std::io::Error>,
+        }
+        // Called in order under CHATS_LOCK. Never unwind across the library boundary.
+        unsafe extern "C" fn file_op(raw: *mut Transaction<'_>, op: u32, next: u64) -> bool {
+            let tx = unsafe { &mut *raw };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> std::io::Result<()> {
+                match op {
+                    1 => {
+                        tx.body["revision"] = next.into();
+                        tx.body["id"] = tx.id.into();
+                        std::fs::write(&tx.tmp, serde_json::to_vec(tx.body)?)
+                    }
+                    2 => std::fs::rename(&tx.tmp, &tx.path),
+                    3 => std::fs::remove_file(&tx.tmp),
+                    _ => Err(std::io::Error::other("Unknown history operation")),
+                }
+            }))
+            .unwrap_or_else(|_| Err(std::io::Error::other("History operation panicked")));
+            if let Err(e) = result {
+                tx.error.get_or_insert(e);
+                return false;
+            }
+            true
+        }
+        unsafe extern "C" {
+            fn raptor_chat_commit(fp: usize, ctx: *mut (), revision: u64, expected: u64, flags: u32) -> u32;
+        }
+        let expected = value["revision"].as_u64().unwrap_or(0);
+        let deleting = value["deleted"] == true;
+        let mut tx = Transaction {
+            id,
+            path,
+            tmp: dir.join(format!("{}.tmp", uuid::Uuid::new_v4())),
+            body: &mut value,
+            error: None,
+        };
+        match raptor_blood::checked(unsafe {
+            raptor_chat_commit(
+                file_op as *const () as usize,
+                std::ptr::from_mut(&mut tx).cast(),
+                revision,
+                expected,
+                u32::from(previous["deleted"] == true) | (u32::from(deleting) << 1),
+            )
+        }) {
+            0 => Ok(revision + 1),
+            1 => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Chat changed or was deleted",
+            )),
+            2 => Err(std::io::Error::other("Chat revision exhausted")),
+            _ => Err(tx.error.unwrap_or_else(|| std::io::Error::other("History transaction failed"))),
+        }
     }
-    Ok(next)
 }
 
 fn tombstone(dir: &Path, id: &str) -> std::io::Result<u64> {

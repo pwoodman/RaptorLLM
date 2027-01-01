@@ -916,15 +916,6 @@ impl NativeEngine {
             .iter()
             .any(|k| std::env::var(k).is_ok_and(|v| v == "always"));
         let lookup_cap = self.draft_cap.min(self.verify_cap);
-        #[cfg(feature = "blood")]
-        // A smaller batch can select a slower matmul and change greedy IDs.
-        // Compare widths only when explicitly studying that model/device pair.
-        let mut vendor_widths = (use_self
-            && self.exec.contiguous_kv()
-            && !self_always
-            && crate::draft_gate::automatic()
-            && std::env::var("RAPTOR_VERIFY_WIDTHS").is_ok_and(|s| s == "1"))
-        .then(crate::draft_gate::VendorWidths::default);
         // Experiments are bounded by the already reserved verifier. Never allocate
         // more snapshots or activate a source that the request disabled.
         let fixed = crate::draft_gate::fixed_depth()
@@ -951,13 +942,6 @@ impl NativeEngine {
         let mut drive_cost = crate::draft_gate::DepthGate::configured();
         let mut previous: Option<(Instant, DraftBreakdown)> = None;
         self.lookup_gate.new_turn();
-        #[cfg(feature = "blood")]
-        if self.exec.contiguous_kv() {
-            self.self_gate.vendor_turn();
-        } else {
-            self.self_gate.new_turn();
-        }
-        #[cfg(not(feature = "blood"))]
         self.self_gate.new_turn();
         let (mut lk_total_drafted, mut lk_total_accepted) = (0usize, 0usize);
 
@@ -1375,8 +1359,6 @@ impl NativeEngine {
                             }
                         }
                         if self_now {
-                            #[cfg(feature = "blood")]
-                            let k = vendor_widths.as_ref().map_or(k, |w| w.depth(k));
                             // Near a full KV cache the drafting pass makes do with the pages there are.
                             let reach = (pos + self.exec.self_draft_reach()).min(self.max_ctx - 1);
                             let _ = ensure_page(&mut self.pager, &mut pages, reach);
@@ -1721,10 +1703,6 @@ impl NativeEngine {
                                     let secs = t_step.elapsed().as_secs_f64();
                                     if self_now {
                                         self.self_gate.drafted_step(secs, acc + 1);
-                                        #[cfg(feature = "blood")]
-                                        if let Some(widths) = &mut vendor_widths {
-                                            widths.observe(&mut self.self_gate, nd, secs, acc + 1);
-                                        }
                                     } else {
                                         self.self_gate.plain_step(secs, acc + 1);
                                     }

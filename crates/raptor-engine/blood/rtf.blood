@@ -1,0 +1,143 @@
+namespace raptor
+
+// The cursor may stop after any visible symbol. The host supplies a bounded
+// stack and output batch. Each word contains a code page in the top 16 bits
+// and one byte below. Page zero instead carries a UTF-16 code unit.
+@repr(C) @derive(Copy)
+pub struct RtfScope {
+    pub page: u32,
+    pub fallback: u32,
+    pub hidden: bool,
+}
+
+@repr(C) @derive(Copy)
+pub struct RtfCursor {
+    pub offset: u64,
+    pub depth: u64,
+    pub skip: u32,
+}
+
+priv fn metadata(word: str) -> bool {
+    match word {
+        "fonttbl" | "colortbl" | "stylesheet" | "filetbl" | "revtbl" | "rsidtbl" | "pgdsctbl" |
+        "listtable" | "listoverridetable" | "latentstyles" | "colorschememapping" | "themedata" |
+        "info" | "generator" | "xmlnstbl" | "datastore" | "datafield" | "fldinst" | "passwordhash" |
+        "pict" | "nonshppict" | "object" | "wgrffmtfilter" | "mmathPr" | "bkmkstart" | "bkmkend" |
+        "header" | "headerf" | "headerl" | "headerr" | "footer" | "footerl" | "footerr" | "footerf" |
+        "xe" | "tc" => true,
+        _ => false,
+    }
+}
+
+priv fn rtf_control(data: [u8], mut pos: u64, mut scope: RtfScope, mut skip: u32) -> u32 {
+    let ignore = std.u32.MAX
+    if pos >= data.len() { return ignore }
+    let c = data[pos]
+    pos += 1
+    if c == 39 {
+        if data.len() - pos < 2 { return ignore }
+        let .Some(hi) = std.enc.hex_nibble(data[pos]) else { return ignore }
+        let .Some(lo) = std.enc.hex_nibble(data[pos+1]) else { return ignore }
+        pos += 2
+        return scope.page * 65536 + hi.to_u32() * 16 + lo.to_u32()
+    }
+    if !std.text.is_ascii_alpha(c) {
+        return match c {
+            42 => { scope.hidden = true
+                ignore },
+            123 | 125 | 92 => c.to_u32(),
+            126 => 32,
+            10 | 13 => 10,
+            _ => ignore,
+        }
+    }
+    let start = pos - 1
+    while pos < data.len() && std.text.is_ascii_alpha(data[pos]) { pos += 1 }
+    let name = if pos - start <= 32 { std.text.from_utf8_slice(data[start..pos]) ?? "" } else { "" }
+    let first = pos
+    if pos < data.len() && data[pos] == 45 { pos += 1 }
+    while pos < data.len() && std.text.is_ascii_digit(data[pos]) { pos += 1 }
+    let arg = std.num.parse_i64_bytes(data[first..pos]) ?? std.i64.MIN
+    if pos < data.len() && data[pos] == 32 { pos += 1 }
+    if name == "bin" {
+        if arg > 0 { pos += std.num.min(data.len()-pos,arg.to_u64()) }
+        return ignore
+    }
+    if metadata(name) { scope.hidden = true }
+    if scope.hidden { return ignore }
+    if name == "uc" {
+        scope.fallback = if arg == std.i64.MIN { 1 } else { std.num.clamp(arg,0,65535).to_u32() }
+    }
+    if name == "ansicpg" && arg > 0 && arg <= 65535 { scope.page = arg.to_u32() }
+    if name == "u" && arg >= -32768 && arg <= 65535 {
+        skip = scope.fallback
+        return (if arg < 0 { arg + 65536 } else { arg }).to_u32()
+    }
+    match name {
+        "tab" | "cell" => 9,
+        "par" | "line" | "row" | "sect" | "page" => 10,
+        "endash" => 8211,
+        "emdash" => 8212,
+        "bullet" => 8226,
+        "lquote" => 8216,
+        "rquote" => 8217,
+        "ldblquote" => 8220,
+        "rdblquote" => 8221,
+        _ => ignore,
+    }
+}
+
+@export("raptor_rtf_read")
+pub fn rtf_read(data: [u8], mut cursor: RtfCursor, mut stack: [RtfScope], mut output: [u32]) -> u64 {
+    if cursor.depth >= stack.len() { return std.u64.MAX }
+    let written: u64 = 0
+    while cursor.offset < data.len() && written < output.len() {
+        let b = data[cursor.offset]
+        cursor.offset += 1
+        let i = cursor.depth
+        if b == 123 || b == 125 {
+            cursor.skip = 0
+            if b == 123 {
+                if i + 1 >= stack.len() { return std.u64.MAX }
+                stack[i+1] = stack[i]
+                cursor.depth += 1
+            } else { cursor.depth = i.saturating_sub(1) }
+            continue
+        }
+        if b == 10 || b == 13 { continue }
+        if stack[i].page > 65535 { return std.u64.MAX }
+        let restart = std.u32.MAX
+        let unit = if b == 92 {
+            rtf_control(data,mut cursor.offset,mut stack[i],mut restart)
+        } else { stack[i].page * 65536 + b.to_u32() }
+        if stack[i].hidden || unit == std.u32.MAX { continue }
+        if restart != std.u32.MAX {
+            cursor.skip = restart
+        } else if cursor.skip > 0 {
+            cursor.skip -= 1
+            continue
+        }
+        output[written] = unit
+        written += 1
+    }
+    written
+}
+
+test "RTF grouping restores fallback counts and skips embedded binary data" {
+    let src = std.bytes.of_str(r"{\rtf1{\pict\bin3 }{}gone}\uc1\u945?{\uc0\u946}\u947\'00\par Z}")
+    let state = RtfCursor { offset: 0, depth: 0, skip: 0 }
+    let stack = Vec.filled(8,RtfScope { page: 1252, fallback: 1, hidden: false })
+    let out: Vec<u32> = Vec.filled(3,0)
+    assert rtf_read(src,mut state,mut stack,mut out) == 3
+    assert out[0] == 945 && out[1] == 946 && out[2] == 947
+    assert rtf_read(src,mut state,mut stack,mut out) == 2
+    assert out[0] == 10 && out[1] == 1252 * 65536 + 90
+    assert state.depth == 0 && state.offset == src.len()
+}
+
+test "RTF nesting stops at caller budget" {
+    let state = RtfCursor { offset: 0, depth: 0, skip: 0 }
+    let stack = Vec.filled(2,RtfScope { page: 1252, fallback: 1, hidden: false })
+    let out: Vec<u32> = Vec.filled(4,0)
+    assert rtf_read(std.bytes.of_str("{{{"),mut state,mut stack,mut out) == std.u64.MAX
+}

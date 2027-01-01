@@ -7,8 +7,7 @@ priv fn draw(mut state: u64) -> f32 {
     (std.rand.splitmix_mix(state) >> 40).to_f32() / 16777216.0
 }
 
-@export("raptor_argmax")
-pub fn argmax(logits: [f32]) -> u32 { best_token(logits) }
+priv fn argmax(logits: [f32]) -> u32 { best_token(logits) }
 
 priv fn best_token(logits: [f32]) -> u32 {
     let best = std.f32.NEG_INFINITY
@@ -230,6 +229,10 @@ priv fn penalties(mut logits: [f32], recent: [u32], repeat: f32, presence: f32, 
 
 @export("raptor_prefix")
 pub fn prefix(drafts: [u32], targets: [u32]) -> u64 {
+    token_prefix(drafts, targets)
+}
+
+priv fn token_prefix(drafts: [u32], targets: [u32]) -> u64 {
     let i: u64 = 0
     while i < drafts.len() && i < targets.len() && drafts[i] == targets[i] {
         i += 1

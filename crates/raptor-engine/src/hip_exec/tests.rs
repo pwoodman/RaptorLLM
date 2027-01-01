@@ -10,9 +10,7 @@ fn find_test_model() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let dir = std::env::var("RAPTOR_MODELS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("models"));
+    let dir = PathBuf::from(crate::test_fixtures::root()?).join("models");
     for name in [
         "Qwen3.5-4B-Q4_K_M.gguf",
         "RVN-IQ2_S-mtp.gguf",

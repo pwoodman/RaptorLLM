@@ -275,6 +275,32 @@ class Calibration(unittest.TestCase):
 
 
 class IsolatedLibrary(unittest.TestCase):
+    def test_soak_cannot_count_an_absent_counter_as_memory_recovery(self):
+        self.assertEqual(verify.memory_delta({"shared": 100, "gpu": None, "host": 6, "zero": 3},
+                                             {"shared": None, "gpu": 0, "host": 8, "zero": 0}),
+                         {"shared": None, "gpu": None, "host": 2, "zero": -3})
+
+    def test_memory_probe_requires_a_single_owned_pid(self):
+        with patch.object(verify.subprocess, "check_output", return_value=b'{"shared_bytes":1344}') as sample:
+            for pid in [0, -1, "7", True, None]:
+                with self.assertRaises(ValueError):
+                    verify.memory_probe(pid)
+            sample.assert_not_called()
+            self.assertEqual(verify.memory_probe(7), {"shared_bytes": 1344})
+            self.assertIn("Get-Process -Id 7", sample.call_args.args[0][-1])
+
+    def test_switch_validation_accepts_a_pinned_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "raptor-stock.dll").write_bytes(b"synthetic")
+            args = ["validate_windows", "--folder", tmp, "--out", str(root / "report"),
+                    "--gpu", "fixture", "--switch", "--official-runtime", tmp]
+            for invocation in [args, args[:-2] + ["--native-window"]]:
+                with patch("sys.argv", invocation), patch.object(c, "reservation", side_effect=PermissionError("busy")):
+                    with self.assertRaises(PermissionError):
+                        verify.main()
+                self.assertFalse((root / "report").exists())
+
     def test_busy_validation_preserves_the_output_path_for_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "report"

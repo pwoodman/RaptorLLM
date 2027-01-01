@@ -1,0 +1,58 @@
+namespace raptor
+
+// Recurrent states can only resume at a complete page in the same token
+// history. Store two rolling words per page in order, without padding.
+@export("raptor_prefix_keys")
+pub fn prefix_keys(tokens: [u32], width: u64, mut words: [u64]) -> u64 {
+    if width == 0 || words.len() / 2 < tokens.len() / width { return 0 }
+    let a: u64 = 0xcbf29ce484222325
+    let b: u64 = 0x9e3779b97f4a7c15
+    let count: u64 = 0
+    for i in 0..tokens.len() {
+        let token = tokens[i].to_u64()
+        a = (a ^ token).wrapping_mul(0x100000001b3)
+        b = (b.rotate_left(5) ^ (token + 0x12345678)).wrapping_mul(0xff51afd7ed558ccd)
+        if (i + 1) % width == 0 {
+            words[count * 2] = a
+            words[count * 2 + 1] = b ^ (i + 1)
+            count += 1
+        }
+    }
+    count
+}
+
+// Reserve the page immediately before the final aligned boundary for
+// chat turns whose next generation header diverges from this one.
+@export("raptor_snap_points")
+pub fn snap_points(last: u64, cached: u64, width: u64, every: u64, mut points: [u64]) -> u64 {
+    if width == 0 || every == 0 || every % width != 0 || last % width != 0 || cached >= last { return 0 }
+    if points.len() <= last / every { return 0 }
+    let near = last - width
+    let n: u64 = 0
+    for i in 0..(last / every) {
+        let p = (i + 1) * every
+        if p > cached && p < near {
+            points[n] = p
+            n += 1
+        }
+    }
+    if near > cached {
+        points[n] = near
+        n += 1
+    }
+    if last % every == 0 {
+        points[n] = last
+        n += 1
+    }
+    n
+}
+
+test "checkpoint candidates include the final periodic page and deduplicate the chat page" {
+    let points: Vec<u64> = [0,0,0,0,0]
+    assert snap_points(64,17,16,16,mut points) == 3
+    assert points[0] == 32 && points[1] == 48 && points[2] == 64
+    assert snap_points(64,32,16,64,mut points) == 2
+    assert points[0] == 48 && points[1] == 64
+    assert snap_points(64,48,16,128,mut points) == 0
+    assert snap_points(64,64,16,16,mut points) == 0
+}

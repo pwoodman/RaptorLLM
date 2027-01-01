@@ -645,6 +645,8 @@ impl Pipelines {
                 }
             };
         }
+        #[cfg(raptor_coop)]
+        let stage_iq3_grid = std::env::var("RAPTOR_VK_COOP_IQ3_LDS").is_ok_and(|v| v == "1");
         let bp = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             let sg32 = match sg {
                 Sg32Policy::All => true,
@@ -1482,11 +1484,19 @@ impl Pipelines {
             #[cfg(raptor_coop)]
             coop_group: if coop && !std::env::var("RAPTOR_VK_COOP_GROUP").is_ok_and(|v| v == "0") {
                 [
-                    (
-                        WType::IQ3S,
-                        "coop_group_iq3_s",
-                        &include_bytes!(concat!(env!("OUT_DIR"), "/coop_group_iq3_s.spv"))[..],
-                    ),
+                    if stage_iq3_grid {
+                        (
+                            WType::IQ3S,
+                            "coop_group_iq3_s_lds",
+                            &include_bytes!(concat!(env!("OUT_DIR"), "/coop_group_iq3_s_lds.spv"))[..],
+                        )
+                    } else {
+                        (
+                            WType::IQ3S,
+                            "coop_group_iq3_s",
+                            &include_bytes!(concat!(env!("OUT_DIR"), "/coop_group_iq3_s.spv"))[..],
+                        )
+                    },
                     (
                         WType::Q4K,
                         "coop_group_q4_k",
@@ -1527,7 +1537,11 @@ impl Pipelines {
                 }
                 [
                     kernel!(IQ2S, "coop_iq2_s"),
-                    kernel!(IQ3S, "coop_iq3_s"),
+                    if stage_iq3_grid {
+                        kernel!(IQ3S, "coop_iq3_s_lds")
+                    } else {
+                        kernel!(IQ3S, "coop_iq3_s")
+                    },
                     kernel!(IQ3XXS, "coop_iq3_xxs"),
                     kernel!(Q4K, "coop_q4_k"),
                     kernel!(Q5K, "coop_q5_k"),
@@ -1601,7 +1615,11 @@ impl Pipelines {
             },
             single: if single {
                 vec![
-                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/single_q4_k.spv")), "single_q4_k", 5, 32)?,
+                    if std::env::var("RAPTOR_VK_Q4_ROWS").is_ok_and(|v| v == "1") {
+                        bp(include_bytes!(concat!(env!("OUT_DIR"), "/q4_rows.spv")), "q4_rows", 5, 32)?
+                    } else {
+                        bp(include_bytes!(concat!(env!("OUT_DIR"), "/single_q4_k.spv")), "single_q4_k", 5, 32)?
+                    },
                     bp(include_bytes!(concat!(env!("OUT_DIR"), "/single_iq3_s.spv")), "single_iq3_s", 5, 32)?,
                     bp(
                         include_bytes!(concat!(env!("OUT_DIR"), "/single_iq3_xxs.spv")),

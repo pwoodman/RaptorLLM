@@ -2512,7 +2512,7 @@ mod tests {
     /// text written by the client stays text. Skips without the model.
     #[test]
     fn tool_tags_in_history_tokenize_as_added_tokens() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let path = format!("{home}/models/Qwen3-1.7B-Q4_K_M.gguf");
         let Ok(gf) = raptor_gguf::GgufFile::open(&path) else {
             eprintln!("skipping: {path} not found");
@@ -2547,7 +2547,7 @@ mod tests {
     /// template renders it. Skips without the model.
     #[test]
     fn qwen35_history_matches_the_models_template() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let path = format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf");
         let Ok(gf) = raptor_gguf::GgufFile::open(&path) else {
             eprintln!("skipping: {path} not found");

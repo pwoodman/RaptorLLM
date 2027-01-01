@@ -15,7 +15,7 @@ Small Q4_K_M GGUFs, greedy decoding, prompt `The three laws of thermodynamics ar
 | OLMoE-1B-7B-0125-Instruct | `olmoe` | not supported |
 
 Unsupported architectures fail at load with a clear message naming the architecture; none loaded
-wrongly. They can still be served through the llama-server bridge.
+wrongly.
 
 ## Found and fixed
 - **BOS default for llama3-style BPE vocabs.** llama.cpp prepends BOS by default for `llama3`, `llama-bpe`,

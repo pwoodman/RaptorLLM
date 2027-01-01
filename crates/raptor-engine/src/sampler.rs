@@ -626,10 +626,6 @@ fn max_finite_f32(logits: &[f32]) -> f32 {
 /// First index attaining the maximum non-NaN value (or 0 when all values are `-inf`/NaN).
 #[cfg(any(test, not(feature = "blood")))]
 fn argmax_f32(logits: &[f32]) -> u32 {
-    #[cfg(target_arch = "aarch64")]
-    if neon_sampler_enabled() {
-        return unsafe { argmax_neon(logits) };
-    }
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && logits.len() >= 32 {
         let mx = unsafe { max_raw_avx2(logits) };
@@ -649,11 +645,6 @@ fn argmax_f32(logits: &[f32]) -> u32 {
 #[cfg(any(test, not(feature = "blood")))]
 fn collect_ge_finite(logits: &[f32], thr: f32, out: &mut Vec<(u32, f32)>) {
     out.clear();
-    #[cfg(target_arch = "aarch64")]
-    if neon_sampler_enabled() {
-        unsafe { collect_ge_finite_neon(logits, thr, out) };
-        return;
-    }
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         unsafe { collect_ge_finite_avx2(logits, thr, out) };
@@ -666,67 +657,6 @@ fn collect_ge_finite(logits: &[f32], thr: f32, out: &mut Vec<(u32, f32)>) {
             .filter(|(_, v)| **v >= thr && v.is_finite())
             .map(|(i, &v)| (i as u32, v)),
     );
-}
-
-#[cfg(target_arch = "aarch64")]
-#[cfg(any(test, not(feature = "blood")))]
-fn neon_sampler_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("RAPTOR_SAMPLER_NEON").as_deref() == Ok("1"))
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[cfg(any(test, not(feature = "blood")))]
-unsafe fn argmax_neon(logits: &[f32]) -> u32 {
-    use std::arch::aarch64::*;
-    let mut best = f32::NEG_INFINITY;
-    let mut index = 0;
-    let mut i = 0;
-    while i + 4 <= logits.len() {
-        let values = vld1q_f32(logits.as_ptr().add(i));
-        if vmaxvq_u32(vcgtq_f32(values, vdupq_n_f32(best))) != 0 {
-            for j in 0..4 {
-                if logits[i + j] > best {
-                    best = logits[i + j];
-                    index = i + j;
-                }
-            }
-        }
-        i += 4;
-    }
-    for (offset, &value) in logits[i..].iter().enumerate() {
-        if value > best {
-            best = value;
-            index = i + offset;
-        }
-    }
-    index as u32
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[cfg(any(test, not(feature = "blood")))]
-unsafe fn collect_ge_finite_neon(logits: &[f32], threshold: f32, out: &mut Vec<(u32, f32)>) {
-    use std::arch::aarch64::*;
-    let mut i = 0;
-    while i + 4 <= logits.len() {
-        let values = vld1q_f32(logits.as_ptr().add(i));
-        if vmaxvq_u32(vcgeq_f32(values, vdupq_n_f32(threshold))) != 0 {
-            for j in 0..4 {
-                let v = logits[i + j];
-                if v >= threshold && v.is_finite() {
-                    out.push(((i + j) as u32, v));
-                }
-            }
-        }
-        i += 4;
-    }
-    for (offset, &v) in logits[i..].iter().enumerate() {
-        if v >= threshold && v.is_finite() {
-            out.push(((i + offset) as u32, v));
-        }
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -855,43 +785,10 @@ fn top_k_scan_into(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
     // Phase 2: hot scan over the remaining vocabulary. Because `min_v` is finite,
     // `v > min_v` is false for all NaN and -inf values, so `v.is_finite()` only runs
     // on the rare elements that beat the current k-th threshold.
-    #[cfg(target_arch = "aarch64")]
-    if neon_sampler_enabled() {
-        unsafe { top_k_neon(logits, idx, out, &mut min_i, &mut min_v) };
-        return;
-    }
     for (offset, &v) in logits[idx..].iter().enumerate() {
         if v > min_v && v.is_finite() {
             out[min_i] = ((idx + offset) as u32, v);
             (min_i, min_v) = refresh(out);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[cfg(any(test, not(feature = "blood")))]
-unsafe fn top_k_neon(logits: &[f32], mut i: usize, out: &mut [(u32, f32)], min_i: &mut usize, min_v: &mut f32) {
-    use std::arch::aarch64::*;
-    while i < logits.len() {
-        let end = (i + 4).min(logits.len());
-        if end - i == 4 {
-            let values = vld1q_f32(logits.as_ptr().add(i));
-            if vmaxvq_u32(vcgtq_f32(values, vdupq_n_f32(*min_v))) == 0 {
-                i = end;
-                continue;
-            }
-        }
-        while i < end {
-            let v = logits[i];
-            if v > *min_v && v.is_finite() {
-                out[*min_i] = (i as u32, v);
-                (*min_i, *min_v) = out
-                    .iter()
-                    .enumerate()
-                    .fold((0, f32::INFINITY), |b, (j, c)| if c.1 < b.1 { (j, c.1) } else { b });
-            }
-            i += 1;
         }
     }
 }
@@ -1042,59 +939,6 @@ mod tests {
         assert_eq!(sampler.state(), before);
         assert_eq!(sampler.next_f32(), draw);
         assert_ne!(sampler.state(), before);
-    }
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn neon_sampler_matches_scalar_edges() {
-        let samples: &[&[f32]] = &[
-            &[],
-            &[f32::NAN, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
-            &[3.0, 3.0, -0.0, 0.0, 8.0, f32::NAN, -5.0],
-            &[f32::NEG_INFINITY; 9],
-        ];
-        for logits in samples {
-            let expected = logits
-                .iter()
-                .enumerate()
-                .fold(
-                    (0, f32::NEG_INFINITY),
-                    |best, (i, &v)| {
-                        if v > best.1 {
-                            (i as u32, v)
-                        } else {
-                            best
-                        }
-                    },
-                )
-                .0;
-            assert_eq!(unsafe { argmax_neon(logits) }, expected);
-            for threshold in [f32::NEG_INFINITY, 0.0, 3.0, f32::NAN] {
-                let expected: Vec<_> = logits
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.is_finite() && **v >= threshold)
-                    .map(|(i, &v)| (i as u32, v))
-                    .collect();
-                let mut actual = Vec::new();
-                unsafe { collect_ge_finite_neon(logits, threshold, &mut actual) };
-                assert_eq!(actual, expected);
-            }
-        }
-        let logits = [4.0, 1.0, 3.0, 3.0, f32::NAN, f32::INFINITY, 6.0, 5.0, 8.0];
-        let mut expected = vec![(0, 4.0), (1, 1.0), (2, 3.0)];
-        let mut actual = expected.clone();
-        let (mut min_i, mut min_v) = (1, 1.0);
-        unsafe { top_k_neon(&logits, 3, &mut actual, &mut min_i, &mut min_v) };
-        for (i, &v) in logits.iter().enumerate().skip(3) {
-            let (j, min) = expected
-                .iter()
-                .enumerate()
-                .fold((0, f32::INFINITY), |b, (j, c)| if c.1 < b.1 { (j, c.1) } else { b });
-            if v > min && v.is_finite() {
-                expected[j] = (i as u32, v);
-            }
-        }
-        assert_eq!(actual, expected);
     }
     #[test]
     fn min_p_only_matches_filtered_softmax() {

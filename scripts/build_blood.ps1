@@ -5,7 +5,7 @@ Push-Location (Join-Path $PSScriptRoot '..')
 try {
     $out = $null
     $release = $null
-    cargo build --locked --release --bins -p raptor-app -p raptor-package --features raptor-engine/blood --message-format=json-render-diagnostics |
+    cargo build --locked --release --bins -p raptor-app -p raptor-package --features raptor-app/blood,raptor-package/blood --message-format=json-render-diagnostics |
         ForEach-Object {
             $message = $_ | ConvertFrom-Json
             if ($message.reason -eq 'build-script-executed' -and $message.linked_libs -contains 'dylib=raptor_blood') {

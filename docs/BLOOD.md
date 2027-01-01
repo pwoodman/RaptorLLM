@@ -1,6 +1,6 @@
 # In-process Blood decoding
 
-Enable the Cargo feature `raptor-engine/blood` to run the Blood implementations in the CLI, desktop and API. The standard build remains available on machines without Blood. Both builds use the same model formats and tokenizers. When a dense transformer has a matching DFlash2 file, the Blood build automatically tries a packaged HIP or CUDA backend. Other models keep their ordinary backend. Neither starts a second inference process.
+Use `raptor-app/blood,raptor-package/blood` for the desktop, CLI, API and distribution tools. The narrower `raptor-engine/blood` feature enables inference alone. The standard build remains available on machines without Blood. Both builds use the same model formats and tokenizers. Vulkan is the default backend. Eligible models can use native DFlash2 verification on Vulkan. Inference runs in process.
 
 The [migration inventory](BLOOD-MIGRATION.md) tracks source counts, ownership and outstanding work. See the [hardware interface](BLOOD-HARDWARE.md) for ABI layout, lifetime and device requirements.
 
@@ -8,7 +8,8 @@ The port covers these decisions.
 
 | Work | Source |
 | --- | --- |
-| Select the AMD or NVIDIA runtime from the GPU vendor and limit DFlash2 proposals to a complete mask block | [backend.blood](../crates/raptor-engine/blood/backend.blood) |
+| Compose the desktop, navigate, edit messages and split code fences | [desktop.blood](../crates/raptor-engine/blood/desktop.blood) |
+| Plan Windows, Debian and Arch packages, choose updates and drive installation | [package plan](../crates/raptor-package/blood/package_plan.blood) and [installer](../crates/raptor-package/blood/installer.blood) |
 | Choose verification widths, reserve the anchor row, time probes and limit speculative depth | [depth.blood](../crates/raptor-engine/blood/depth.blood) |
 | Pause and retry costly drafts based on measured time per emitted token | [pace.blood](../crates/raptor-engine/blood/pace.blood) |
 | Match recent prompt spans, learn successors and rank suffix continuations | [lookup.blood](../crates/raptor-engine/blood/lookup.blood) |
@@ -19,6 +20,9 @@ The port covers these decisions.
 | Compute unpenalized log probabilities and retain the most likely alternatives in stable order | [logprobs.blood](../crates/raptor-engine/blood/logprobs.blood) |
 | Build the stop-pattern automaton and handle matches split across token boundaries | [stop.blood](../crates/raptor-engine/blood/stop.blood) |
 | Allocate KV pages, compare complete token keys, pin shared pages, evict cold leaves before reused leaves, and export prefixes | [pager.blood](../crates/raptor-engine/blood/pager.blood) |
+| Classify Drive prompts, combine votes from independent families and rank rules | [training.blood](../crates/raptor-engine/blood/training.blood) |
+| Index Drive packs, choose prompt bindings, local continuations or stored rules and filter proposals before target verification | [drive.blood](../crates/raptor-engine/blood/drive.blood) |
+| Place dense weights and experts, split FFN work across CPU and GPU, size KV pages and reuse sliding-window rings | [memory.blood](../crates/raptor-engine/blood/memory.blood) |
 | Place Qwen4 experts, distribute equal-cost cache slots, and size verification and prefill reservations | [placement.blood](../crates/raptor-engine/blood/placement.blood) |
 | Size GPU submissions, enforce KV limits, choose prefix checkpoints, and admit queued prompts | [schedule.blood](../crates/raptor-engine/blood/schedule.blood) |
 | Parse the GGUF header, check metadata spans and validate tensor dimensions, byte sizes and file bounds | [gguf.blood](../crates/raptor-engine/blood/gguf.blood) |
@@ -29,7 +33,7 @@ The port covers these decisions.
 | Plan active slots together, bound pending prompt segments and choose MTP probes | [slots.blood](../crates/raptor-engine/blood/slots.blood) |
 | Choose retained turns, CLI input and context, JSON mode, reply limits, reasoning settings and request routing | [requests.blood](../crates/raptor-engine/blood/requests.blood) |
 | Scan fragmented message delimiters and transition between reasoning, header, tool and content states | [stream.blood](../crates/raptor-engine/blood/stream.blood) |
-| Compile per-layer Qwen4 schedules, plan attention, rollback and Vulkan scratch and submit vendor decode, verify and proposal calls | [qwen_graph.blood](../crates/raptor-engine/blood/qwen_graph.blood), [vulkan.blood](../crates/raptor-engine/blood/vulkan.blood), [vendor.blood](../crates/raptor-engine/blood/vendor.blood) |
+| Compile per-layer Qwen4 schedules, plan attention, rollback and Vulkan scratch | [qwen_graph.blood](../crates/raptor-engine/blood/qwen_graph.blood), [vulkan.blood](../crates/raptor-engine/blood/vulkan.blood) |
 | Split common tokenizer inputs, process literal and special tokens, emit fallback bytes and retain incomplete UTF-8 | [tokenize.blood](../crates/raptor-engine/blood/tokenize.blood) |
 
 ## Execution boundaries
@@ -40,16 +44,43 @@ The [shared library](../crates/raptor-engine/blood/Cargo.toml) is enabled by the
 * The [tokenizer bindings](../crates/raptor-tok/src/blood.rs) provide vocabulary storage, character properties, normalization and SentencePiece dictionary lookups. Blood builds BPE ranks and merges complete fragments without calling Rust on every pair. [Grammar bindings](../crates/raptor-tok/src/blood_grammar.rs) lend Blood the token byte table and parser stack. Rust retains model-specific splitters, end markers, cached masks, JSON Schema and chat templates.
 * The [model reader](../crates/raptor-gguf/src/blood.rs) supplies memory maps. Blood decodes typed metadata, selects quantization layouts, validates spans and recognizes shard suffixes. Rust materializes owned values and joins the mapped files.
 * [Batch plans](../crates/raptor-engine/src/engine/batch_plan.rs) use a stack table for up to eight slots. [Request policy](../crates/raptor-engine/src/request.rs) and [stream state](../crates/raptor-engine/src/stream.rs) are shared with the API and CLI. Queue locks, string storage, model-specific message header classification and HTTP transport stay with the caller.
-* The [pager](../crates/raptor-engine/src/blood/pager.rs) stores page metadata and exact keys in caller-owned arrays. Blood owns indexing and eviction. Rust owns device allocations, checkpoint I/O, disk compression, recurrent state and memory telemetry. A contiguous llama.cpp context uses its own KV allocator.
-* Rust still records Vulkan commands, performs model-specific work, manages sessions, handles CLI and HTTP I/O, and owns the native UI and distribution tools. The vendor path retains llama.cpp and ggml graph construction, speculative features and GPU execution. Blood currently selects and issues the calls through a borrowed function table.
+* The [pager](../crates/raptor-engine/src/blood/pager.rs) stores page metadata and exact keys in caller-owned arrays. Blood owns indexing and eviction. Rust owns device allocations, checkpoint I/O, disk compression, recurrent state and memory telemetry.
+* Rust records device commands, owns model tensors, performs model-specific work and manages sessions and operating system calls. See [desktop and distribution](#desktop-and-distribution) for the product boundary.
+
+[Recurrent checkpoints](../crates/raptor-engine/blood/checkpoints.blood) compute
+a pair of rolling values for every complete token page. Blood chooses periodic
+snapshots after the cached prefix and a page near the chat header. The
+[snapshot cache](../crates/raptor-engine/src/engine/prefix.rs) skips existing
+keys and owns the byte budget and executor state.
+
+### Drive and memory checks
+
+The [Drive adapter](../crates/raptor-engine/src/raptor/drive.rs) flattens each pack into one token array and a table of offsets. Blood sorts the rules once, preserving the original ordinal for attribution. A duplicate keeps the last entry. Request bindings stay in prompt order. Blood checks bindings before local history and then looks for the longest matching rule, trying the specific profile, parent and shared table in that order. A rejected rule cannot fall through to a less specific rule. The target still verifies every proposal. Pack files, fingerprints and user settings keep their existing format.
+
+The [memory planner](../crates/raptor-engine/src/engine/memory.rs) reads device budgets and tensor sizes. Blood calculates the number of whole expert layers to move in executor order. It also sizes per-head KV blocks and applies the same page and context limits to host RAM, device memory and Vulkan buffer sizes. A [sliding-window lease](../crates/raptor-engine/src/swa_pool.rs) can resume only on a complete matched page whose preceding window survived all writes, including rejected drafts. Rust retains the lease queue and owns its token buffers.
+
+See the [paired Vulkan measurements](DECODE-EXPERIMENTS.md#31-december-2026---blood-drive-and-memory-planning-on-vulkan) for the comparison with the previous Blood build. The optional [KV tool](KV-COMPARISON.md#verify-the-kv-codebooks) and [expert trace tool](EXPERT-REPLAY.md#offline-blood-replay) run independently of the installed desktop application.
+
+Run the following model-free checks from the checkout root in a disposable test profile. Repeat without the feature to exercise the Rust implementation.
+
+```powershell
+cargo test --locked --release -p raptor-engine --features blood --lib -- --test-threads=1
+cargo test --locked -p raptor-engine --no-default-features --features blood --test cpu_synth -- --test-threads=1
+python scripts/blood_inventory.py --check
+```
 
 ## Build on Windows x64
 
 Use Blood 0.0.27, Clang 16 or newer, LLD, the MSVC C++ tools and Windows SDK, plus the [ordinary desktop build prerequisites](DESKTOP.md). Put the Blood and LLVM binary directories on PATH. Set `BLOOD_CC` to the Clang executable when multiple compilers are installed. The [package manifest](../crates/raptor-engine/blood/package.blood) pins the language version. The Cargo build runs the compiler with `--frozen`.
 
+The application and packages target x86-64. Fetch the pinned Blood packages `binfmt`, `tar` and `zip` into the development cache before the first frozen build. The [distribution lockfile](../crates/raptor-package/blood/package.lock) records the exact source hashes. Installed applications do not need the package cache.
+
 From the checkout root, run the following commands in PowerShell.
 
 ```powershell
+Push-Location crates/raptor-package/blood
+blood pkg fetch
+Pop-Location
 Push-Location crates/raptor-engine/blood
 blood check
 blood lint
@@ -60,7 +91,7 @@ Pop-Location
 cargo test --locked --release -p raptor-gguf -p raptor-tok --features raptor-gguf/blood,raptor-tok/blood --lib -- --test-threads=1
 cargo test --locked --release -p raptor-engine --features blood --lib -- --test-threads=1
 cargo test --locked --release -p raptor-vk --lib -- --test-threads=1
-cargo test --locked --release -p raptor-server --features raptor-engine/blood --lib -- --test-threads=1
+cargo test --locked --release -p raptor-server -p raptor-federation -p raptor-app -p raptor-package --features raptor-app/blood,raptor-package/blood --lib --bins -- --test-threads=1
 ```
 
 Use a disposable test home and model library as described in the [project guide](../AGENTS.md). The [build helper](../scripts/build_blood.ps1) uses the Cargo output for this invocation to stage the matching `raptor_blood.dll` beside the three programs. Cargo supplies the library search path for tests. A Windows build copied elsewhere needs the matching DLL.
@@ -73,94 +104,53 @@ To create local packages, set `RAPTOR_BLOOD_HOME` to the directory containing th
 python ci/smoke_windows.py
 ```
 
-The [packager](../crates/raptor-package/src/main.rs) checks the DLL digest embedded in each program, rejects mixed builds, and includes the Blood notices. The smoke check examines runtime imports and checks the portable and installed files against the build. The Linux x86-64 GNU build path uses Blood's static library mode and needs separate native verification. Windows ARM64 and cross-compilation use the standard build.
+The [packager](../crates/raptor-package/src/main.rs) checks the DLL digest embedded in each program, rejects mixed builds, and includes the Blood notices. The smoke check examines runtime imports and checks the portable and installed files against the build. The Linux x86-64 GNU build path uses Blood's static library mode and needs separate native verification. Cross-compilation uses the standard build.
 
 ## Interface and checks
 
 The [Cargo build script](../crates/raptor-engine/blood/build.rs) emits a C header in the Cargo output directory. Review its signatures when changing the [bindings](../crates/raptor-engine/src/blood.rs) or [gate state](../crates/raptor-engine/src/blood/gates.rs). Each call borrows disjoint mutable slices or flat C-layout records for its duration. Rust owns the storage and checks the thread-local trap status before using the result. Each request retains its own random stream and lookup tables.
 
-## Use HIP on AMD or CUDA on NVIDIA
+## Desktop and distribution
 
-The optional [llama.cpp executor](../crates/raptor-engine/src/llama.rs) runs in the desktop, CLI and API process. It uses the [native bridge](../crates/raptor-engine/llama/bridge.cpp) to call the C++ speculative API from llama.cpp revision `2a9fb59e7bac6e5c4d24c21bd2919214801cc7c5`. The bridge owns one target context and an optional paired DFlash2 context. It loads local files only. Blood selects the runtime and handles target sampling. The pinned upstream GPU kernels and DFlash2 selector run through ggml.
+[Starter recommendations](../crates/raptor-engine/blood/starter.blood) apply
+memory, context and disk thresholds to the local fit report. Blood picks the
+quick and intermediate alternatives from the eligible catalogue. It also
+checks which backend and version labels the About dialog may display.
 
-For Windows x64, build Blood as above and install the MSVC x64 build tools, CMake, Ninja and the GPU toolkit. Set `$source` to a clean checkout of the pinned revision. Run the appropriate command for the GPU. Set `HIP_PATH` for AMD or make `nvcc` available for NVIDIA. Specify `-GpuTargets` to limit the build to supported GPU architectures, for example `gfx1200` on the tested Radeon.
+The [Blood product build](../scripts/build_blood.ps1) enables the engine, UI and package features together. The desktop reads [window dimensions, theme colors, menu order and timers](../crates/raptor-engine/blood/desktop.blood) once. Each frame the [renderer](../crates/raptor-app/src/desktop/interface.rs) requests the next action after the preceding action returns. This keeps workflow state, shortcuts, switches and dialogs synchronized with clicks. Blood supplies the sidebar vector paths, file dialog defaults, setup task ranking and keyboard action targets. It also selects enabled controls, plans message edits and splits fenced code. [Text layout](../crates/raptor-engine/blood/rich_text.blood) produces runs of styled text in bounded batches for lists, links, inline formatting and code highlighting. Rust still draws the egui widgets and runs device, networking, session and storage services.
 
-```powershell
-./scripts/build_llama.ps1 -Source $source -Vendor hip -GpuTargets gfx1200
-./scripts/build_llama.ps1 -Source $source -Vendor cuda
-```
+The [distribution package](../crates/raptor-package/blood/package_plan.blood) lists the precise input files, executable architectures, permissions, launcher contents, archive names and Linux metadata. The [installer](../crates/raptor-package/blood/installer.blood) constructs and validates the archive footer, compares stable versions and runs a backup and replacement transaction. A failed replacement rolls back completed backups in reverse order. If any restoration fails, the original files remain in the reported backup folder. The [archive writer and reader](../crates/raptor-package/blood/archive.blood) use Blood ZIP, tar and gzip. Setup checks the entry count, order, names, attributes, size limits and decompressed data before replacement. Only an index into the manifest reaches the staging callback. Blood controls quiet mode, consent, shortcut creation and optional launch. The [host](../crates/raptor-package/src/lib.rs) supplies the filesystem calls and native bindings. Blood frames the Debian ar container. Rust also handles HTTPS, release digest verification, dialog display and Windows shell calls.
 
-Use `-ConfigureOnly` to check the toolchain. On Windows, `-ExistingBuild` can point to a matching shared-library build of the same revision, ABI and GPU family with import libraries under `lib` and DLLs under `bin`. The script stages each backend separately in `target/release/backends/llama-hip` or `target/release/backends/llama-cuda`. The loader checks the selected SDK under `HIP_PATH` or `CUDA_PATH`, including `bin/x64` and `bin`. It also supports runtimes installed on PATH. Install the matching vendor runtime, BLAS libraries and MSVC runtime. Use `RAPTOR_PACKAGE_LLAMA=hip`, `cuda` or `hip,cuda` to include the corresponding staged add-ons in a Windows Blood package. The package excludes GPU SDKs, runtime installers and weights.
+[Chat history](../crates/raptor-engine/blood/history.blood) validates IDs and sorts the directory index by the full nanosecond timestamp and ID. Deletion markers remain visible across page boundaries. Blood checks the expected revision and orders temporary writes, replacement and failure cleanup. The [store](../crates/raptor-server/src/routes/chats.rs) holds the lock, serializes JSON and performs each file operation. Existing file formats and profile locations are unchanged.
 
-Use `raptor-cli hw` to identify the GPU. The application still uses Vulkan device enumeration and memory planning. Set `--gpu` when multiple devices are present. The driver and vendor runtime must expose the same GPU. Restart before switching vendors.
+[Network framing](../crates/raptor-engine/blood/transport.blood) decodes partial and buffered chunked responses for the fleet relay. The native runtime provides sockets, timeouts, HTTP serving and TLS. [Concurrent generation](../crates/raptor-engine/blood/slots.blood) drives the sampling, page reservation, early termination and final text operations through a synchronous [callback](../crates/raptor-engine/src/engine/batch_plan.rs). Device dispatch and synchronization remain native.
 
-```powershell
-./target/release/raptor-cli.exe run --backend llama-auto --model $target --dflash-model $draft --dflash-sampling greedy --max-ctx 2048 --max-tokens 96 --prompt "Merge overlapping intervals in Python."
-./target/release/raptor-cli.exe run --backend llama-hip --model $target --plain --prompt "Explain how yeast works."
-./target/release/raptor-server.exe --backend llama-cuda --models-dir $models
-$env:RAPTOR_LLAMA_BACKEND = 'auto'
-./target/release/RaptorLLM.exe
-Remove-Item Env:RAPTOR_LLAMA_BACKEND
-```
+To remove a staged Windows installation, run its matching setup executable with `/uninstall /dir=<absolute-path>`. Use a dedicated installation directory. Keep the setup executable outside it. Removal is limited to managed assets and preserves unrelated files. Test updates, rollback and removal with an isolated profile.
 
-The desktop and API use the configured model catalog. A matching file beside the target takes priority. If there is no local match, a single `dflash-<model>-INT4-*.gguf` companion in a different configured model folder can match the full model name and embedding width. Multiple matches are ambiguous and are skipped. The CLI can use `--dflash-model` to name a draft in another directory. No files are copied and saved settings stay unchanged.
+The [official runtime](OFFICIAL-RUNTIME.md) uses a separate in-process adapter. To verify the [GGML constants](../crates/raptor-gguf/src/ggml_data.rs), run `python scripts/ggml_data.py PATH_TO_GGML_COMMON_H` with the exact [upstream header](https://github.com/ggml-org/llama.cpp/blob/f1abd29bce8675f9c57a8d970e8a520b37f87b2a/ggml/src/ggml-common.h). Use `--write` to regenerate them. The script rejects other digests. Keep the [license](../crates/raptor-gguf/LICENSE-ggml) with the tables. The Blood codebook test and `shader_codebook_abi` check the Vulkan buffer layout.
 
-For short interactive requests with separate model and draft folders, run from the extracted package. Choose the target in the desktop. A 2,048-token context must fit both the prompt and reply. Increase it when needed and check the [longer-context measurements](DECODE-EXPERIMENTS.md#fresh-16k-hip-comparison).
+The Windows GNU build also works with x86-64 MinGW-w64 and the Windows GNU Rust toolchain. Generate notices for the target triple of the packaged executables. For Linux cross-builds from Windows, use the [cross-build instructions](OFFICIAL-RUNTIME.md#ubuntu-and-arch-linux), restore the host Cargo target directory, then run the following from the repository root.
 
 ```powershell
-./RaptorLLM.exe --models-dir (Split-Path -Parent $target) --extra-models-dir (Split-Path -Parent $draft) --max-ctx 2048
+./target/release/raptor-notices.exe target/linux-notices.txt x86_64-unknown-linux-gnu
+./target/release/raptor-package.exe linux target/linux-build/x86_64-unknown-linux-gnu/release target/linux-notices.txt target/linux-packages
 ```
 
-The explicit modes `llama-hip` and `llama-cuda` require the selected runtime. The default `llama-auto` tries the matching runtime for dense targets with a DFlash2 checkpoint and falls back to Vulkan if unavailable. Qwen4 MoE keeps native MTP on Vulkan in auto mode. Use the ordinary backend for multi-slot batching, images, hidden states, prompt persistence, alternative draft models, custom KV formats and Drive packs. The vendor executor uses F16 KV, starts each request at position zero by default and requests all layers on one GPU. The device allocation report covers ggml model, context and compute buffers. Host mappings and driver overhead are separate. Leave headroom for both contexts. DFlash2 requires a compatible 16-token block and greedy proposals. The target can still sample. Set `RAPTOR_LLAMA_VERBOSE=1` for upstream diagnostics.
+The Linux packages contain the regular in-process build. The optional upstream libraries are separately provisioned. An ELF or archive check on Windows does not establish native installation or Vulkan execution on Linux.
 
-### Diagnose low draft acceptance
+Blood 0.0.27 has no Windows static library target. Setup and the package builder carry their own distribution library and require no preinstalled Blood runtime. They load a verified temporary copy by absolute path. A worker thread calls the exports and exits before the host unloads the library. The separate engine DLL belongs beside the desktop, CLI and server. The Rust-only build remains available for other x86-64 toolchains.
 
-For HIP and CUDA, Blood starts with a draft immediately. Two consecutive rounds with at most one accepted proposal each trigger a short comparison using three tokens without the external drafter. Ordinary prompt lookup remains available. The gate then compares elapsed time per emitted token and pauses costly drafts with bounded retries. A new request starts with a fresh comparison. Set `RAPTOR_SELF_DRAFT=always` to reproduce the previous behavior for a control run and remove the override afterwards.
-
-Use `RAPTOR_MEASURE=1` to inspect the DFlash proposal and acceptance counts, setup time, verification time and non-draft steps. With repeat, presence or frequency penalties, the verifier reads the same borrowed target rows and uses a scratch window of token IDs. A full 16-row block with 202,048 scores per row previously copied 24.7 MiB across two host buffers. Sampled and penalized verification still transfers target scores to the host.
-
-### Vendor verification controls
-
-The [source build](../crates/raptor-engine/llama/vendor.cmake) exports the pinned Git revision into the build directory before applying the HIP and CUDA patches. A stock `-ExistingBuild` retains the ordinary sampler and kernels. The executable discovers optional bridge functions at load time. Rebuild and package the backend DLLs together.
-
-| Control | Behavior |
-| --- | --- |
-| `RAPTOR_VERIFY_WIDTHS=1` | Opt into adaptive width probes. Start with 15 proposals plus one anchor. Compare 8 and 16 positions by measured time per emitted token, ignore the initial cost of each shape, and require a 5% advantage to switch. Short verification still computes the entire draft block. `RAPTOR_ADAPTIVE=0` or forced drafting disables the probes. |
-| `RAPTOR_LLAMA_DEVICE_GREEDY=0` | Force the host control. With a patched backend, eligible greedy verification returns one token ID per row. Ties use the first index. Sampling, penalties and constraints retain the ordinary path. |
-| `RAPTOR_HIP_DRAFT_CHUNK_MIB` | Windows HIP only. Group DFlash2 draft weights into allocations of up to 64 MiB by default, keeping larger tensors intact. A late, large allocation can fall back to shared GPU memory even when the loader reports full offload. Use `0` for the unmodified layout or an integer from 32 through 4096 to tune. The target, CUDA and Vulkan keep their original layout. |
-| `RAPTOR_VERIFY_MLP=1` | Opt into fused gate and up projections with SwiGLU when the backend already chooses 8-position MMVQ for matching IQ2_S, IQ3_S, IQ3_XXS or Q4_K weights. The specialization retains the device's reduction order and reuses Q8_1 activations. Wider MMQ and few-row MMQ retain their native kernels. Check numerical agreement before adopting it on a new device. |
-| `RAPTOR_VERIFY_GRAPHS=1` | Give 8/16-position graph captures distinct keys. Reuse still requires valid pointers, stable properties and a graph-enabled runtime. Set `RAPTOR_LLAMA_VERBOSE=1` and `RAPTOR_VERIFY_TRACE=1` to inspect dispatch and replay. |
-| `RAPTOR_LLAMA_PREFIX=1` | Reuse the exact common token prefix of the last live sequence within one executor. Validate target and draft coverage, discard unresolved predictions and evaluate the final prompt token again. A clear, interrupted request, evicted window or mismatch falls back to fresh processing. Disable for uncached measurements. No disk snapshot is written. |
-| `RAPTOR_DFLASH_SHORTLIST=1` | Opt into a 128,000-row draft head view on nonempty ASCII text with a larger vocabulary and a direct token map. Non-ASCII prompts, incompatible heads and out-of-range anchors use full projection. The target always checks the complete vocabulary. Token ordering varies by checkpoint, so measure acceptance as well as draft latency. |
-
-Set controls before loading a model. Check one change at a time. The dense verifier controls leave the Vulkan Qwen4 native MTP path unchanged.
-
-### Check each vendor independently
-
-Run the synthetic acceptance and rejection test with NumPy and the pinned checkout's Python GGUF dependencies. It creates small deterministic fixtures in a temporary directory and needs no trained weights. Run the command matching the local hardware.
+The native backend choices are `vk` (default), `hip` and `cpu`. Native HIP support depends on the architecture and build. The default build is self-contained. An [explicit Windows x64 option](OFFICIAL-RUNTIME.md) loads upstream Vulkan DLLs in process. The old llama-backed CUDA path is retired. Use Vulkan on compatible NVIDIA devices. Unsupported models remain visible in the catalog and cannot trigger a fallback server. The CLI parity test compares native Vulkan and CPU logits.
 
 ```powershell
-$env:PYTHONPATH = "$source/gguf-py"
-$vendor = "hip" # or cuda
-$library = "target/release/backends/llama-$vendor/raptor_llama.dll"
-python scripts/test_llama_backend.py target/release/raptor-cli.exe "llama-$vendor" --large-vocab --require-device-greedy
-python scripts/test_llama_pair.py $library $vendor --server target/release/raptor-server.exe --gpu 0
-python scripts/test_verify_mlp.py $library $vendor
+Push-Location crates/raptor-package/blood
+blood check
+blood lint
+blood test --engine native
+Pop-Location
+cargo test --locked --release -p raptor-package --features blood -- --test-threads=1
+cargo test --locked --release -p raptor-app --features blood --bin RaptorLLM -- --test-threads=1
 ```
-
-On Windows HIP add `--check-hip-placement` to the first test to verify the default limit, a 128 MiB override and the disabled control. This checks dispatch. For residency, compare dedicated and shared GPU memory during decoding and measure draft time per round. Use `RAPTOR_LLAMA_VERBOSE=1` to see the limit in the load log.
-
-Use `--large-vocab` with the synthetic test to cover 202,048 logits per row, the forced-draft control, automatic backoff and partial rejection with repetition penalties. This fixture tests correctness and host costs. It cannot predict trained-model throughput. The paired test's optional `--server` check uses an isolated model catalog and loopback port. Select the matching GPU to check automatic pairing, two warm turns and unload. Omit that option for a bridge-only check.
-
-### Compare plain decoding and DFlash2 on the same GPU backend
-
-For an authorized target and draft pair, use `--isolate-dflash` to lock both arms to the same release executable and vendor runtime. Set `$gpu`, `$driver`, `$history` and `$report` for the test machine. Use `llama-cuda` on NVIDIA. The benchmark records uncached measurements, verifies proposals, and checks output agreement. It uses a fresh process per request. Warm server timings from the PowerShell prototype are separate.
-
-```powershell
-python scripts/gpu_bench.py --cli target/release/raptor-cli.exe --model $target --gpu $gpu --driver $driver --candidate-backend llama-hip --candidate-dflash $draft --isolate-dflash --ctx 16384 --tokens 96 --workloads audit code --idle-timeout 300 --history $history --out $report
-```
-
-For paired runs, select `--candidate-backend llama-hip` or `--candidate-backend llama-cuda` with `--candidate-cli`. Use `--plain` on both arms to compare target execution or `--candidate-dflash` for candidate-only drafting where authorized. The benchmark records the loaded backend and library hashes, and rejects an unexpected runtime. Check the [experiment log](DECODE-EXPERIMENTS.md) for the validation scope.
 
 ### Compare model reading and tokenization
 
@@ -185,10 +175,10 @@ foreach ($arm in 'A','B','B','A') {
 
 ### Compare two packaged Blood builds
 
-Use matching backend DLLs, the same validated target and companion, and a new report location for each comparison. Both arms must attach the draft and verify proposals. The script records the two Blood DLL hashes alongside the executable and vendor library hashes. Use ordinary Vulkan with native MTP for Qwen. Run the two commands in separate isolated model libraries.
+Use separate isolated model directories and a fresh report path per model. The script records Blood DLL and executable hashes. Require native MTP for Qwen.
 
 ```powershell
-python scripts/gpu_bench.py --cli $baseline --candidate-cli $candidate --model $target --candidate-backend llama-hip --paired-dflash --candidate-dflash $draft --gpu $gpu --driver $driver --ctx 16384 --tokens 96 --workloads audit code --measure --require-double --idle-timeout 600 --history $history --out $museReport
+python scripts/gpu_bench.py --cli $baseline --candidate-cli $candidate --model $target --gpu $gpu --driver $driver --ctx 16384 --tokens 96 --workloads audit code --measure --require-double --idle-timeout 600 --history $history --out $museReport
 python scripts/gpu_bench.py --cli $baseline --candidate-cli $candidate --model $qwenFirst --require-mtp --gpu $gpu --driver $driver --ctx 16384 --tokens 96 --workloads audit code --measure --require-double --idle-timeout 600 --history $history --out $qwenReport
 ```
 
@@ -209,3 +199,12 @@ BloodInference uses greedy proposals with a sampled target. In this mode the tar
 The [Windows validator](../scripts/validate_windows.py) accepts `--models Muse --muse-dir $targetFolder --muse-dflash $draft`. It checks the staged draft hash before loading the model, tests the native window and checks that the API advertises one chat model. Supply the usual `--folder`, `--gpu` and fresh `--out` directory. When another worktree or comparison is using the GPU, pass `--reservation-timeout 1800` to wait up to 30 minutes before creating the report directory. When running both models, only the Muse library gets the draft.
 
 For a paired test, add `--candidate-dflash $draft` to the [GPU benchmark](../scripts/gpu_bench.py) with a candidate CLI that supports `--dflash-model`. This disables sibling discovery for A, measures proposals on B and records the draft filename, size and hash. Omit it and use `--require-mtp` on Qwen. For a placement control on a single CLI run, `RAPTOR_DFLASH_GTT=1` forces the GPU to read the draft matrices from host RAM. See the [experiment log](DECODE-EXPERIMENTS.md) for the Vulkan results and the separate BloodInference llama.cpp HIP reference.
+
+### Muse verification controls
+
+Vulkan DFlash2 supports two optional per-process settings. The default keeps the checkpoint's normal block and has no confidence cutoff. These overrides apply only to dense Vulkan sessions with a DFlash2 selector. Keep the target and draft in an isolated library for these tests.
+
+- `RAPTOR_DFLASH_MAX_PROPOSALS` bounds the number of masked positions the draft generates per round. The anchor occupies one additional row. The checkpoint block size and remaining token budget still apply. A limit of 3 uses up to four verification rows.
+- `RAPTOR_DFLASH_MIN_LIKELY` stops a proposed sequence before its cumulative probability falls below a value in (0, 1]. It always permits the first proposal. The selector uses its own top-k probabilities. The target still verifies every proposed token. Omit this setting to remove the cutoff.
+
+For paired measurements add `--dflash-max-proposals 3` or `--dflash-max-proposals 7 --dflash-min-likely 0.1` alongside `--candidate-dflash $draft`. The harness applies these settings to B only. It checks the reported limit, the cutoff and the total verified proposals against the round count. For four-row target verification on supported Radeon devices, combine `--dflash-max-proposals 3` with `--trial vk-verify`. Set `RAPTOR_VK_VERIFY=1` in the individual application process to use these kernels outside the benchmark. With `--paired-dflash`, A also loads the same checkpoint with its usual width. Keep the plain control in a separate comparison. Check output digests and measure prompt processing separately from generation. See [results](DECODE-EXPERIMENTS.md#muse-generation-on-vulkan).

@@ -1,0 +1,71 @@
+namespace raptor
+
+// Host reads raw counters. Dedicated memory and the system aperture have
+// independent usage counters, each of which may lag behind its own limit.
+@repr(C) @derive(Copy)
+pub struct MemoryView {
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
+    pub unified: bool,
+}
+
+@export("raptor_gpu_memory")
+pub fn gpu_memory(local: u64, allocated: u64, aperture: u64, shared: u64, host: u64, mode: u8, mut view: MemoryView) {
+    let uma = local > 0 && (mode == 1 || (mode == 0 && local <= 2147483648 && aperture > local))
+    let mapped = if uma { aperture } else { 0 }
+    let borrowed = if uma { shared } else { 0 }
+    let remaining = local.saturating_sub(allocated).saturating_add(mapped.saturating_sub(borrowed))
+    view = MemoryView {
+        unified: uma,
+        total: local.saturating_add(mapped),
+        used: allocated.saturating_add(borrowed),
+        free: if uma && host != 0 { std.num.min(host,remaining) } else { remaining },
+    }
+}
+
+// Linux reports kB here. Reclaimable driver buffers contribute only when
+// the OS reports a non-zero base estimate and room below physical capacity.
+@export("raptor_host_memory")
+pub fn host_memory(raw: [u8], mut available: u64) -> u64 {
+    let data = std.text.from_utf8_slice(raw) ?? ""
+    let total: u64 = 0
+    let spare: u64 = 0
+    available = 0
+    for line in data.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() < 2 { continue }
+        let kb = std.num.parse_u64(fields[1]) catch {
+            std.Malformed { .. } => continue,
+            std.Overflow { .. } => continue,
+        }
+        let bytes = kb.saturating_mul(1024)
+        match fields[0] {
+            "MemTotal:" => { total = bytes },
+            "MemAvailable:" => { available = bytes },
+            "GPUReclaim:" => { spare = bytes },
+            _ => {},
+        }
+    }
+    if available > 0 { available += std.num.min(spare,total.saturating_sub(available)) }
+    total
+}
+
+test "host memory excludes unconfirmed reclaim and saturates at physical capacity" {
+    let a: u64 = 0
+    assert host_memory(std.bytes.of_str("MemTotal: 8 kB\nGPUReclaim: 5 kB"),mut a) == 8192 && a == 0
+    let data = std.bytes.of_str("MemTotal: 8 kB\nMemAvailable: 4 kB\nMemAvailable: ?\nGPUReclaim: 7 kB")
+    assert host_memory(data,mut a) == 8192 && a == 8192
+}
+
+test "GPU free space is clamped per pool and by available host memory" {
+    let v = MemoryView { total: 0, used: 0, free: 0, unified: false }
+    gpu_memory(10,12,55,5,20,0,mut v)
+    assert v.unified && v.total == 65 && v.used == 17 && v.free == 20
+    gpu_memory(10,12,55,5,0,0,mut v)
+    assert v.free == 50
+    gpu_memory(10,1,55,5,2,2,mut v)
+    assert !v.unified && v.total == 10 && v.free == 9
+    gpu_memory(0,0,100,0,0,1,mut v)
+    assert !v.unified && v.free == 0
+}

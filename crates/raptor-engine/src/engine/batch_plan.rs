@@ -198,3 +198,128 @@ mod tests {
         }
     }
 }
+
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct Action {
+    pub index: usize,
+    pub needed: usize,
+    pub op: u32,
+    pub ready: bool,
+}
+
+pub(super) const DRAIN: u32 = 0;
+pub(super) const INVALID: u32 = 1;
+pub(super) const SAMPLE: u32 = 2;
+pub(super) const RESERVE: u32 = 3;
+pub(super) const EXHAUSTED: u32 = 4;
+pub(super) const SHORTEN: u32 = 5;
+
+pub(super) fn execute(
+    rows: &[SlotPlan],
+    live: usize,
+    mut act: impl FnMut(&mut Action) -> Result<bool, super::EngineError>,
+) -> Result<(), super::EngineError> {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_execute_slots(
+                fp: unsafe extern "C" fn(*mut (), &mut Action) -> bool,
+                ctx: *mut (),
+                rows: *const SlotPlan,
+                len: usize,
+                live: usize,
+            ) -> bool;
+        }
+        super::round::execute(&mut act, |fp, ctx| unsafe {
+            raptor_execute_slots(fp, ctx, rows.as_ptr(), rows.len(), live)
+        })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        for (index, row) in rows.iter().enumerate() {
+            if row.done {
+                continue;
+            }
+            let mut call = |op| {
+                let mut action = Action {
+                    index,
+                    needed: row.needed,
+                    op,
+                    ready: false,
+                };
+                act(&mut action)?;
+                Ok::<_, super::EngineError>(action.ready)
+            };
+            if row.invalid {
+                call(INVALID)?;
+                break;
+            }
+            if !row.sample {
+                call(DRAIN)?;
+                continue;
+            }
+            if !call(SAMPLE)? {
+                continue;
+            }
+            if !row.forward {
+                call(DRAIN)?;
+            } else if !call(RESERVE)? {
+                call(if live < 2 { EXHAUSTED } else { SHORTEN })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batch_dispatch_keeps_emission_order_and_handles_pressure() {
+    let active = SlotPlan {
+        sample: true,
+        forward: true,
+        needed: 7,
+        ..Default::default()
+    };
+    let rows = [
+        SlotPlan { done: true, ..active },
+        active,
+        active,
+        SlotPlan { sample: false, ..active },
+        SlotPlan { invalid: true, ..active },
+    ];
+    let mut trace = Vec::new();
+    let last = SlotPlan { forward: false, ..active };
+    execute(&[last], 1, |a| {
+        trace.push((a.index, a.op));
+        a.ready = true;
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(trace, [(0, SAMPLE), (0, DRAIN)]);
+    trace.clear();
+    execute(&rows, 4, |a| {
+        trace.push((a.index, a.op));
+        if a.op == INVALID {
+            return Err(super::EngineError::KvExhausted);
+        }
+        a.ready = a.index == 2 && a.op == SAMPLE;
+        Ok(true)
+    })
+    .unwrap_err();
+    assert_eq!(
+        trace,
+        [(1, SAMPLE), (2, SAMPLE), (2, RESERVE), (2, SHORTEN), (3, DRAIN), (4, INVALID)]
+    );
+    trace.clear();
+    execute(&[active], 1, |a| {
+        trace.push((a.index, a.op));
+        a.ready = a.op == SAMPLE;
+        if a.op == EXHAUSTED {
+            return Err(super::EngineError::KvExhausted);
+        }
+        Ok(true)
+    })
+    .unwrap_err();
+    assert_eq!(trace, [(0, SAMPLE), (0, RESERVE), (0, EXHAUSTED)]);
+}

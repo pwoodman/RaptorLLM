@@ -124,7 +124,7 @@ impl Sampler {
         (output[0], accepted)
     }
 
-    #[cfg(feature = "vulkan")]
+    #[cfg(all(test, feature = "vulkan"))]
     pub(crate) fn verify_rows(&mut self, logits: &mut [f32], width: usize, draft: &[u32]) -> Vec<u32> {
         self.draft_buf.clear();
         let mut out = vec![0; draft.len() + 1];

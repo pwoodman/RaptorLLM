@@ -1,7 +1,7 @@
 //! Shared server state: model catalog, residency (VRAM governor), loaded engines and bridges.
 use crate::*;
 use raptor_engine::{EngineOptions, NativeEngine};
-use raptor_federation::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
+use raptor_federation::{hip_probe, HipProbe, MergenBridge};
 use raptor_gguf::catalog::{is_speech_arch, scan_with_issues, CatalogEntry, ScanIssue};
 use raptor_gguf::preset::Presets;
 use raptor_sysfs::{
@@ -241,7 +241,6 @@ fn server_catalog(dirs: &[std::path::PathBuf], base: Option<&std::path::PathBuf>
 }
 
 pub struct AppState {
-    pub profile_warnings: Vec<String>,
     pub(crate) drive_lock: Mutex<()>,
     pub(crate) sharing: Mutex<Option<crate::sharing::Session>>,
     pub(crate) traces: Arc<crate::telemetry::History>,
@@ -257,9 +256,7 @@ pub struct AppState {
     pub gpu: Option<GpuDevice>,
     pub vk_devices: Vec<raptor_engine::GpuDeviceInfo>,
     pub hip: HipProbe,
-    pub strata: StrataBridge,
     pub mergen: MergenBridge,
-    pub llama_bridge: ManagedLlamaBridge,
     pub(crate) governor: Mutex<VramGovernor>,
     pub(crate) load_lock: Mutex<()>,
     // Loads and sleeps are serialized by load_lock. A weak handle clears on every exit
@@ -289,8 +286,6 @@ pub struct AppState {
     pub(crate) templates: std::sync::RwLock<HashMap<String, ModelTemplate>>,
     pub(crate) active_max_ctx: AtomicU64,
     pub(crate) batcher: Arc<batch::BatchCoordinator>,
-    pub(crate) bridges: Mutex<HashMap<String, LlamaBridgeHandle>>,
-    pub(crate) next_bridge_port: AtomicU64,
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
     pub prompt_tokens_total: AtomicU64,
@@ -386,7 +381,7 @@ pub(crate) fn engine_kind_for(e: &CatalogEntry) -> &'static str {
     if raptor_engine::is_native_arch(&e.arch) || is_speech_arch(&e.arch) {
         "native-vulkan"
     } else {
-        "bridge-llama"
+        "unsupported"
     }
 }
 
@@ -669,29 +664,18 @@ impl AppState {
         Ok(found.into_iter().flatten().collect())
     }
 
-    /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
-    /// alive by background tasks, so the handles' `Drop` would never run).
     pub async fn shutdown(&self) {
         self.stop_sharing().await;
-        let handles: Vec<_> = self.bridges.lock().await.drain().map(|(_, h)| h).collect();
         let traces = self.traces.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if let Err(err) = traces.flush() {
                 tracing::warn!(%err, "could not flush inference history on shutdown");
-            }
-            for mut h in handles {
-                h.stop();
             }
         })
         .await;
     }
 
     pub fn new(mut cfg: ServerConfig) -> Arc<Self> {
-        let profile_warnings = cfg
-            .models_dirs
-            .first()
-            .map(|root| crate::legacy::migrate_profile(root))
-            .unwrap_or_default();
         let folders = crate::folders::Folders::read(&cfg.models_dirs);
         let dirs = folders.dirs(&cfg.models_dirs);
         for root in &dirs {
@@ -722,7 +706,6 @@ impl AppState {
             sleep_idle_seconds: cfg.sleep_idle_seconds,
         });
         let st = Arc::new(Self {
-            profile_warnings,
             drive_lock: Mutex::new(()),
             sharing: Mutex::new(None),
             contexts: std::sync::RwLock::new(crate::contexts::Contexts::read(cfg.models_dirs.first())),
@@ -736,9 +719,7 @@ impl AppState {
             gpu: gpu.clone(),
             vk_devices,
             hip: hip_probe(),
-            strata: StrataBridge::probe(),
             mergen: MergenBridge::default(),
-            llama_bridge: ManagedLlamaBridge::default(),
             governor: Mutex::new(gov),
             load_lock: Mutex::new(()),
             model_progress: Default::default(),
@@ -754,8 +735,6 @@ impl AppState {
             templates: std::sync::RwLock::new(HashMap::new()),
             active_max_ctx: AtomicU64::new(0),
             batcher: Arc::new(batch::BatchCoordinator::new()),
-            bridges: Mutex::new(HashMap::new()),
-            next_bridge_port: AtomicU64::new(39100),
             tokens_generated_total: AtomicU64::new(0),
             kv_radix_hits_total: AtomicU64::new(0),
             prompt_tokens_total: AtomicU64::new(0),
@@ -931,10 +910,6 @@ impl AppState {
             // repeated model swaps do not retain multi-GB fragmented RSS.
             trim_glibc_heap().await;
         }
-        let handle = self.bridges.lock().await.remove(id);
-        if let Some(mut h) = handle {
-            let _ = tokio::task::spawn_blocking(move || h.stop()).await;
-        }
         let mut g = self.governor.lock().await;
         g.set_state(id, 0, ModelResidencyState::WarmSleep, Instant::now());
     }
@@ -974,8 +949,6 @@ impl AppState {
         if let Some((id, _)) = self.asr.lock().await.as_ref() {
             ids.push(id.clone());
         }
-        let bridges = self.bridges.lock().await;
-        ids.retain(|id| !bridges.contains_key(id));
         ids
     }
 
@@ -1336,58 +1309,6 @@ impl AppState {
         (fam, multi)
     }
 
-    pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
-        {
-            let br = self.bridges.lock().await;
-            if let Some(h) = br.get(&entry.id) {
-                self.governor.lock().await.touch(&entry.id, Instant::now());
-                return Ok(h.base_addr());
-            }
-        }
-        let _load_guard = self.load_lock.lock().await;
-        self.ensure_bridge_locked(entry).await
-    }
-
-    async fn ensure_bridge_locked(&self, entry: &CatalogEntry) -> Result<String, String> {
-        {
-            let br = self.bridges.lock().await;
-            if let Some(h) = br.get(&entry.id) {
-                self.governor.lock().await.touch(&entry.id, Instant::now());
-                return Ok(h.base_addr());
-            }
-        }
-        let cpu_only = self.cpu_only_models().await;
-        let est = entry.size_bytes + 512 * 1024 * 1024;
-        let evict = {
-            let mut g = self.governor.lock().await;
-            self.refresh_uma_budget(&mut g);
-            planned_evictions(&g, &entry.id, est, self.capacity_unknown(), false, &cpu_only)?
-        };
-        for old in evict {
-            self.sleep_model_locked(&old).await;
-        }
-        let _progress = self.begin_progress(&entry.id, "loading");
-        let catalog = self.catalog();
-        let mmproj = entry.path.parent().and_then(|dir| {
-            catalog
-                .iter()
-                .find(|c| c.is_mmproj && c.arch == "clip" && c.path.parent() == Some(dir))
-                .map(|c| c.path.as_path())
-        });
-        let port = self.next_bridge_port.fetch_add(1, Ordering::Relaxed) as u16;
-        let handle = self
-            .llama_bridge
-            .spawn_model(&entry.id, &entry.path, mmproj, &self.presets, port)
-            .await?;
-        let addr = handle.base_addr();
-        self.bridges.lock().await.insert(entry.id.clone(), handle);
-        self.governor
-            .lock()
-            .await
-            .set_state(&entry.id, est, ModelResidencyState::ActiveGpu, Instant::now());
-        Ok(addr)
-    }
-
     pub(crate) fn companions<'a>(&self, model: &CatalogEntry, catalog: &'a [CatalogEntry]) -> Vec<&'a CatalogEntry> {
         if model.is_mmproj || model.is_speech() {
             return Vec::new();
@@ -1497,12 +1418,7 @@ impl AppState {
             }
         };
         let sleep_idle_seconds = self.governor.lock().await.cfg.sleep_idle_seconds;
-        let serving = active.as_ref().map(|a| a.id.as_str()).or_else(|| {
-            models
-                .iter()
-                .find(|m| m.engine == "bridge-llama" && m.residency == ModelResidencyState::ActiveGpu)
-                .map(|m| m.id.as_str())
-        });
+        let serving = active.as_ref().map(|a| a.id.as_str());
         StatusSnapshot {
             engine_version: raptor_engine::release_version(),
             drive_version: raptor_engine::release_version(),

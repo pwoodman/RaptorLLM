@@ -2,6 +2,9 @@
 pub mod grammar;
 pub mod schema;
 pub mod template;
+#[cfg(test)]
+#[path = "../../../ci/model_fixtures.rs"]
+mod test_fixtures;
 pub mod tokenizer;
 
 pub use grammar::{JsonGrammar, ThinkingGovernor};
@@ -62,8 +65,8 @@ mod tests {
         }
     }
 
-    fn home_model(rel: &str) -> Option<std::path::PathBuf> {
-        let home = std::env::var("HOME").ok()?;
+    fn fixture_model(rel: &str) -> Option<std::path::PathBuf> {
+        let home = crate::test_fixtures::root()?;
         let p = std::path::PathBuf::from(home).join(rel);
         p.exists().then_some(p)
     }
@@ -77,9 +80,7 @@ mod tests {
 
     #[test]
     fn tinyllama_real_gguf_tokenizer() {
-        let Some(p) = home_model("models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf")
-            .or_else(|| home_model("Projeler/mergen/models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf"))
-        else {
+        let Some(p) = fixture_model("models/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf") else {
             return;
         };
         let gf = raptor_gguf::GgufFile::open(&p).unwrap();
@@ -123,7 +124,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn json_mask_bench() {
-        let Some(p) = home_model("models/Qwen3.5-4B-Q4_K_M.gguf") else {
+        let Some(p) = fixture_model("models/Qwen3.5-4B-Q4_K_M.gguf") else {
             return;
         };
         let gf = raptor_gguf::GgufFile::open(&p).unwrap();
@@ -151,7 +152,7 @@ mod tests {
     #[test]
     #[ignore = "benchmark"]
     fn encode_bench() {
-        let Some(p) = home_model("models/Qwen3.5-4B-Q4_K_M.gguf") else {
+        let Some(p) = fixture_model("models/Qwen3.5-4B-Q4_K_M.gguf") else {
             return;
         };
         let gf = raptor_gguf::GgufFile::open(&p).unwrap();
@@ -176,7 +177,7 @@ mod tests {
 
     #[test]
     fn qwen35_real_gguf_tokenizer() {
-        let Some(p) = home_model("models/Qwen3.5-4B-Q4_K_M.gguf") else {
+        let Some(p) = fixture_model("models/Qwen3.5-4B-Q4_K_M.gguf") else {
             return;
         };
         let gf = raptor_gguf::GgufFile::open(&p).unwrap();
@@ -262,7 +263,7 @@ mod tests {
     fn bpe_and_spm_scale_linearly_on_large_inputs() {
         let big_chunk = "The quick brown fox jumps over the lazy dog 1234567890! ";
         let big_text = big_chunk.repeat(600); // ~33 KB
-        let p_qwen = home_model("models/Qwen3.5-4B-Q4_K_M.gguf");
+        let p_qwen = fixture_model("models/Qwen3.5-4B-Q4_K_M.gguf");
         if let Some(ref p) = p_qwen {
             let gf = raptor_gguf::GgufFile::open(p).unwrap();
             let tok = Tokenizer::from_gguf(&gf).unwrap();
@@ -303,7 +304,7 @@ mod literal_fence_tests {
     /// special tokens. Runs on every local model's real tokenizer and chat template.
     #[test]
     fn fenced_content_tokenizes_like_before_and_blocks_injection() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let models = [
             "Qwen3.5-4B-Q4_K_M",
             "minicpm5-2b-abliterated-Q4_K_M",
@@ -439,7 +440,7 @@ mod real_template_tests {
     /// checks the rendered prompt keeps the conversation in order.
     #[test]
     fn real_templates_resolve_and_render() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let Ok(rd) = std::fs::read_dir(format!("{home}/models")) else {
             return;
         };

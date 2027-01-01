@@ -1,9 +1,10 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u8)]
 pub enum LoadChoice {
-    Replace,
-    Together,
+    Replace = 1,
+    Together = 2,
 }
 
 #[derive(Debug)]
@@ -21,9 +22,88 @@ impl LoadConflict {
 
 // The live reading already excludes resident allocations. The second limit
 // reserves the residents' full contexts even when their caches grow lazily.
+#[cfg(not(feature = "blood"))]
 fn share_budget(total: u64, free: u64, used: u64) -> u64 {
     free.saturating_sub(512 << 20)
         .min(total.saturating_sub(900 << 20).saturating_sub(used))
+}
+
+#[cfg(feature = "blood")]
+fn share_budget(total: u64, free: u64, used: u64) -> u64 {
+    unsafe extern "C" {
+        fn raptor_share_budget(total: u64, free: u64, used: u64) -> u64;
+    }
+    raptor_blood::checked(unsafe { raptor_share_budget(total, free, used) })
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Select,
+    Load,
+    Reuse,
+    Replace,
+    Measure,
+    Share,
+    Confirm,
+}
+
+struct SwitchRequest {
+    select_only: bool,
+    occupied: bool,
+    present: bool,
+    current: bool,
+    choice: Option<LoadChoice>,
+    confirmed_set: bool,
+}
+
+impl SwitchRequest {
+    #[cfg(feature = "blood")]
+    fn next(&self, fit: Option<bool>) -> Action {
+        #[repr(C)]
+        struct SwitchFacts {
+            select_only: bool,
+            occupied: bool,
+            present: bool,
+            current: bool,
+            confirmed_set: bool,
+        }
+        unsafe extern "C" {
+            fn raptor_model_switch(facts: *const SwitchFacts, choice: u8, fit: u8) -> u8;
+        }
+        let facts = SwitchFacts {
+            select_only: self.select_only,
+            occupied: self.occupied,
+            present: self.present,
+            current: self.current,
+            confirmed_set: self.confirmed_set,
+        };
+        let op = raptor_blood::checked(unsafe {
+            raptor_model_switch(&facts, self.choice.map_or(0, |c| c as u8), fit.map_or(0, |fits| 1 + u8::from(fits)))
+        });
+        match op {
+            0 => Action::Select,
+            1 => Action::Load,
+            2 => Action::Reuse,
+            3 => Action::Replace,
+            4 => Action::Measure,
+            5 => Action::Share,
+            6 => Action::Confirm,
+            _ => panic!("Invalid model switch operation {op}"),
+        }
+    }
+
+    #[cfg(not(feature = "blood"))]
+    fn next(&self, fit: Option<bool>) -> Action {
+        match (self.occupied, self.choice, fit) {
+            (false, _, _) if self.select_only => Action::Select,
+            (false, _, _) => Action::Load,
+            _ if self.present && self.current => Action::Reuse,
+            (_, Some(LoadChoice::Replace), _) if self.confirmed_set => Action::Replace,
+            (_, _, None) => Action::Measure,
+            (_, Some(LoadChoice::Together), Some(true)) if !self.present && self.confirmed_set => Action::Share,
+            _ => Action::Confirm,
+        }
+    }
 }
 
 #[test]
@@ -82,57 +162,65 @@ impl AppState {
             .cloned()
             .filter(|e| self.current_entry(e))
             .ok_or("Model changed. Rescan the library and retry.")?;
+        if self.engine_kind(&entry) == "unsupported" {
+            return Err(format!("Unsupported model architecture: {}", entry.arch));
+        }
         let residents = self.residents().await;
-        if residents.contains(&entry.id) {
-            let active_matches = self.active_meta.read().unwrap().as_ref().is_some_and(|m| m.0 == entry.id)
+        let present = residents.contains(&entry.id);
+        let request = SwitchRequest {
+            select_only,
+            occupied: !residents.is_empty(),
+            present,
+            current: present
                 && !entry.revision.is_empty()
-                && self.active_revision.read().unwrap().0 == entry.revision;
-            let parked_matches = self
-                .parked
-                .lock()
-                .unwrap()
-                .get(&entry.id)
-                .is_some_and(|resident| !entry.revision.is_empty() && resident.engine.model_revision() == entry.revision);
-            if active_matches || parked_matches {
+                && ((self.active_meta.read().unwrap().as_ref().is_some_and(|m| m.0 == entry.id)
+                    && self.active_revision.read().unwrap().0 == entry.revision)
+                    || self
+                        .parked
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .is_some_and(|m| m.engine.model_revision() == entry.revision)),
+            choice: decision.as_ref().map(|d| d.0),
+            confirmed_set: decision.as_ref().is_some_and(|d| d.1 == residents),
+        };
+        let together = match request.next(None) {
+            Action::Select => return Ok(None),
+            Action::Load => false,
+            Action::Reuse => {
                 self.governor.lock().await.touch(id, Instant::now());
                 return Ok(None);
             }
-        }
-        if residents.is_empty() && select_only {
-            return Ok(None);
-        }
-        let mut together = false;
-        if !residents.is_empty() {
-            let choice = decision.filter(|(_, expected)| expected == &residents).map(|(choice, _)| choice);
-            if choice == Some(LoadChoice::Replace) {
+            Action::Replace => {
                 if self.native.try_lock().is_err() {
                     return Err("A model is busy. Wait for the current request to finish before switching.".into());
                 }
                 for old in &residents {
                     self.sleep_model_locked(old).await;
                 }
-            } else {
+                false
+            }
+            Action::Measure => {
                 let state = self.clone();
                 let target = entry.clone();
                 let cpu_only = self.cpu_only_models().await;
                 let mut conflict = tokio::task::spawn_blocking(move || state.conflict(&target, residents, &cpu_only))
                     .await
                     .map_err(|e| e.to_string())?;
-                if conflict.residents.contains(&entry.id) {
+                if present {
                     conflict.required = None;
                 }
-                if choice != Some(LoadChoice::Together) || !conflict.can_share() {
+                if request.next(Some(conflict.can_share())) != Action::Share {
                     return Ok(Some(conflict));
                 }
-                together = true;
+                true
             }
-        }
+            _ => return Err("Missing model admission measurement.".into()),
+        };
         if is_speech_arch(&entry.arch) {
             self.ensure_asr_locked(&entry, None).await?;
-        } else if self.engine_kind(&entry) == "native-vulkan" {
-            self.ensure_native_locked(&entry, together).await?;
         } else {
-            self.ensure_bridge_locked(&entry).await?;
+            self.ensure_native_locked(&entry, together).await?;
         }
         Ok(None)
     }
@@ -198,6 +286,30 @@ fn component_bytes(bytes: u64, draft: Option<&std::path::Path>, companions: &[&C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_dialog_never_authorizes_eviction_or_sharing() {
+        let mut request = SwitchRequest {
+            select_only: false,
+            occupied: true,
+            present: false,
+            current: false,
+            choice: Some(LoadChoice::Replace),
+            confirmed_set: false,
+        };
+        assert_eq!(request.next(None), Action::Measure);
+        assert_eq!(request.next(Some(true)), Action::Confirm);
+        request.confirmed_set = true;
+        assert_eq!(request.next(None), Action::Replace);
+        request.choice = Some(LoadChoice::Together);
+        assert_eq!(request.next(None), Action::Measure);
+        assert_eq!(request.next(Some(true)), Action::Share);
+        assert_eq!(request.next(Some(false)), Action::Confirm);
+        request.present = true;
+        assert_eq!(request.next(Some(true)), Action::Confirm);
+        request.current = true;
+        assert_eq!(request.next(None), Action::Reuse);
+    }
 
     #[tokio::test]
     async fn resident_revision_requires_a_fresh_choice_and_refuses_busy_replacement() {

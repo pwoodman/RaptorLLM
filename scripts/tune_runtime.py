@@ -174,7 +174,7 @@ def main():
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.upper().startswith(("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX))
+        if not k.upper().startswith("RAPTOR_")
     }
     key = identity(args.cli, args.model, args.gpu, args.driver, args.ctx, env)
     filename = args.directory / "profile.json"

@@ -4,6 +4,7 @@ mod about;
 mod chat;
 mod client;
 mod drafts;
+mod interface;
 mod library;
 mod markdown;
 mod onboarding;
@@ -49,7 +50,6 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    raptor_server::legacy::migrate_env();
     #[cfg(windows)]
     if std::env::var_os("HOME").is_none() {
         if let Some(home) = std::env::var_os("USERPROFILE") {
@@ -57,9 +57,6 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let args = Args::parse();
-    if std::env::var_os("RAPTOR_LLAMA_BACKEND").is_none() {
-        std::env::set_var("RAPTOR_LLAMA_BACKEND", "auto");
-    }
     if let Some(gpu) = &args.gpu {
         std::env::set_var("RAPTOR_GPU", gpu);
     }
@@ -82,10 +79,11 @@ fn main() -> anyhow::Result<()> {
     let state = AppState::new(cfg);
     state.spawn_watchdog();
     let client = Client(build_router(state.clone()));
+    let [w, h, min_w, min_h, ..] = interface::layout().window;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180., 780.])
-            .with_min_inner_size([800., 570.])
+            .with_inner_size([w as f32, h as f32])
+            .with_min_inner_size([min_w as f32, min_h as f32])
             .with_app_id("raptorllm")
             .with_icon(ui::icon()),
         ..Default::default()
@@ -140,6 +138,7 @@ fn size(v: &Value) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(u32)]
 enum Page {
     Chat,
     Library,
@@ -427,7 +426,7 @@ impl Desktop {
                 format!("Preferences unavailable: {error:#}"),
             ),
         };
-        let welcome_open = !preferences.credits_seen;
+        let welcome_open = !preferences.welcome_seen;
         let preferences_snapshot = serde_json::to_string(&preferences).unwrap_or_default();
         let sidebar = preferences.sidebar;
         let page = match preferences.page.as_str() {

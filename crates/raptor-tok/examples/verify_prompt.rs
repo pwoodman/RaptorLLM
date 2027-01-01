@@ -1,4 +1,4 @@
-//! Reference prompt renderer for scripts/diagnose_llama_rows.py.
+//! Inspect the rendered prompt for a local GGUF model.
 use raptor_gguf::GgufFile;
 use raptor_tok::{
     template::{render_resolved_effort, resolve_template},

@@ -25,6 +25,49 @@ fn fill_overlap_enabled() -> bool {
     *V.get_or_init(|| defer_barriers() && std::env::var("RAPTOR_QWEN4_FILL_OVERLAP").is_ok_and(|v| v == "1"))
 }
 
+fn down_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RAPTOR_QWEN4_DOWN_BATCH").is_ok_and(|v| v == "1"))
+}
+
+/// Return the number of dispatches and slots per dispatch. The down projection
+/// has one contiguous activation row per routed ID, unlike gate/up which share
+/// an activation across the experts of each token.
+fn down_dispatches(enabled: bool, rows: u32, used: u32, strides: (u32, u32), matrix: (u32, u32)) -> (u32, u32) {
+    let per_token = (rows, used);
+    if !enabled || !(2..=4).contains(&rows) || used == 0 || strides != matrix || matrix.0 == 0 || matrix.1 == 0 {
+        return per_token;
+    }
+    let Some(slots) = rows.checked_mul(used) else {
+        return per_token;
+    };
+    // Keep qmv_id_batch on the same arithmetic path. Its integer-dot variant
+    // accepts up to 32 slots and the recorder has 64 MiB of Q8 scratch.
+    if slots > 32 || slots.checked_mul(matrix.1).is_none() || u64::from(slots) * u64::from(matrix.0) * 3 > 2 * 64 * 1024 * 1024 {
+        return per_token;
+    }
+    (1, slots)
+}
+
+#[test]
+fn routed_down_batch_requires_contiguous_short_rows() {
+    let shape = (512, 2048);
+    for rows in 2..=4 {
+        assert_eq!(down_dispatches(false, rows, 8, shape, shape), (rows, 8));
+        assert_eq!(down_dispatches(true, rows, 8, shape, shape), (1, rows * 8));
+    }
+    assert_eq!(down_dispatches(true, 2, 16, shape, shape), (1, 32));
+    for (rows, used) in [(0, 8), (1, 8), (5, 4), (3, 11), (4, 0), (4, u32::MAX)] {
+        assert_eq!(down_dispatches(true, rows, used, shape, shape), (rows, used));
+    }
+    for strides in [(511, 2048), (512, 2047)] {
+        assert_eq!(down_dispatches(true, 2, 8, strides, shape), (2, 8));
+    }
+    for invalid in [(0, 2048), (512, 0), (1 << 22, 2048), (512, u32::MAX)] {
+        assert_eq!(down_dispatches(true, 2, 8, invalid, invalid), (2, 8));
+    }
+}
+
 /// Single-row GPU layers already interleave the shared expert and router. Extend this to
 /// short batches only when every routed ID fits in one cache lookup. The recorder retains
 /// at most four independently quantized input rows across the two cache fills.
@@ -510,6 +553,9 @@ pub struct Qwen4VkExec {
     /// Second staging set (`stage_overlap`): prefill copies the next host layer's experts into one set while the
     /// current layer's matmuls read the other.
     stage2: Option<[Buffer; 3]>,
+    /// Only completed asynchronous copies can supply subsequent short steps.
+    keep_staged: bool,
+    staged_layers: [Option<usize>; 2],
     /// Host-resident experts are read in place by the prefill matmuls, with no staging copy (`direct_host_experts`).
     direct_host: bool,
     /// Plain single-token decode on discrete RDNA 4 with automatic placement.
@@ -1789,6 +1835,8 @@ impl Qwen4VkExec {
             b,
             stage,
             stage2,
+            keep_staged: std::env::var("RAPTOR_QWEN4_KEEP_STAGED").is_ok_and(|v| v == "1"),
+            staged_layers: [None; 2],
             direct_host,
             plain_rdna4,
             max_ctx,
@@ -2577,6 +2625,7 @@ impl Qwen4VkExec {
     /// would choose. Experts are not state (their weights are the mmap'd GGUF), so layers may move in either direction;
     /// everything that changes is released before anything is allocated.
     fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        self.staged_layers = [None; 2];
         let (target, _) = self.gs.pi.plan(budget);
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);
@@ -3875,8 +3924,11 @@ impl Qwen4VkExec {
                 bt,
             );
         } else {
-            let cached = e.cache.as_ref().filter(|_| pass.cached);
-            let overlap = pass.overlap;
+            // A full staged tensor is indexed by the original expert number. Its
+            // rows never use the LRU map or issue cache fills. Keep the ordinary
+            // shared projection ordering even when fill overlap is enabled.
+            let cached = e.cache.as_ref().filter(|_| pass.cached && pre.is_none());
+            let overlap = pass.overlap && cached.is_some();
             if let Some(l) = sh.filter(|_| !overlap) {
                 Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
             }
@@ -3916,9 +3968,10 @@ impl Qwen4VkExec {
                 );
                 c.fill_from(rec, &b.cache_misses, bt * n_used, &srcs, &sizes, 2);
             }
-            let (ids, wg, wu, wd) = match cached {
-                Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
-                None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
+            let (ids, wg, wu, wd) = match (cached, pre) {
+                (Some(c), _) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
+                (_, Some(st)) => (&b.top_ids, &st[0], &st[1], &st[2]),
+                _ => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
             };
             for t in 0..bt {
                 let y_off = (t * n_used * n_ffe) as u64;
@@ -3962,19 +4015,20 @@ impl Qwen4VkExec {
             }
             rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
             rec.barrier();
-            for t in 0..bt {
-                let a_off = (t * n_used * n_ffe) as u64;
+            let (dispatches, slots) = down_dispatches(down_batch_enabled(), bt, n_used, (n_ffe, ne), (e.down.k, e.down.m));
+            for group in 0..dispatches {
+                let first = group * slots;
                 rec.qmv_id_batch(
                     e.down.ty,
                     wd,
                     ids,
-                    t * n_used,
-                    n_used,
+                    first,
+                    slots,
                     &b.e_act,
-                    a_off,
+                    u64::from(first) * u64::from(n_ffe),
                     n_ffe,
                     &b.e_tmp,
-                    (t * n_used * ne) as u64,
+                    u64::from(first) * u64::from(ne),
                     e.down.k,
                     e.down.m,
                     e.d_slice,
@@ -4150,12 +4204,18 @@ impl Qwen4VkExec {
                     && rec.can_split(),
                 seed: self.plain_rdna4 && self.lent == 0 && n_exp <= 256,
             },
+            self.keep_staged,
         )?;
         let attention = if multi {
             graph::Attention::default()
         } else {
             self.attention_plan(pos0, tokens.len())
         };
+        // Invalidate before recording, including synchronous copies, so an
+        // interrupted submission can never publish stale or partial weights.
+        if self.keep_staged && !small && self.graph.overwrites_stages() {
+            self.staged_layers = [None; 2];
+        }
         let host = &self.graph.copies;
         let stage_sets: [Option<&[Buffer; 3]>; 2] = [self.stage.as_ref(), self.stage2.as_ref()];
         let base = if host.is_empty() {
@@ -4263,7 +4323,15 @@ impl Qwen4VkExec {
                     } else {
                         None
                     };
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, pass);
+                    let retained = if self.keep_staged && e.in_gtt && !pass.grouped {
+                        self.staged_layers
+                            .iter()
+                            .position(|&layer| layer == Some(il))
+                            .and_then(|slot| stage_sets[slot])
+                    } else {
+                        None
+                    };
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre.or(retained), pass);
                     // Only the last prefill chunk can benefit. The list is still
                     // live, and the copy queue cannot reuse this set until the
                     // next split. Never stage extra bytes from host for seeding.
@@ -4470,8 +4538,32 @@ impl Qwen4VkExec {
                 self.collected = rows;
             }
         }
+        // Both finish paths above fence all work, including the copy queue
+        // waits. On cancellation or error no new slot identity is published.
+        if self.keep_staged && !host.is_empty() && host_k == host.len() {
+            self.staged_layers = completed_stages(host);
+            if std::env::var_os("RAPTOR_MEASURE").is_some() {
+                eprintln!("raptor: retained staged expert layers {:?}", self.staged_layers);
+            }
+        }
         Ok(())
     }
+}
+
+fn completed_stages(copies: &[usize]) -> [Option<usize>; 2] {
+    let mut layers = [None; 2];
+    for (i, &layer) in copies.iter().enumerate().rev().take(2) {
+        layers[i % 2] = Some(layer);
+    }
+    layers
+}
+
+#[test]
+fn retained_experts_follow_copy_queue_order() {
+    assert_eq!(completed_stages(&[]), [None, None]);
+    assert_eq!(completed_stages(&[7]), [Some(7), None]);
+    assert_eq!(completed_stages(&[2, 4, 9]), [Some(9), Some(4)]);
+    assert_eq!(completed_stages(&[2, 4, 9, 15]), [Some(9), Some(15)]);
 }
 
 impl Executor for Qwen4VkExec {

@@ -9,9 +9,16 @@ from pathlib import Path
 import statistics
 import subprocess
 
+if __package__:
+    from .kv_blood import calculate
+else:
+    from kv_blood import calculate
 
-def metrics(ref, candidate):
+
+def metrics(ref, candidate, *, blood=None):
     """Score the full-vocabulary NLL from depth-probe, independent of the top-200 cutoff."""
+    if blood:
+        return calculate(blood, dict(reference=ref, candidate=candidate), "metrics")
     if ref["tokens"] != candidate["tokens"]:
         raise ValueError("input tokens differ")
     a, b = ref["probes"], candidate["probes"]
@@ -29,6 +36,7 @@ def metrics(ref, candidate):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--blood", type=Path, help="Compiled Blood KV tool for scoring probes")
     ap.add_argument("--cli", type=Path, required=True)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--prompt-file", type=Path, required=True)
@@ -61,7 +69,7 @@ def main():
         data = json.loads(path.read_bytes())
         if ref is None:
             ref = data
-        info["results"][layout] = metrics(ref, data)
+        info["results"][layout] = metrics(ref, data, blood=args.blood)
         print(layout, info["results"][layout], flush=True)
     (args.out / "summary.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
 

@@ -1,0 +1,53 @@
+namespace raptor
+
+// The caller owns storage for at most one record per line and at most
+// input.len() bytes of retained text. Sections can be empty or repeated.
+@repr(C) @derive(Copy)
+pub struct PresetRecord {
+    pub section: bool,
+    pub key_end: u64,
+    pub value_end: u64,
+}
+
+@export("raptor_presets")
+pub fn presets(input: [u8], mut text: [u8], mut lines: [PresetRecord]) -> u64 {
+    if text.len() < input.len() { return std.u64.MAX }
+    let source = std.text.from_utf8_slice(input) ?? ""
+    let n = 0u64
+    let pos = 0u64
+    for raw in std.text.split_views(source, "\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        let section = line.starts_with("[") && line.ends_with("]")
+        let key = ""
+        let value = ""
+        if section {
+            key = line[1..line.len()-1].trim()
+        } else {
+            if n == 0 { continue }
+            let kv: Option<std.text.Pair> = try std.text.split_once(line, "=")
+            let .Some(pair) = kv else { continue }
+            key = pair.before.trim()
+            value = pair.after.trim()
+        }
+        if n == lines.len() { return std.u64.MAX }
+        for i in 0..key.len() { text[pos+i] = key.byte(i) }
+        pos += key.len()
+        lines[n] = PresetRecord {section:section,key_end:pos,value_end:pos + value.len()}
+        for i in 0..value.len() { text[pos+i] = value.byte(i) }
+        pos += value.len()
+        n += 1
+    }
+    n
+}
+
+test "preset parser ignores headers and preserves literal values" {
+    let output = [0u8; 128]
+    let records = [PresetRecord {section:false,key_end:0,value_end:0}; 3]
+    let input = std.bytes.of_str("version=1\r\n[ * ]\n;skip=k\n[x]\npath = a=b # c\n")
+    assert presets(input,mut output,mut records) == 3
+    assert records[0].section && records[1].section && !records[2].section
+    assert (std.text.from_utf8_slice(output[0..records[2].value_end]) ?? "") == "*xpatha=b # c"
+    let short = [0u8; 2]
+    assert presets(input,mut short,mut records) == std.u64.MAX
+}

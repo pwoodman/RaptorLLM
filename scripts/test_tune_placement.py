@@ -16,14 +16,12 @@ else:
 
 class PlacementTest(unittest.TestCase):
     def test_calibration_excludes_concurrent_runs_and_overrides(self):
-        self.assertEqual(tune.LEGACY_ENV_PREFIX.encode("ascii"), bytes([79, 67, 65, 75, 95]))
         invocations = []
         overrides = []
 
         def fake(cmd, env, **kwargs):
             invocations.append(cmd[-1])
             overrides.append(env.get("RAPTOR_CPU_FFN"))
-            self.assertFalse(any(k.upper().startswith(tune.LEGACY_ENV_PREFIX) for k in env))
             self.assertFalse(any(k.upper() in ("RAPTOR_MTP_FROM", "RAPTOR_DRAFT") for k in env))
             with self.assertRaises(OSError), tune.bench_control.reservation():
                 self.fail("calibration released the GPU reservation early")
@@ -36,9 +34,7 @@ class PlacementTest(unittest.TestCase):
             args = ["tune", "--cli", __file__, "--model", __file__, "--gpu", "GPU",
                     "--out", str(Path(d) / "result.json")]
             with (patch.object(sys, "argv", args),
-                  patch.dict(os.environ, {"RAPTOR_MTP_FROM": "stale", "rApToR_DRAFT": "on",
-                                          tune.LEGACY_ENV_PREFIX + "MTP_FROM": "stale",
-                                          tune.LEGACY_ENV_PREFIX.lower() + "DRAFT": "on"}),
+                  patch.dict(os.environ, {"RAPTOR_MTP_FROM": "stale", "rApToR_DRAFT": "on"}),
                   patch.object(tune, "candidates", return_value={"test_override": {"RAPTOR_CPU_FFN": "1"}}),
                   patch.object(tempfile, "gettempdir", return_value=d), patch.object(subprocess, "run", fake),
                   patch("sys.stdout")):

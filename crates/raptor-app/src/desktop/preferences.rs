@@ -18,7 +18,8 @@ pub(super) struct Preset {
 #[serde(default)]
 pub(super) struct Preferences {
     pub version: u32,
-    pub credits_seen: bool,
+    #[serde(alias = "credits_seen")]
+    pub welcome_seen: bool,
     pub sidebar: bool,
     pub page: String,
     pub zoom: f32,
@@ -34,7 +35,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             version: 1,
-            credits_seen: false,
+            welcome_seen: false,
             sidebar: true,
             page: "Chat".into(),
             zoom: 1.0,
@@ -106,9 +107,9 @@ mod tests {
     fn preferences_round_trip_and_lock() {
         let dir = tempfile::tempdir().unwrap();
         let (store, mut prefs) = Store::open(dir.path().into()).unwrap();
-        assert!(!prefs.credits_seen);
+        assert!(!prefs.welcome_seen);
         assert!(Store::open(dir.path().into()).is_err());
-        prefs.credits_seen = true;
+        prefs.welcome_seen = true;
         prefs.sidebar = false;
         prefs.compare_pins = vec!["run-1".into(), "run-2".into()];
         prefs.presets.insert(
@@ -121,7 +122,7 @@ mod tests {
         store.save(&prefs).unwrap();
         drop(store);
         let (_, restored) = Store::open(dir.path().into()).unwrap();
-        assert!(restored.credits_seen);
+        assert!(restored.welcome_seen);
         assert!(!restored.sidebar);
         assert_eq!(restored.compare_pins, vec!["run-1".to_owned(), "run-2".to_owned()]);
         assert_eq!(restored.presets["concise"].system, "Be concise");

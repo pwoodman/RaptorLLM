@@ -249,50 +249,29 @@ fn plan_memory_with(
         n_pages = n_pages.min(2 * max_ctx.div_ceil(PAGE_TOKENS) + 16);
     }
     // Shrink the context rather than overcommitting VRAM.
-    if kv_gtt && page_bytes > 0 {
-        if let Some(ram) = host_kv_budget() {
-            let pages = (ram / page_bytes) as usize;
-            let need = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-            if pages < need {
-                let new_ctx = ((pages.saturating_sub(16) * PAGE_TOKENS) / 256 * 256).max(2048).min(max_ctx);
-                if new_ctx < max_ctx {
-                    note!(log, "raptor: requested max_ctx {max_ctx} does not fit in host RAM; using {new_ctx}");
-                    max_ctx = new_ctx;
-                }
-            }
-            // Never below what the (possibly shrunk) context needs: with too little free RAM
-            // `pages` could reach 0 and every request would fail with KvExhausted.
-            let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-            if pages < min_pages {
-                return Err(EngineError::Backend(format!(
-                    "RAPTOR_KV_GTT: available host RAM fits {pages} KV pages, the minimum {max_ctx}-token context needs {min_pages}"
-                )));
-            }
-            n_pages = n_pages.min(pages).max(min_pages);
-        }
-    } else if clamp && page_bytes > 0 {
-        let budget = if host_budget {
+    if (kv_gtt || clamp) && page_bytes > 0 {
+        let budget = if kv_gtt || host_budget {
             host_kv_budget()
         } else {
             vram_kv_budget(backend, free_vram, weight_bytes)
         };
-        if let Some(budget) = budget {
-            let budget = budget.saturating_sub(budget_offset);
-            let fit_pages = (budget / page_bytes) as usize;
-            let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-            if fit_pages < min_pages {
-                let fit_ctx = (fit_pages.saturating_sub(16) * PAGE_TOKENS) / 256 * 256;
-                let new_ctx = fit_ctx.max(2048).min(max_ctx);
-                if new_ctx < max_ctx {
-                    note!(
-                        log,
-                        "raptor: requested max_ctx {max_ctx} does not fit in free VRAM; using {new_ctx}"
-                    );
-                    max_ctx = new_ctx;
-                }
+        if let Some(limit) = budget {
+            let fixed = if kv_gtt { 0 } else { budget_offset };
+            let (pages, ctx) = cap_kv_pages(n_pages, max_ctx, page_bytes, fixed, limit);
+            if ctx < max_ctx {
+                let location = if kv_gtt { "host RAM" } else { "free VRAM" };
+                note!(log, "raptor: requested max_ctx {max_ctx} does not fit in {location}; using {ctx}");
+                max_ctx = ctx;
             }
-            let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
-            n_pages = n_pages.min(fit_pages).max(min_pages);
+            // A GTT pool must really fit the minimum context or every request
+            // would fail with KvExhausted. Device placement may spill weights.
+            if kv_gtt && pages as u64 > limit / page_bytes {
+                let fit = limit / page_bytes;
+                return Err(EngineError::Backend(format!(
+                    "RAPTOR_KV_GTT: available host RAM fits {fit} KV pages, the minimum {max_ctx}-token context needs {pages}"
+                )));
+            }
+            n_pages = pages;
         }
     }
     // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
@@ -397,11 +376,8 @@ pub(super) fn choose_n_cpu_moe(g: &GgufFile, arch: &str, backend: BackendKind, f
     }
     let Some(free) = free_vram else { return fixed };
     let budget = free.saturating_sub(reserve);
-    let derived = (0..=n_layers)
-        .find(|&n| g.file_len().saturating_sub(offloaded_expert_bytes(g, arch, n)) <= budget)
-        .unwrap_or(n_layers);
-    // The fixed default is tuned for a 12 GB card; with the free VRAM known, a bigger card keeps more layers resident.
-    let n = derived.min(n_layers);
+    let sizes = expert_layer_bytes(g, arch);
+    let n = expert_overflow(&sizes, g.file_len(), budget, n_layers);
     if n != fixed && log {
         eprintln!(
             "raptor: {} MiB VRAM free: keeping the experts of {n} layers in host memory (default {fixed})",
@@ -476,48 +452,106 @@ fn vk_kv_pair_words() -> u64 {
 /// Bytes of one 16-token KV page, split into (global layers, sliding-window layers) by the per-layer SWA mask. `q8` is
 /// true for block-quantized or packed Vulkan storage. The selected layout sets `pair_words` per 32 K and V values.
 fn kv_page_bytes_split(cfg: &ModelConfig, q8: bool, pair_words: u64, layer_swa: &[bool]) -> (u64, u64) {
-    let page = PAGE_TOKENS as u64;
-    let (mut global, mut swa) = (0u64, 0u64);
-    for (i, (nkv, hd)) in cfg.kv_layer_dims().into_iter().enumerate() {
-        let b = if q8 {
-            page * (nkv * hd.div_ceil(32)) as u64 * pair_words * 4
-        } else {
-            2 * page * (nkv * hd) as u64 * 2
-        };
-        if layer_swa.get(i).copied().unwrap_or(false) {
-            swa += b;
-        } else {
-            global += b;
-        }
-    }
-    (global, swa)
+    geometry(cfg.kv_layer_dims(), q8, pair_words, layer_swa)
 }
 
-/// Bytes of one 16-token KV page across all layers. With `per_layer` (the Vulkan executor) each layer is sized by its
-/// own geometry; otherwise every layer is sized for the model-wide one (HIP's layout).
+/// Vulkan uses per-layer geometry. HIP uses the same dimensions throughout.
 pub(super) fn kv_page_bytes(cfg: &ModelConfig, q8: bool, pair_words: u64, per_layer: bool) -> u64 {
-    let page = PAGE_TOKENS as u64;
-    let dims: Vec<(usize, usize)> = if per_layer {
+    let dims = if per_layer {
         cfg.kv_layer_dims()
     } else {
         vec![(cfg.n_head_kv, cfg.head_dim); cfg.n_kv_layers]
     };
-    dims.iter()
-        .map(|&(nkv, hd)| {
-            if q8 {
-                // Same layout as raptor_vk::kv_page_words: 32-value blocks padded per head.
-                page * (nkv * hd.div_ceil(32)) as u64 * pair_words * 4
+    geometry(dims, q8, pair_words, &[]).0
+}
+
+fn geometry(dims: Vec<(usize, usize)>, q8: bool, pair_words: u64, layer_swa: &[bool]) -> (u64, u64) {
+    #[cfg(feature = "blood")]
+    {
+        #[repr(C)]
+        struct KvLayer {
+            heads: usize,
+            dimension: usize,
+            sliding: usize,
+        }
+        unsafe extern "C" {
+            fn raptor_kv_geometry(layers: *const KvLayer, count: usize, width: usize, words: u64, sliding: &mut u64) -> u64;
+        }
+        let layers: Vec<_> = dims
+            .into_iter()
+            .enumerate()
+            .map(|(i, (heads, dimension))| KvLayer {
+                heads,
+                dimension,
+                sliding: usize::from(layer_swa.get(i).copied().unwrap_or(false)),
+            })
+            .collect();
+        let mut sliding = 0;
+        let global = crate::blood::checked(unsafe {
+            raptor_kv_geometry(
+                layers.as_ptr(),
+                layers.len(),
+                PAGE_TOKENS,
+                if q8 { pair_words } else { 0 },
+                &mut sliding,
+            )
+        });
+        (global, sliding)
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let mut global = 0;
+        let mut sliding = 0;
+        for (i, (heads, dim)) in dims.into_iter().enumerate() {
+            let words = if q8 { dim.div_ceil(32) as u64 * pair_words } else { dim as u64 };
+            let bytes = PAGE_TOKENS as u64 * heads as u64 * words * 4;
+            if layer_swa.get(i).copied().unwrap_or(false) {
+                sliding += bytes;
             } else {
-                2 * page * (nkv * hd) as u64 * 2
+                global += bytes;
             }
-        })
-        .sum()
+        }
+        (global, sliding)
+    }
 }
 
 /// Expert tensors placed in GTT/host memory do not consume VRAM, so subtract them from the
 /// GGUF file size before budgeting KV cache space.
 fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
-    let mut sum = 0u64;
+    if n_cpu == 0 {
+        return 0;
+    }
+    expert_layer_bytes(g, arch).into_iter().take(n_cpu).sum()
+}
+
+pub(super) fn expert_overflow(sizes: &[u64], total: u64, budget: u64, maximum: usize) -> usize {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_expert_overflow(layers: *const u64, n: usize, total: u64, budget: u64, maximum: usize) -> usize;
+        }
+        crate::blood::checked(unsafe { raptor_expert_overflow(sizes.as_ptr(), sizes.len(), total, budget, maximum) })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let mut left = total;
+        for (i, &size) in sizes.iter().take(maximum).enumerate() {
+            if left <= budget {
+                return i;
+            }
+            left = left.saturating_sub(size);
+        }
+        if left <= budget {
+            sizes.len().min(maximum)
+        } else {
+            maximum
+        }
+    }
+}
+
+// Walk the header once in the executor's offload order, including loop layers.
+fn expert_layer_bytes(g: &GgufFile, arch: &str) -> Vec<u64> {
+    let mut sizes = Vec::new();
     let is_stacked_moe = crate::arch::arch_spec(arch).is_some_and(|s| s.moe_vram_reserve_mb > 0 && arch != "inkling2_loop");
     if is_stacked_moe {
         let mut layers = Vec::new();
@@ -528,7 +562,8 @@ fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
                 layers.push(i);
             }
         }
-        for i in layers.into_iter().rev().take(n_cpu) {
+        for i in layers.into_iter().rev() {
+            let mut sum = 0u64;
             for name in [
                 "ffn_gate_exps.weight",
                 "ffn_up_exps.weight",
@@ -539,6 +574,7 @@ fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
                     sum += t.n_bytes;
                 }
             }
+            sizes.push(sum);
         }
     } else if arch == "inkling2_loop" {
         let n_phys = g.arch_u64("block_count").unwrap_or(0) as usize;
@@ -547,15 +583,17 @@ fn offloaded_expert_bytes(g: &GgufFile, arch: &str, n_cpu: usize) -> u64 {
         let mut order: Vec<usize> = (start..end.max(start)).collect();
         order.extend(0..start);
         order.extend(end..n_phys);
-        for i in order.into_iter().rev().take(n_cpu) {
+        for i in order.into_iter().rev() {
+            let mut sum = 0u64;
             for name in ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"] {
                 if let Some(t) = g.tensor(&format!("blk.{i}.{name}")) {
                     sum += t.n_bytes;
                 }
             }
+            sizes.push(sum);
         }
     }
-    sum
+    sizes
 }
 
 /// Inkling's VRAM KV cache grows only with full-attention slots; SWA slots are capped rings.
@@ -633,19 +671,22 @@ pub(super) fn cap_kv_pages_for_vulkan(n_pages: usize, max_ctx: usize, page_bytes
 
 /// As `cap_kv_pages_for_vulkan`, with `fixed_bytes` of the same buffer already taken (the SWA ring pool).
 fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64, fixed_bytes: u64) -> (usize, usize) {
+    cap_kv_pages(n_pages, max_ctx, page_bytes, fixed_bytes, VK_MAX_KV_BYTES)
+}
+
+fn cap_kv_pages(n_pages: usize, max_ctx: usize, page_bytes: u64, fixed_bytes: u64, limit: u64) -> (usize, usize) {
     #[cfg(feature = "blood")]
     {
         unsafe extern "C" {
             fn raptor_kv_pages(requested: usize, context: &mut usize, bytes: u64, fixed: u64, limit: u64, width: usize) -> usize;
         }
         let mut ctx = max_ctx;
-        let pages =
-            crate::blood::checked(unsafe { raptor_kv_pages(n_pages, &mut ctx, page_bytes, fixed_bytes, VK_MAX_KV_BYTES, PAGE_TOKENS) });
+        let pages = crate::blood::checked(unsafe { raptor_kv_pages(n_pages, &mut ctx, page_bytes, fixed_bytes, limit, PAGE_TOKENS) });
         (pages, ctx)
     }
     #[cfg(not(feature = "blood"))]
     {
-        let cap = (VK_MAX_KV_BYTES.saturating_sub(fixed_bytes) / page_bytes.max(1)) as usize;
+        let cap = (limit.saturating_sub(fixed_bytes) / page_bytes.max(1)) as usize;
         let mut max_ctx = max_ctx;
         let min_pages = |ctx: usize| ctx.div_ceil(PAGE_TOKENS) + 16;
         if cap < min_pages(max_ctx) {
@@ -668,4 +709,38 @@ fn vram_kv_budget(backend: BackendKind, free: Option<u64>, weight_bytes: u64) ->
     };
     let margin = if apu { 512 << 20 } else { 768 << 20 };
     Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn context_fit_keeps_minimum_and_accounts_for_fixed_storage() {
+        for (budget, expected) in [
+            (0, (144, 2048)),
+            (144, (144, 2048)),
+            (145, (145, 2048)),
+            (160, (160, 2304)),
+            (512, (512, 4096)),
+        ] {
+            assert_eq!(cap_kv_pages(512, 4096, 1024, 300, 300 + budget * 1024), expected);
+        }
+        assert_eq!(cap_kv_pages(512, 128, 1024, 300, 0), (24, 128));
+        assert_eq!(geometry(vec![(3, 33), (2, 32)], true, 10, &[false, true]), (3840, 1280));
+        assert_eq!(geometry(vec![(3, 33), (2, 32)], false, 10, &[]), (10432, 0));
+    }
+
+    #[test]
+    fn offload_respects_the_order_and_layer_limit() {
+        let sizes = [15, 2, 9, 0, 1];
+        for limit in 0..=sizes.len() {
+            for budget in 0..=32 {
+                let expected = (0..=limit)
+                    .find(|&n| 30u64.saturating_sub(sizes[..n].iter().sum()) <= budget)
+                    .unwrap_or(limit);
+                assert_eq!(expert_overflow(&sizes, 30, budget, limit), expected);
+            }
+        }
+    }
 }

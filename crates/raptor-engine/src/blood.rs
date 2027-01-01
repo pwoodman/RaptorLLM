@@ -12,7 +12,6 @@ unsafe extern "C" {
     fn raptor_lookup_turn(g: &mut LookupGate);
     fn raptor_lookup_worth(g: &LookupGate, length: usize) -> bool;
     fn raptor_lookup_step(g: &mut LookupGate, secs: f64, tokens: usize);
-    fn raptor_argmax(logits: *const f32, len: usize) -> u32;
     #[cfg(feature = "vulkan")]
     fn raptor_propose(scores: *mut f32, len: usize, temp: f32, cutoff: f32, first: bool, likely: &mut f32, rng: &mut u64) -> usize;
 }
@@ -51,10 +50,6 @@ impl LookupGate {
         unsafe { raptor_lookup_step(self, secs, tokens) };
         check_trap();
     }
-}
-
-pub(super) fn argmax(logits: &[f32]) -> u32 {
-    checked(unsafe { raptor_argmax(logits.as_ptr(), logits.len()) })
 }
 
 #[cfg(feature = "vulkan")]
