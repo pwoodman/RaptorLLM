@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-blood = ["dep:raptor-blood", "raptor-tok/blood", "raptor-gguf/blood"]
+blood = ["dep:raptor-blood", "raptor-tok/blood", "raptor-gguf/blood", "raptor-cpu/blood"]
 default = ["vulkan", "hip"]
 vulkan = ["dep:raptor-vk"]
 hip = ["dep:raptor-hip"]
@@ -22,9 +22,10 @@ raptor-hip = { path = "../raptor-hip", optional = true }
 half.workspace = true
 rayon.workspace = true
 libc.workspace = true
+libm = "0.2"
 thiserror.workspace = true
 bytemuck.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 sha2.workspace = true
 # Compressed audio for Gemma 4 / Qwen3-ASR input (pure Rust; MP3, FLAC, Ogg Vorbis, AAC-LC and ALAC in MP4/M4A or raw ADTS, Vorbis in WebM).

@@ -1,136 +1,281 @@
-//! Transformer elementwise ops and paged GQA attention on the CPU.
+//! CPU transforms, recurrent state updates and paged attention.
 pub const PAGE: usize = 16;
 
-pub fn rms_norm(x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
-    let n = x.len();
-    // 8-way unrolled sum-of-squares breaks the serial FP add latency chain for SIMD auto-vectorization.
-    let mut acc = [0.0f32; 8];
-    let chunks = x.chunks_exact(8);
-    let rem = chunks.remainder();
-    for c in chunks {
-        for j in 0..8 {
-            acc[j] += c[j] * c[j];
+#[cfg(feature = "blood")]
+mod native {
+    use raptor_blood::checked;
+
+    unsafe extern "C" {
+        fn raptor_cpu_rms(x: *const f32, n: usize, w: *const f32, nw: usize, eps: f32, out: *mut f32, len: usize) -> bool;
+        fn raptor_cpu_head_rms(x: *mut f32, n: usize, w: *const f32, width: usize, eps: f32) -> bool;
+        fn raptor_cpu_hadamard(x: *mut f32, n: usize, signs: *const f32, count: usize, block: usize, inverse: bool) -> bool;
+    }
+
+    // Each pointer and count comes from one live slice. Blood checks dimensions
+    // before modifying the exclusive output borrow.
+    pub fn residual(x: &[f32], gain: &[f32], eps: f32, out: &mut [f32]) {
+        assert!(checked(unsafe {
+            raptor_cpu_rms(x.as_ptr(), x.len(), gain.as_ptr(), gain.len(), eps, out.as_mut_ptr(), out.len())
+        }));
+    }
+
+    pub fn heads(data: &mut [f32], gain: &[f32], eps: f32) {
+        assert!(checked(unsafe {
+            raptor_cpu_head_rms(data.as_mut_ptr(), data.len(), gain.as_ptr(), gain.len(), eps)
+        }));
+    }
+
+    pub fn transform(data: &mut [f32], signs: &[f32], width: usize, inverse: bool) {
+        assert!(checked(unsafe {
+            raptor_cpu_hadamard(data.as_mut_ptr(), data.len(), signs.as_ptr(), signs.len(), width, inverse)
+        }));
+    }
+}
+
+#[cfg(not(feature = "blood"))]
+mod native {
+    pub fn residual(x: &[f32], gain: &[f32], eps: f32, out: &mut [f32]) {
+        let (blocks, tail) = x.as_chunks::<8>();
+        let mut lanes = [0.0f32; 8];
+        for block in blocks {
+            for (sum, value) in lanes.iter_mut().zip(block) {
+                *sum += value * value;
+            }
+        }
+        // Match the full-row SIMD reduction exactly, including odd lengths.
+        let [a, b, c, d, e, f, g, h] = lanes;
+        let pairs = (a + b) + (c + d) + (e + f) + (g + h);
+        let energy = tail.iter().fold(pairs, |sum, value| sum + value * value);
+        let inv = (energy / x.len() as f32 + eps).sqrt().recip();
+        for (i, dest) in out.iter_mut().enumerate() {
+            *dest = (x[i] * inv) * gain[i];
         }
     }
-    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-    for &v in rem {
-        sum += v * v;
+
+    pub fn heads(data: &mut [f32], gain: &[f32], eps: f32) {
+        for row in data.chunks_exact_mut(gain.len()) {
+            let squared = super::dot_f32_scalar(row, row);
+            let inv = (squared / row.len() as f32 + eps).sqrt().recip();
+            for (x, weight) in row.iter_mut().zip(gain) {
+                *x = (*x * inv) * weight;
+            }
+        }
     }
-    let s = 1.0 / (sum / n as f32 + eps).sqrt();
-    for ((o, &xi), &wi) in out.iter_mut().zip(x).zip(w) {
-        *o = xi * s * wi;
+
+    pub fn transform(data: &mut [f32], signs: &[f32], width: usize, inverse: bool) {
+        let apply_signs = |values: &mut [f32]| {
+            for (value, sign) in values.iter_mut().zip(signs) {
+                *value *= sign;
+            }
+        };
+        if !inverse {
+            apply_signs(data);
+        }
+        for stage in 0..width.ilog2() {
+            let stride = 1usize << stage;
+            for pair in data.chunks_exact_mut(2 * stride) {
+                let (left, right) = pair.split_at_mut(stride);
+                for (a, b) in left.iter_mut().zip(right) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
+            }
+        }
+        let normalizer = (width as f32).sqrt().recip();
+        for value in &mut *data {
+            *value *= normalizer;
+        }
+        if inverse {
+            apply_signs(data);
+        }
+    }
+}
+
+/// Scale by the RMS of the entire input, even for a partial output.
+pub fn rms_norm(x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
+    let count = out.len().min(x.len()).min(w.len());
+    if count > 0 {
+        native::residual(x, w, eps, &mut out[..count]);
+    }
+}
+
+pub fn rms_norm_heads(x: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize, eps: f32) {
+    if n_heads != 0 && head_dim != 0 {
+        let n = n_heads.checked_mul(head_dim).expect("head dimensions overflow");
+        native::heads(&mut x[..n], &w[..head_dim], eps);
+    }
+}
+
+pub fn gated_rms_norm_heads(x: &[f32], w: &[f32], z: &[f32], out: &mut [f32], n_heads: usize, head_dim: usize, eps: f32) {
+    let n = n_heads.checked_mul(head_dim).expect("head dimensions overflow");
+    let out = &mut out[..n];
+    out.copy_from_slice(&x[..n]);
+    rms_norm_heads(out, w, n_heads, head_dim, eps);
+    for (value, &gate) in out.iter_mut().zip(&z[..n]) {
+        *value *= silu(gate);
     }
 }
 
 pub fn add(a: &mut [f32], b: &[f32]) {
-    for (x, y) in a.iter_mut().zip(b) {
-        *x += y;
-    }
+    a.iter_mut().zip(b).for_each(|(lhs, rhs)| *lhs += rhs);
 }
 
-/// In-place normalized Sylvester Walsh-Hadamard transform over contiguous `block_size` chunks
-/// (where `block_size` is a power of two). Symmetric orthogonal: `H^{-1} = H`.
-pub fn fwht_inplace(x: &mut [f32], block_size: usize) {
+fn walsh(data: &mut [f32], signs: Option<&[f32]>, width: usize, inverse: bool) {
     assert!(
-        block_size.is_power_of_two() && x.len().is_multiple_of(block_size),
+        width.is_power_of_two() && data.len().is_multiple_of(width),
         "fwht block_size must be a power of two dividing the length"
     );
-    let scale = 1.0 / (block_size as f32).sqrt();
-    for blk in x.chunks_exact_mut(block_size) {
-        let mut h = 1usize;
-        while h < block_size {
-            let step = h * 2;
-            let mut i = 0;
-            while i < block_size {
-                for j in 0..h {
-                    let a = blk[i + j];
-                    let b = blk[i + j + h];
-                    blk[i + j] = a + b;
-                    blk[i + j + h] = a - b;
-                }
-                i += step;
-            }
-            h = step;
-        }
-        for v in blk.iter_mut() {
-            *v *= scale;
-        }
-    }
+    native::transform(data, signs.unwrap_or_default(), width, inverse);
 }
 
-/// Forward PrismML Hadamard rotation: `H * (signs * x)`.
+pub fn fwht_inplace(x: &mut [f32], block_size: usize) {
+    walsh(x, None, block_size, false);
+}
+
 pub fn hadamard_forward(x: &mut [f32], signs: Option<&[f32]>, block_size: usize) {
-    if let Some(s) = signs {
-        for (v, &sg) in x.iter_mut().zip(s) {
-            *v *= sg;
-        }
-    }
-    fwht_inplace(x, block_size);
+    walsh(x, signs, block_size, false);
 }
 
-/// Inverse PrismML Hadamard rotation (for `token_embd.weight`): `signs * (H * x)`.
 pub fn hadamard_inverse(x: &mut [f32], signs: Option<&[f32]>, block_size: usize) {
-    fwht_inplace(x, block_size);
-    if let Some(s) = signs {
-        for (v, &sg) in x.iter_mut().zip(s) {
-            *v *= sg;
-        }
-    }
+    walsh(x, signs, block_size, true);
 }
 
-/// GDN value-head permutation for `prism.hadamard.gdn_v_grouped`:
-/// tiled `[rep, n_k_heads, head_dim]` -> grouped `[n_k_heads, rep, head_dim]`.
+/// Transpose the repeat and key axes of a tiled DeltaNet value tensor.
 pub fn gdn_v_tiled_to_grouped(src: &[f32], dst: &mut [f32], n_k_heads: usize, n_v_heads: usize, head_dim: usize) {
-    let rep = n_v_heads / n_k_heads;
-    for r in 0..rep {
-        for k in 0..n_k_heads {
-            let src_h = r * n_k_heads + k;
-            let dst_h = k * rep + r;
-            dst[dst_h * head_dim..(dst_h + 1) * head_dim].copy_from_slice(&src[src_h * head_dim..(src_h + 1) * head_dim]);
-        }
+    let repeats = n_v_heads / n_k_heads;
+    if repeats == 0 || head_dim == 0 {
+        return;
+    }
+    let used = n_k_heads * repeats * head_dim;
+    for (index, row) in dst[..used].chunks_exact_mut(head_dim).enumerate() {
+        let from = (index % repeats * n_k_heads + index / repeats) * head_dim;
+        row.copy_from_slice(&src[from..from + head_dim]);
     }
 }
 
-/// Gated GELU (tanh form, Gemma): `out = gelu(gate) * up`.
-pub fn geglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
-    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
-        let t = 0.797_884_6 * (g + 0.044715 * g * g * g);
-        *o = 0.5 * g * (1.0 + t.tanh()) * u;
-    }
+// Keep the host f32 transcendental implementations for exact activation rounding.
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
 }
 
-/// Gated GELU, exact (erf) form: `out = gelu(gate) * up`.
-pub fn geglu_erf(gate: &[f32], up: &[f32], out: &mut [f32]) {
-    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
-        // Abramowitz & Stegun 7.1.26 (error below 1.5e-7).
-        let z = g * std::f32::consts::FRAC_1_SQRT_2;
-        let a = z.abs();
-        let t = 1.0 / (1.0 + 0.3275911 * a);
-        let e = 1.0 - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_8) * t - 0.284_496_72) * t + 0.254_829_6) * t * (-a * a).exp();
-        *o = 0.5 * g * (1.0 + e.copysign(z)) * u;
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    (1.0 + (-x).exp()).recip()
+}
+
+#[inline]
+fn gated(gate: &[f32], up: &[f32], out: &mut [f32], f: impl Fn(f32, f32) -> f32) {
+    for ((&g, &u), target) in gate.iter().zip(up).zip(out) {
+        *target = f(g, u);
     }
 }
 
 pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
-    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
-        *o = g / (1.0 + (-g).exp()) * u;
-    }
+    gated(gate, up, out, |g, u| silu(g) * u);
 }
 
-/// Clamped SwiGLU (`gpt-oss`): `(x / (1 + exp(-alpha * x))) * (y + 1)` with `x = min(gate, limit)`, `y = clamp(up, -limit, limit)`.
 pub fn swiglu_oai(gate: &[f32], up: &[f32], out: &mut [f32], alpha: f32, limit: f32) {
-    for ((o, &g), &u) in out.iter_mut().zip(gate).zip(up) {
-        let x = g.min(limit);
-        let y = u.clamp(-limit, limit);
-        *o = (x / (1.0 + (-alpha * x).exp())) * (y + 1.0);
+    gated(gate, up, out, |g, u| {
+        let capped = g.min(limit);
+        let denom = 1.0 + (-alpha * capped).exp();
+        (capped / denom) * (u.clamp(-limit, limit) + 1.0)
+    });
+}
+
+pub fn geglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    gated(gate, up, out, |g, u| {
+        let cubic = 0.044715 * g * g * g;
+        let activation = (0.797_884_6 * (g + cubic)).tanh();
+        (0.5 * g) * (1.0 + activation) * u
+    });
+}
+
+pub fn geglu_erf(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    gated(gate, up, out, |g, u| {
+        // Abramowitz and Stegun 7.1.26, with the f32 Horner evaluation order.
+        let z = g * std::f32::consts::FRAC_1_SQRT_2;
+        let k = (1.0 + 0.3275911 * z.abs()).recip();
+        let first = (1.061_405_4 * k - 1.453_152_1) * k + 1.421_413_8;
+        let last = (first * k - 0.284_496_72) * k + 0.254_829_6;
+        let erf = (1.0 - last * k * (-z * z).exp()).copysign(z);
+        (0.5 * g) * (1.0 + erf) * u
+    });
+}
+
+pub fn mul_head_sigmoid_inplace(x: &mut [f32], gate: &[f32], n_heads: usize, head_dim: usize) {
+    if head_dim == 0 {
+        return;
+    }
+    for (row, &g) in x[..n_heads * head_dim].chunks_exact_mut(head_dim).zip(&gate[..n_heads]) {
+        let gain = sigmoid(g);
+        for value in row {
+            *value *= gain;
+        }
     }
 }
 
-/// Rotates the first `n_rot` dims of each head. mode 0: adjacent pairs, mode 1: split halves.
+pub fn mul_sigmoid_inplace(x: &mut [f32], gate: &[f32]) {
+    for (value, &g) in x.iter_mut().zip(gate) {
+        *value *= sigmoid(g);
+    }
+}
+
+/// Cache one tile of f32 angles at a time. This keeps arbitrary head sizes
+/// allocation-free and advances the f64 frequency recurrence once per pair.
+fn rotate(
+    v: &mut [f32],
+    heads: usize,
+    stride: usize,
+    rotary: usize,
+    base: f32,
+    adjacent: bool,
+    magnitude: f32,
+    angle: impl Fn(usize, f64) -> f64,
+) {
+    const TILE: usize = 128;
+    let pairs = rotary / 2;
+    if pairs == 0 || heads == 0 {
+        return;
+    }
+    assert!(2 * pairs <= stride);
+    let input = &mut v[..heads.checked_mul(stride).expect("rotary head dimensions overflow")];
+    let ratio = (base as f64).powf(-2.0 / rotary as f64);
+    let mut frequency = 1.0;
+    let mut sin = [0.0; TILE];
+    let mut cos = [0.0; TILE];
+    for offset in (0..pairs).step_by(TILE) {
+        let count = TILE.min(pairs - offset);
+        for i in 0..count {
+            let (s, c) = (angle(offset + i, frequency) as f32).sin_cos();
+            sin[i] = s * magnitude;
+            cos[i] = c * magnitude;
+            frequency *= ratio;
+        }
+        for row in input.chunks_exact_mut(stride) {
+            let rotate_pair = |i: usize, a: f32, b: f32| (a * cos[i] - b * sin[i], a * sin[i] + b * cos[i]);
+            if adjacent {
+                let (tile, _) = row[2 * offset..2 * (offset + count)].as_chunks_mut::<2>();
+                for (i, [a, b]) in tile.iter_mut().enumerate() {
+                    (*a, *b) = rotate_pair(i, *a, *b);
+                }
+            } else {
+                let (a, b) = row.split_at_mut(pairs);
+                let left = &mut a[offset..offset + count];
+                let right = &mut b[offset..offset + count];
+                for i in 0..count {
+                    (left[i], right[i]) = rotate_pair(i, left[i], right[i]);
+                }
+            }
+        }
+    }
+}
+
 pub fn rope(v: &mut [f32], n_heads: usize, head_dim: usize, n_rot: usize, pos: usize, freq_base: f32, mode: u32) {
     rope_ext(v, None, n_heads, head_dim, n_rot, pos, freq_base, mode);
 }
 
+/// Mode zero pairs adjacent columns. Split-half modes also support a trailing
+/// LongRoPE magnitude in the rotation factors.
 pub fn rope_ext(
     v: &mut [f32],
     factors: Option<&[f32]>,
@@ -141,99 +286,23 @@ pub fn rope_ext(
     freq_base: f32,
     mode: u32,
 ) {
-    // The angle depends only on (pos, i): compute sin/cos once and apply it to every head.
-    let half = n_rot / 2;
-    if half == 0 {
-        return;
-    }
-    // An extra trailing factor element is the cos/sin magnitude scale (LongRoPE attention factor).
-    let mscale = factors.and_then(|f| f.get(half).copied()).unwrap_or(1.0);
-    let mut stack_sc = [(0.0f32, 0.0f32); 256];
-    let mut heap_sc = Vec::new();
-    let sc: &mut [(f32, f32)] = if half <= stack_sc.len() {
-        &mut stack_sc[..half]
-    } else {
-        heap_sc.resize(half, (0.0, 0.0));
-        &mut heap_sc
-    };
-    let step = (freq_base as f64).powf(-2.0 / n_rot as f64);
-    let pos_f = pos as f64;
-    let mut inv_freq = 1.0f64;
-    for (i, slot) in sc.iter_mut().enumerate() {
-        let inv_f = factors.map(|f| 1.0 / f[i] as f64).unwrap_or(1.0);
-        let theta = (pos_f * inv_freq * inv_f) as f32;
-        let (s, c) = theta.sin_cos();
-        *slot = (s * mscale, c * mscale);
-        inv_freq *= step;
-    }
-    if mode == 0 {
-        for h in 0..n_heads {
-            let hv = &mut v[h * head_dim..(h + 1) * head_dim];
-            for (i, &(s, c)) in sc.iter().enumerate() {
-                let (x0, x1) = (hv[2 * i], hv[2 * i + 1]);
-                hv[2 * i] = x0 * c - x1 * s;
-                hv[2 * i + 1] = x0 * s + x1 * c;
-            }
-        }
-    } else {
-        for h in 0..n_heads {
-            let hv = &mut v[h * head_dim..(h + 1) * head_dim];
-            let (lo, hi) = hv.split_at_mut(half);
-            for ((x0, x1), &(s, c)) in lo.iter_mut().zip(hi.iter_mut()).zip(sc.iter()) {
-                let (a, b) = (*x0, *x1);
-                *x0 = a * c - b * s;
-                *x1 = a * s + b * c;
-            }
-        }
-    }
+    let magnitude = factors.and_then(|f| f.get(n_rot / 2)).copied().unwrap_or(1.0);
+    rotate(v, n_heads, head_dim, n_rot, freq_base, mode == 0, magnitude, |i, rate| {
+        let stretch = factors.map_or(1.0, |f| f64::from(f[i]).recip());
+        pos as f64 * rate * stretch
+    });
 }
 
-/// Interleaved multi-section RoPE (Qwen3-VL "IMROPE"), split-halves pairing (i, i + n_rot/2).
-/// `pos` holds the (t, h, w, e) position ids; rotation pair `i` takes its angle from h when `i % 3 == 1`
-/// (below `3 * sections[1]`), from w when `i % 3 == 2` (below `3 * sections[2]`), from t when `i % 3 == 0`
-/// (below `3 * sections[0]`) and from e otherwise. With all four equal this is plain NEOX RoPE.
+/// Interleave time, height and width positions until each section runs out.
+/// The fourth coordinate supplies every remaining rotation pair.
 pub fn rope_imrope(v: &mut [f32], n_heads: usize, head_dim: usize, n_rot: usize, pos: [i32; 4], sections: [usize; 4], freq_base: f32) {
-    let sect_dims: usize = sections.iter().sum();
-    let half = n_rot / 2;
-    if half == 0 {
-        return;
-    }
-    let mut stack_cs = [(0.0f32, 0.0f32); 256];
-    let mut heap_cs = Vec::new();
-    let cs: &mut [(f32, f32)] = if half <= stack_cs.len() {
-        &mut stack_cs[..half]
-    } else {
-        heap_cs.resize(half, (0.0, 0.0));
-        &mut heap_cs
-    };
-    let step = (freq_base as f64).powf(-2.0 / n_rot as f64);
-    let mut inv_freq = 1.0f64;
-    let mod_d = sect_dims.max(1);
-    for (i, slot) in cs.iter_mut().enumerate() {
-        let sector = i % mod_d;
-        let p = if sector % 3 == 1 && sector < 3 * sections[1] {
-            pos[1]
-        } else if sector % 3 == 2 && sector < 3 * sections[2] {
-            pos[2]
-        } else if sector.is_multiple_of(3) && sector < 3 * sections[0] {
-            pos[0]
-        } else {
-            pos[3]
-        };
-        let theta = (p as f64 * inv_freq) as f32;
-        let (s, c) = theta.sin_cos();
-        *slot = (c, s);
-        inv_freq *= step;
-    }
-    for h in 0..n_heads {
-        let hv = &mut v[h * head_dim..(h + 1) * head_dim];
-        let (lo, hi) = hv.split_at_mut(half);
-        for ((x0, x1), &(c, s)) in lo.iter_mut().zip(hi.iter_mut()).zip(cs.iter()) {
-            let (a, b) = (*x0, *x1);
-            *x0 = a * c - b * s;
-            *x1 = a * s + b * c;
-        }
-    }
+    let period = sections.into_iter().sum::<usize>().max(1);
+    rotate(v, n_heads, head_dim, n_rot, freq_base, false, 1.0, |i, rate| {
+        let slot = i % period;
+        let axis = slot % 3;
+        let coordinate = if slot / 3 < sections[axis] { axis } else { 3 };
+        f64::from(pos[coordinate]) * rate
+    });
 }
 
 #[inline]
@@ -241,47 +310,44 @@ pub fn kv_index(page: usize, kv: usize, slot: usize, kv_dim: usize) -> usize {
     ((page * 2 + kv) * PAGE + slot) * kv_dim
 }
 
-/// `ln(1 + exp(x))`
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + (-x.abs()).exp().ln_1p()
+/// The two-stream mixer alternates row and column normalization in log space.
+fn stream_coefficients(mut ratios: [f32; 2], iterations: u32) -> [f32; 4] {
+    let softplus = |x: f32| x.max(0.0) + (-x.abs()).exp().ln_1p();
+    let transpose = |[x, y]: [f32; 2]| [softplus(-y) - softplus(-x), softplus(y) - softplus(x)];
+    let mut columns = [0.0; 2];
+    for _ in 0..iterations {
+        columns = transpose(ratios);
+        ratios = transpose(columns);
+    }
+    let [a, b] = columns;
+    [sigmoid(a), sigmoid(b), sigmoid(-a), sigmoid(-b)]
 }
 
-/// Two-stream router (SenseNova Loop, see `TwoStreams` in raptor-engine): reads the streams `s = [a, b]` through the
-/// `[2n -> 8 or 4]` matrix `w` and bias `b`, writes the block's input `a * i0 + b * i1` to `x` and returns
-/// `[p0, p1, m00, m01, m10, m11]` for `two_stream_merge`.
 pub fn two_stream_route(s: &[f32], w: &[f32], b: &[f32], iterations: u32, pre_scale: f32, x: &mut [f32]) -> [f32; 6] {
-    let n = x.len();
-    let mean = s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32;
-    let scale = 1.0 / (mean + 1e-6).sqrt();
-    let r = |i: usize| w[i * 2 * n..(i + 1) * 2 * n].iter().zip(s).map(|(a, b)| a * b).sum::<f32>() * scale + b[i];
-    let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
-    let (i0, i1) = (sig(r(0)) * pre_scale, sig(r(1)) * pre_scale);
-    for (i, v) in x.iter_mut().enumerate() {
-        *v = s[i] * i0 + s[n + i] * i1;
+    let inv = (dot_f32_scalar(s, s) / s.len() as f32 + 1e-6).sqrt().recip();
+    let width = x.len();
+    let project = |i: usize| {
+        let begin = i * width * 2;
+        dot_f32_scalar(&w[begin..begin + 2 * width], s) * inv + b[i]
+    };
+    let gains = [0, 1, 2, 3].map(|i| sigmoid(project(i)));
+    let [left, right] = [gains[0] * pre_scale, gains[1] * pre_scale];
+    for (i, dst) in x.iter_mut().enumerate() {
+        *dst = s[i] * left + s[i + width] * right;
     }
-    let mut c = [2.0 * sig(r(2)), 2.0 * sig(r(3)), 1.0, 0.0, 0.0, 1.0];
+    let mut result = [2.0 * gains[2], 2.0 * gains[3], 1.0, 0.0, 0.0, 1.0];
     if b.len() >= 8 {
-        // Sinkhorn on a 2x2 matrix: only the log-ratios within the rows (d0, d1) and columns (ca, cb) matter.
-        let (mut d0, mut d1) = (r(4) - r(5), r(6) - r(7));
-        let (mut ca, mut cb) = (0.0, 0.0);
-        for _ in 0..iterations {
-            ca = softplus(-d1) - softplus(-d0);
-            cb = softplus(d1) - softplus(d0);
-            d0 = softplus(-cb) - softplus(-ca);
-            d1 = softplus(cb) - softplus(ca);
-        }
-        c[2..].copy_from_slice(&[sig(ca), sig(cb), sig(-ca), sig(-cb)]);
+        let mix = stream_coefficients([project(4) - project(5), project(6) - project(7)], iterations);
+        result[2..].copy_from_slice(&mix);
     }
-    c
+    result
 }
 
-/// `[a, b] = [[c2, c3], [c4, c5]] * [a, b] + [c0, c1] * out` (see `two_stream_route`).
 pub fn two_stream_merge(s: &mut [f32], out: &[f32], c: &[f32; 6]) {
-    let (sa, sb) = s.split_at_mut(out.len());
-    for ((a, b), o) in sa.iter_mut().zip(sb).zip(out) {
-        let (x, y) = (*a, *b);
-        *a = x * c[2] + y * c[3] + o * c[0];
-        *b = x * c[4] + y * c[5] + o * c[1];
+    let [p, q, m00, m01, m10, m11] = *c;
+    let (a, b) = s.split_at_mut(out.len());
+    for (i, &y) in out.iter().take(b.len()).enumerate() {
+        (a[i], b[i]) = (a[i] * m00 + b[i] * m01 + y * p, a[i] * m10 + b[i] * m11 + y * q);
     }
 }
 
@@ -553,69 +619,46 @@ unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], w: f32) {
     }
 }
 
-pub fn rms_norm_heads(x: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize, eps: f32) {
-    for h in 0..n_heads {
-        let sl = &mut x[h * head_dim..(h + 1) * head_dim];
-        let ss: f32 = sl.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
-        let sc = 1.0 / (ss + eps).sqrt();
-        for d in 0..head_dim {
-            sl[d] = sl[d] * sc * w[d];
-        }
+/// Shift a channel after consuming its ordered dot product. ShortConv adds
+/// the current tap first, whereas the state-space convolution adds it last.
+fn history_dot(history: &mut [f32], kernel: &[f32], sample: f32, initial: f32) -> f32 {
+    let sum = history.iter().zip(kernel).fold(initial, |acc, (x, w)| acc + x * w);
+    if !history.is_empty() {
+        history.copy_within(1.., 0);
+        *history.last_mut().unwrap() = sample;
     }
+    sum
 }
 
-/// LFM2 ShortConv: bcx has [B (E), C (E), X (E)]; state has [E, d_conv] where d_conv = l_cache - 1;
-/// conv_w has [E, l_cache] (ne[0] = l_cache contiguous per channel).
 pub fn shortconv_step(bcx: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut [f32], n_embd: usize, l_cache: usize) {
-    if l_cache == 0 {
-        out[..n_embd].fill(0.0);
+    let result = &mut out[..n_embd];
+    let Some(delay) = l_cache.checked_sub(1) else {
+        result.fill(0.0);
         return;
-    }
-    let d_conv = l_cache - 1;
-    let b = &bcx[0..n_embd];
-    let c = &bcx[n_embd..2 * n_embd];
-    let x = &bcx[2 * n_embd..3 * n_embd];
-    for e in 0..n_embd {
-        let bx_cur = b[e] * x[e];
-        let w = &conv_w[e * l_cache..(e + 1) * l_cache];
-        let mut acc = bx_cur * w[d_conv];
-        if d_conv > 0 {
-            let st = &mut state[e * d_conv..(e + 1) * d_conv];
-            for t in 0..d_conv {
-                acc += st[t] * w[t];
-            }
-            for t in 0..d_conv - 1 {
-                st[t] = st[t + 1];
-            }
-            st[d_conv - 1] = bx_cur;
-        }
-        out[e] = c[e] * acc;
+    };
+    let (b, cx) = bcx.split_at(n_embd);
+    let (c, input) = cx.split_at(n_embd);
+    for (i, dst) in result.iter_mut().enumerate() {
+        let sample = b[i] * input[i];
+        let kernel = &conv_w[i * l_cache..][..l_cache];
+        let history = &mut state[i * delay..][..delay];
+        *dst = c[i] * history_dot(history, kernel, sample, sample * kernel[delay]);
     }
 }
 
-/// Qwen3.5 SSM causal depthwise 1D conv + SiLU over `channels` channels, kernel size `k_conv` (4).
 pub fn ssm_conv_silu(x: &[f32], conv_w: &[f32], state: &mut [f32], out: &mut [f32], channels: usize, k_conv: usize) {
     assert!(k_conv >= 2, "ssm_conv_silu needs k_conv >= 2");
-    let d_conv = k_conv - 1;
-    for ch in 0..channels {
-        let st = &mut state[ch * d_conv..(ch + 1) * d_conv];
-        let w = &conv_w[ch * k_conv..(ch + 1) * k_conv];
-        let mut acc = 0f32;
-        for t in 0..d_conv {
-            acc += st[t] * w[t];
-        }
-        acc += x[ch] * w[d_conv];
-        for t in 0..d_conv - 1 {
-            st[t] = st[t + 1];
-        }
-        st[d_conv - 1] = x[ch];
-        out[ch] = acc / (1.0 + (-acc).exp());
+    let delay = k_conv - 1;
+    let history = state[..channels * delay].chunks_exact_mut(delay);
+    let kernels = conv_w[..channels * k_conv].chunks_exact(k_conv);
+    for ((samples, taps), (&input, dst)) in history.zip(kernels).zip(x[..channels].iter().zip(&mut out[..channels])) {
+        let past = history_dot(samples, taps, input, 0.0);
+        *dst = silu(past + input * taps[delay]);
     }
 }
 
-/// Qwen3.5 Gated DeltaNet autoregressive step.
-/// `qkv` = [Q (n_k_heads*dk), K (n_k_heads*dk), V (n_v_heads*dv)], dk == dv == head_dim.
-/// `state` = [n_v_heads, dv, dk] (row j = v_dim, col i = k_dim).
+/// Apply the decayed rank-one update, then read each updated row with the
+/// query. A tiled group of value heads shares one normalized key/query pair.
 pub fn deltanet_step(
     qkv: &[f32],
     alpha: &[f32],
@@ -629,118 +672,184 @@ pub fn deltanet_step(
     head_dim: usize,
     eps: f32,
 ) {
-    let k_total = n_k_heads * head_dim;
-    let q_all = &qkv[0..k_total];
-    let k_all = &qkv[k_total..2 * k_total];
-    let v_all = &qkv[2 * k_total..2 * k_total + n_v_heads * head_dim];
-    let q_scale = 1.0 / (head_dim as f32).sqrt();
-
-    let mut q_norm = vec![0f32; head_dim];
-    let mut k_norm = vec![0f32; head_dim];
-    for h in 0..n_v_heads {
-        let kh = h % n_k_heads;
-        let qh = &q_all[kh * head_dim..(kh + 1) * head_dim];
-        let kh_v = &k_all[kh * head_dim..(kh + 1) * head_dim];
-        let q_inv = 1.0 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt() * q_scale;
-        let k_inv = 1.0 / (kh_v.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
-        for i in 0..head_dim {
-            q_norm[i] = qh[i] * q_inv;
-            k_norm[i] = kh_v[i] * k_inv;
+    if n_v_heads == 0 || head_dim == 0 {
+        return;
+    }
+    assert!(n_k_heads > 0);
+    let (queries, kv) = qkv.split_at(n_k_heads * head_dim);
+    let (keys, values) = kv.split_at(queries.len());
+    let mut scratch = vec![0.0; 2 * head_dim];
+    let (q, k) = scratch.split_at_mut(head_dim);
+    let normalize = |src: &[f32], dst: &mut [f32], factor: f32| {
+        let scale = (dot_f32_scalar(src, src) + eps).sqrt().recip() * factor;
+        for (to, x) in dst.iter_mut().zip(src) {
+            *to = x * scale;
         }
-        let ab = alpha[h] + dt_bias[h];
-        let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
-        let g = (sp * ssm_a[h]).exp();
-        let b = 1.0 / (1.0 + (-beta[h]).exp());
-
-        let sh = &mut state[h * head_dim * head_dim..(h + 1) * head_dim * head_dim];
-        let vh = &v_all[h * head_dim..(h + 1) * head_dim];
-        let oh = &mut out[h * head_dim..(h + 1) * head_dim];
-        for j in 0..head_dim {
-            let row = &mut sh[j * head_dim..(j + 1) * head_dim];
-            let mut sk = 0f32;
-            for i in 0..head_dim {
-                row[i] *= g;
-                sk += row[i] * k_norm[i];
+    };
+    let query_gain = (head_dim as f32).sqrt().recip();
+    for group in 0..n_k_heads.min(n_v_heads) {
+        let start = group * head_dim;
+        normalize(&queries[start..][..head_dim], q, query_gain);
+        normalize(&keys[start..][..head_dim], k, 1.0);
+        for head in (group..n_v_heads).step_by(n_k_heads) {
+            let input = alpha[head] + dt_bias[head];
+            let step = if input > 20.0 { input } else { (1.0 + input.exp()).ln() };
+            let decay = (step * ssm_a[head]).exp();
+            let rate = sigmoid(beta[head]);
+            let start = head * head_dim;
+            let matrix = &mut state[start * head_dim..][..head_dim * head_dim];
+            for (offset, row) in matrix.chunks_exact_mut(head_dim).enumerate() {
+                let mut prediction = 0.0;
+                for (cell, key) in row.iter_mut().zip(k.iter()) {
+                    *cell *= decay;
+                    prediction += *cell * key;
+                }
+                let correction = (values[start + offset] - prediction) * rate;
+                let mut readout = 0.0;
+                for ((cell, key), query) in row.iter_mut().zip(k.iter()).zip(q.iter()) {
+                    *cell += key * correction;
+                    readout += *cell * query;
+                }
+                out[start + offset] = readout;
             }
-            let dj = (vh[j] - sk) * b;
-            let mut o_j = 0f32;
-            for i in 0..head_dim {
-                row[i] += k_norm[i] * dj;
-                o_j += row[i] * q_norm[i];
-            }
-            oh[j] = o_j;
         }
-    }
-}
-
-pub fn gated_rms_norm_heads(x: &[f32], w: &[f32], z: &[f32], out: &mut [f32], n_heads: usize, head_dim: usize, eps: f32) {
-    for h in 0..n_heads {
-        let base = h * head_dim;
-        let ss: f32 = x[base..base + head_dim].iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
-        let sc = 1.0 / (ss + eps).sqrt();
-        for d in 0..head_dim {
-            let zv = z[base + d];
-            let silu = zv / (1.0 + (-zv).exp());
-            out[base + d] = x[base + d] * sc * w[d] * silu;
-        }
-    }
-}
-
-pub fn mul_head_sigmoid_inplace(x: &mut [f32], gate: &[f32], n_heads: usize, head_dim: usize) {
-    for h in 0..n_heads {
-        let s = 1.0 / (1.0 + (-gate[h]).exp());
-        for d in 0..head_dim {
-            x[h * head_dim + d] *= s;
-        }
-    }
-}
-
-pub fn mul_sigmoid_inplace(x: &mut [f32], gate: &[f32]) {
-    for (a, &g) in x.iter_mut().zip(gate) {
-        *a *= 1.0 / (1.0 + (-g).exp());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn imrope_with_equal_positions_is_plain_neox_rope() {
-        let (heads, hd) = (2usize, 128usize);
-        let v: Vec<f32> = (0..heads * hd).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
-        let (mut a, mut b) = (v.clone(), v.clone());
-        rope_ext(&mut a, None, heads, hd, hd, 1234, 5e6, 1);
-        rope_imrope(&mut b, heads, hd, hd, [1234; 4], [24, 20, 20, 0], 5e6);
-        for (x, y) in a.iter().zip(&b) {
-            assert!((x - y).abs() < 1e-6);
-        }
-        // An image token (e = 0) leaves the last interleaved pairs unrotated, and h/w differ from t.
-        let mut c = v.clone();
-        rope_imrope(&mut c, heads, hd, hd, [10, 13, 17, 0], [24, 20, 20, 0], 5e6);
-        assert!(c.iter().zip(&v).any(|(x, y)| (x - y).abs() > 1e-3));
-        assert_eq!(c[61], v[61]); // pair 61 uses e = 0
+    use super::*;
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() <= 2e-6, "{a} vs {b}");
     }
 
-    use super::*;
     #[test]
-    fn rms_norm_unit() {
-        let x = [3.0f32, 4.0];
-        let mut o = [0.0; 2];
-        rms_norm(&x, &[1.0, 1.0], &mut o, 0.0);
-        let r = (12.5f32).sqrt();
-        assert!((o[0] - 3.0 / r).abs() < 1e-6 && (o[1] - 4.0 / r).abs() < 1e-6);
+    fn residual_tail_and_head_boundaries() {
+        let values = [3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 12.0];
+        let mut out = [-1.0; 4];
+        rms_norm(&values, &[1.0, 2.0], &mut out, 0.0);
+        close(out[0], 9.0 / 13.0);
+        close(out[1], 24.0 / 13.0);
+        assert_eq!(out[2..], [-1.0; 2]);
+        let mut x = [1.0, 1.0, -4.0, 4.0, 100.0];
+        rms_norm_heads(&mut x, &[2.0, 3.0], 2, 2, 0.0);
+        assert_eq!(x, [2.0, 3.0, -2.0, 3.0, 100.0]);
     }
+
     #[test]
-    fn rope_pos0_identity_and_norm_preserved() {
-        let mut v: Vec<f32> = (0..16).map(|i| i as f32 * 0.1 - 0.5).collect();
-        let orig = v.clone();
-        rope(&mut v, 2, 8, 8, 0, 10000.0, 0);
-        assert_eq!(v, orig);
-        rope(&mut v, 2, 8, 6, 5, 10000.0, 1);
-        let n0: f32 = orig.iter().map(|a| a * a).sum();
-        let n1: f32 = v.iter().map(|a| a * a).sum();
-        assert!((n0 - n1).abs() < 1e-4);
-        assert_eq!(v[6], orig[6]); // dims beyond n_rot untouched
+    fn signed_transform_matches_sylvester_matrix() {
+        for width in [1usize, 2, 4, 8, 16, 32, 64, 128, 256] {
+            let input: Vec<_> = (0..2 * width).map(|i| (i % 9) as f32 - 4.0).collect();
+            let signs: Vec<_> = (0..input.len()).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect();
+            let mut y = input.clone();
+            hadamard_forward(&mut y, Some(&signs), width);
+            for (index, &actual) in y.iter().enumerate() {
+                let row = index % width;
+                let start = index - row;
+                let sum: f32 = (0..width)
+                    .map(|col| {
+                        let value = input[start + col] * signs[start + col];
+                        if (row & col).count_ones() % 2 == 0 {
+                            value
+                        } else {
+                            -value
+                        }
+                    })
+                    .sum();
+                assert_eq!(actual, sum * (width as f32).sqrt().recip());
+            }
+            hadamard_inverse(&mut y, Some(&signs), width);
+            for (actual, expected) in y.into_iter().zip(input) {
+                close(actual, expected);
+            }
+        }
     }
+
+    #[test]
+    fn projections_cover_erf_tanh_and_clamping() {
+        let x = [-1.0, 0.0, 1.0];
+        let mut out = [0.0; 3];
+        for (f, expected) in [
+            (geglu as fn(&[f32], &[f32], &mut [f32]), 0.841192),
+            (geglu_erf, 0.8413447),
+            (swiglu, 0.7310586),
+        ] {
+            f(&x, &[1.0; 3], &mut out);
+            close(out[0], expected - 1.0);
+            assert_eq!(out[1], 0.0);
+            close(out[2], expected);
+        }
+        swiglu_oai(&[-4.0, 4.0, 3.0], &[0.0, -3.0, 4.0], &mut out, 0.0, 1.0);
+        assert_eq!(out, [-2.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn rotation_crosses_tiles_and_preserves_suffixes() {
+        let mut factors = [2.0; 258];
+        factors[257] = 1.25;
+        let (sin, cos) = 1.5f32.sin_cos();
+        for mode in [0, 1] {
+            let mut x = [1.0; 516];
+            rope_ext(&mut x, Some(&factors), 1, 516, 514, 3, 1.0, mode);
+            for i in 0..257 {
+                let (a, b) = if mode == 0 { (i * 2, i * 2 + 1) } else { (i, i + 257) };
+                close(x[a], (cos - sin) * 1.25);
+                close(x[b], (cos + sin) * 1.25);
+            }
+            assert_eq!(x[514..], [1.0, 1.0]);
+        }
+        let mut row = [1.0; 8];
+        rope_imrope(&mut row, 1, 8, 8, [1, 2, -3, 0], [1; 4], 1.0);
+        for (i, angle) in [1.0f32, 2.0, -3.0, 0.0].into_iter().enumerate() {
+            let (s, c) = angle.sin_cos();
+            close(row[i], c - s);
+            close(row[i + 4], c + s);
+        }
+    }
+
+    #[test]
+    fn history_and_tiled_value_heads_advance_once_per_step() {
+        let mut history = [1.0, 2.0];
+        let mut y = [0.0; 2];
+        shortconv_step(&[3.0, 2.0, 4.0], &[1.0, 2.0, 3.0], &mut history, &mut y, 1, 3);
+        assert_eq!(history, [2.0, 12.0]);
+        assert_eq!(y[0], 82.0);
+        let mut state = [0.0; 2];
+        let zeros = [0.0; 2];
+        for expected in [[1.0, 2.0], [1.5, 3.0]] {
+            deltanet_step(
+                &[1.0, 1.0, 2.0, 4.0],
+                &zeros,
+                &zeros,
+                &zeros,
+                &zeros,
+                &mut state,
+                &mut y,
+                1,
+                2,
+                1,
+                0.0,
+            );
+            assert_eq!(state, expected);
+            assert_eq!(y, expected);
+        }
+    }
+
+    #[test]
+    fn two_stream_identity_mix_and_balanced_route() {
+        let mut streams = [1.0, 2.0, 3.0, 4.0];
+        let mut x = [0.0; 2];
+        let weights = [0.0; 32];
+        let mix = two_stream_route(&streams, &weights, &[0.0; 4], 1, 1.0, &mut x);
+        assert_eq!(x, [2.0, 3.0]);
+        assert_eq!(mix, [1.0, 1.0, 1.0, 0.0, 0.0, 1.0]);
+        let balanced = two_stream_route(&streams, &weights, &[0.0; 8], 3, 1.0, &mut x);
+        assert_eq!(balanced, [1.0, 1.0, 0.5, 0.5, 0.5, 0.5]);
+        two_stream_merge(&mut streams, &x, &balanced);
+        assert_eq!(streams, [4.0, 6.0, 4.0, 6.0]);
+    }
+
     #[test]
     fn attention_single_key_returns_value() {
         let (nh, nkv, hd) = (4, 2, 4);

@@ -2,6 +2,18 @@
 use super::check_matmul;
 use crate::*;
 
+// Both single-input kernels cover four matrix rows per group. A 262,144-row
+// vocabulary already exceeds Vulkan's guaranteed 65,535 workgroups along X.
+fn matvec_windows(w_off: u64, x_off: u64, y_off: u64, k: u32, m: u32, stride: u32) -> impl Iterator<Item = ([u32; 7], u32)> {
+    const ROWS: u32 = 4 * 65_535;
+    (0..m).step_by(ROWS as usize).map(move |first| {
+        let rows = (m - first).min(ROWS);
+        let w = off_u32(w_off + u64::from(first) * u64::from(stride));
+        let y = off_u32(y_off + u64::from(first));
+        ([w, off_u32(x_off), y, k, rows, stride, 1], rows.div_ceil(4))
+    })
+}
+
 impl<'a> Recorder<'a> {
     fn try_qmv_wg(
         &mut self,
@@ -52,75 +64,36 @@ impl<'a> Recorder<'a> {
         if self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
-        // Same kernel as the 2..8-token path (qmm) so MTP verification reproduces single-token
-        // decode bit for bit (speculative decoding stays lossless). Large matrices already take
-        // the int8 path above; this only affects small / Q8_0 ones.
+        // Use the same arithmetic as batch verification where the row layout permits it.
         if k.is_multiple_of(32) && (!matches!(ty, WType::BF16 | WType::F16 | WType::F32) || w_off.is_multiple_of(16)) {
-            let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
-            let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
-            self.dispatch_raw(
-                p,
-                &[w.buf, x.buf, y.buf, self.ctx.iq_buf],
-                bytemuck::cast_slice(&pc),
-                m.div_ceil(4),
-                1,
-                1,
-            );
-            return;
+            self.qmv_one_row(ty, w, w_off, x, x_off, y, y_off, k, m);
+        } else {
+            self.qmv_classic(ty, w, w_off, x, x_off, y, y_off, k, m);
         }
-        self.qmv_classic(ty, w, w_off, x, x_off, y, y_off, k, m);
     }
 
-    /// The hand-written per-format single-token matvec shaders (reference implementation).
+    fn qmv_one_row(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
+        let inputs = [w.buf, x.buf, y.buf, self.ctx.iq_buf];
+        let pipeline = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
+        for (shape, groups) in matvec_windows(w_off, x_off, y_off, k, m, ty.row_bytes(k)) {
+            self.dispatch_raw(pipeline, &inputs, bytemuck::cast_slice(&shape), groups, 1, 1);
+        }
+    }
+
+    /// Single-token matvec with FP32 activations, independent of integer-dot settings.
+    /// Plain floating-point weights can have odd widths or non-vector-aligned offsets.
     pub fn qmv_classic(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
         check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, 1);
-        let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k)];
-        let gx = match ty {
-            WType::IQ2XS => m.div_ceil(16),
-            _ => m.div_ceil(4),
+        let pipeline = match ty {
+            WType::F32 => &self.ctx.pipelines.qmv_f32,
+            WType::F16 => &self.ctx.pipelines.qmv_f16,
+            WType::BF16 => &self.ctx.pipelines.qmv_bf16,
+            // All supported quantized blocks span a multiple of 32 values. The
+            // one-row kernel reads packed weights directly and leaves X intact.
+            _ => return self.qmv_one_row(ty, w, w_off, x, x_off, y, y_off, k, m),
         };
-        let (pipe, needs_iq) = match ty {
-            WType::F32 => (&self.ctx.pipelines.qmv_f32, false),
-            WType::F16 => (&self.ctx.pipelines.qmv_f16, false),
-            WType::BF16 => (&self.ctx.pipelines.qmv_bf16, false),
-            WType::Q8_0 => (&self.ctx.pipelines.qmv_q8_0, false),
-            WType::Q4_0 => (&self.ctx.pipelines.qmv_q4_0, false),
-            WType::Q5_0 => (&self.ctx.pipelines.qmv_q5_0, false),
-            WType::Q5_1 => (&self.ctx.pipelines.qmv_q5_1, false),
-            WType::Q4K => (&self.ctx.pipelines.qmv_q4_k, false),
-            WType::Q5K => (&self.ctx.pipelines.qmv_q5_k, false),
-            WType::Q6K => (&self.ctx.pipelines.qmv_q6_k, false),
-            WType::Q2K => (&self.ctx.pipelines.qmv_q2_k, false),
-            WType::Q3K => (&self.ctx.pipelines.qmv_q3_k, false),
-            WType::IQ2XXS => (&self.ctx.pipelines.qmv_iq2_xxs, true),
-            WType::IQ2XS => (&self.ctx.pipelines.qmv_iq2_xs, true),
-            WType::IQ2S => (&self.ctx.pipelines.qmv_iq2_s, true),
-            WType::IQ3XXS => (&self.ctx.pipelines.qmv_iq3_xxs, true),
-            WType::IQ3S => (&self.ctx.pipelines.qmv_iq3_s, true),
-            WType::IQ1S => (&self.ctx.pipelines.qmv_iq1_s, true),
-            WType::IQ1M => (&self.ctx.pipelines.qmv_iq1_m, true),
-            WType::IQ4NL => (&self.ctx.pipelines.qmv_iq4_nl, true),
-            WType::IQ4XS => (&self.ctx.pipelines.qmv_iq4_xs, true),
-            WType::NVFP4 => (&self.ctx.pipelines.qmv_nvfp4, false),
-            WType::PTQ1_0 => (&self.ctx.pipelines.qmv_ptq1_0, false),
-            WType::MXFP4 => {
-                let pc = [off_u32(w_off), off_u32(x_off), off_u32(y_off), k, m, ty.row_bytes(k), 1];
-                let p = &self.ctx.pipelines.qmvm[qmmt_index(ty)];
-                self.dispatch_raw(
-                    p,
-                    &[w.buf, x.buf, y.buf, self.ctx.iq_buf],
-                    bytemuck::cast_slice(&pc),
-                    m.div_ceil(4),
-                    1,
-                    1,
-                );
-                return;
-            }
-        };
-        if needs_iq {
-            self.dispatch_raw(pipe, &[w.buf, x.buf, y.buf, self.ctx.iq_buf], bytemuck::cast_slice(&pc), gx, 1, 1);
-        } else {
-            self.dispatch_raw(pipe, &[w.buf, x.buf, y.buf], bytemuck::cast_slice(&pc), gx, 1, 1);
+        for (shape, groups) in matvec_windows(w_off, x_off, y_off, k, m, ty.row_bytes(k)) {
+            self.dispatch_raw(pipeline, &[w.buf, x.buf, y.buf], bytemuck::cast_slice(&shape[..6]), groups, 1, 1);
         }
     }
 
@@ -652,5 +625,20 @@ impl<'a> Recorder<'a> {
         for b in 0..batch {
             self.qmv(ty, w, w_off, x, x_off + (b * k) as u64, y, y_off + (b * m) as u64, k, m);
         }
+    }
+}
+
+#[test]
+fn matvec_windows_preserve_offsets_across_the_dispatch_limit() {
+    let stride = WType::IQ2XS.row_bytes(256);
+    let first = 262_140;
+    for tail in [0, 1, 4, 5] {
+        let mut windows = matvec_windows(37, 11, 19, 256, first + tail, stride);
+        assert_eq!(windows.next(), Some(([37, 11, 19, 256, first, stride, 1], 65_535)));
+        if tail != 0 {
+            let shape = [37 + first * stride, 11, 19 + first, 256, tail, stride, 1];
+            assert_eq!(windows.next(), Some((shape, tail.div_ceil(4))));
+        }
+        assert_eq!(windows.next(), None);
     }
 }

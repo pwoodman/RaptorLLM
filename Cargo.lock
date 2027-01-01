@@ -3295,6 +3295,7 @@ name = "raptor-cpu"
 version = "0.19.0"
 dependencies = [
  "half",
+ "raptor-blood",
  "raptor-gguf",
  "rayon",
 ]
@@ -3307,6 +3308,7 @@ dependencies = [
  "half",
  "libc",
  "libloading",
+ "libm",
  "opus-decoder",
  "raptor-blood",
  "raptor-cpu",

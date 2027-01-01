@@ -1,0 +1,52 @@
+namespace raptor
+
+// Dense rows cross the ABI once, including optional convolution bias.
+@export("raptor_encoder_gelu")
+pub fn encoder_gelu(mut values: [f32], bias: [f32]) -> bool {
+    if bias.len() != 0 && bias.len() != values.len() { return false }
+    for i in 0..values.len() {
+        let x = if bias.len() == 0 { values[i] } else { values[i] + bias[i] }
+        values[i] = (0.5f32 * x) * (1.0f32 + std.f32.erf(x * 0.7071067811865475f32))
+    }
+    true
+}
+
+// Population variance. Retain ordered f32 reductions for encoder parity.
+// An empty affine pair selects unit-weight RMS normalization for media.
+@export("raptor_encoder_norm")
+pub fn encoder_norm(input: [f32], gain: [f32], shift: [f32], eps: f32, mut dst: [f32]) -> bool {
+    let width = input.len()
+    let center = gain.len() != 0
+    if width != dst.len() || gain.len() != shift.len() || (center && gain.len() != width) { return false }
+    if width == 0 { return true }
+    let mean = 0.0f32
+    if center {
+        for value in input { mean += value }
+        mean /= width.to_f32()
+    }
+    let energy = 0.0f32
+    for i in 0..width {
+        let d = input[i] - mean
+        dst[i] = d
+        energy += d * d
+    }
+    let inv = 1.0f32 / std.f32.sqrt(eps + energy / width.to_f32())
+    for i in 0..width {
+        let y = dst[i] * inv
+        dst[i] = if center { y * gain[i] + shift[i] } else { y }
+    }
+    true
+}
+
+test "encoder affine operation, empty bias and rejected partial rows" {
+    let row = [1.0f32, 3.0f32]
+    let data = [0.0f32; 2]
+    assert encoder_norm(row, [2.0f32, 3.0f32], [1.0f32, 4.0f32], 0.0f32, mut data)
+    assert data[0] == -1.0f32 && data[1] == 7.0f32
+    assert !encoder_gelu(mut data, [4.0f32])
+    assert encoder_gelu(mut data, [1.0f32, -6.0f32])
+    assert data[0] == 0.0f32 && (data[1] - 0.84134475f32).abs() < 0.000001f32
+    let empty: Vec<f32> = []
+    assert encoder_norm(row, empty, empty, 0.0f32, mut data)
+    assert (data[0] - 0.4472136f32).abs() < 0.000001f32
+}

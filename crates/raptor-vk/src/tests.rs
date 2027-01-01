@@ -2315,6 +2315,32 @@ fn vk_decode_shapes_bench() {
     }
 }
 
+// Several Vulkan paths share the packed-weight decoder. Check their single-row
+// reference independently using the GGUF reader and double-precision products.
+fn check_float_matvec(ty: WType, weights: &[u8], input: &[f32], output: &[f32]) {
+    let width = input.len();
+    let stride = ty.row_bytes(width as u32) as usize;
+    assert_eq!(weights.len(), output.len() * stride);
+    let mut decoded = vec![0.0f32; width];
+    for (row, (packed, &value)) in weights.chunks_exact(stride).zip(output).enumerate() {
+        dequantize_row(ty.ggml(), packed, &mut decoded, width);
+        let mut exact = 0.0f64;
+        let mut magnitude = 0.0f64;
+        for (&w, &x) in decoded.iter().zip(input) {
+            let term = f64::from(w) * f64::from(x);
+            exact += term;
+            magnitude += term.abs();
+        }
+        // The subgroup reduction rounds FP32 partial sums, including rows
+        // whose positive and negative contributions nearly cancel.
+        let bound = 32.0 * f64::from(f32::EPSILON) * magnitude + 1e-6;
+        assert!(
+            exact.is_finite() && (exact - f64::from(value)).abs() <= bound,
+            "{ty:?} width={width} row={row} CPU={exact} GPU={value} bound={bound}"
+        );
+    }
+}
+
 #[test]
 fn vk_qmm_grouped_matches_qmv() {
     let c = VkContext::new().expect("vulkan init");
@@ -2411,6 +2437,20 @@ fn vk_qmm_grouped_matches_qmv() {
         let mut yr = vec![0f32; n_ent * m];
         c.download(&by_g, 0, bytemuck::cast_slice_mut(&mut yg)).unwrap();
         c.download(&by_r, 0, bytemuck::cast_slice_mut(&mut yr)).unwrap();
+        let mut checked = vec![false; n_exp];
+        for (entry, &expert) in ids.iter().enumerate() {
+            let expert = expert as usize;
+            if !checked[expert] {
+                let row = entry / n_used;
+                check_float_matvec(
+                    wt,
+                    &raw[expert * slice..(expert + 1) * slice],
+                    &x[row * k..(row + 1) * k],
+                    &yr[entry * m..(entry + 1) * m],
+                );
+                checked[expert] = true;
+            }
+        }
         if mmq && c.pipelines.coop_group.iter().any(|(ty, _)| *ty == wt) {
             let mut reference = c.begin();
             reference.set_mmq(true);
@@ -2494,6 +2534,16 @@ fn vk_qmm_grouped_matches_qmv() {
         let n = cols * nh * m;
         c.download(&by_g, 0, bytemuck::cast_slice_mut(&mut yg[..n])).unwrap();
         c.download(&by_r, 0, bytemuck::cast_slice_mut(&mut yr[..n])).unwrap();
+        for head in 0..nh {
+            let entry = (cols - 1) * nh + head;
+            let start = entry * stride;
+            check_float_matvec(
+                wt,
+                &raw[head * slice..(head + 1) * slice],
+                &xh[start..start + k],
+                &yr[entry * m..(entry + 1) * m],
+            );
+        }
         let scale = yr[..n].iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
         for i in 0..n {
             assert!(
@@ -2543,11 +2593,15 @@ fn vk_qmv_multi_matches_classic() {
         WType::IQ4XS,
         WType::IQ4NL,
         WType::NVFP4,
+        WType::PTQ1_0,
+        WType::MXFP4,
     ] {
         let rb = wt.row_bytes(k as u32) as usize;
         let raw: Vec<u8> = if wt == WType::F32 {
             let f: Vec<f32> = (0..m * k).map(|i| ((i % 19) as f32 - 9.0) * 0.04).collect();
             bytemuck::cast_slice(&f).to_vec()
+        } else if matches!(wt, WType::PTQ1_0 | WType::MXFP4) {
+            rand_weights(wt, k, m, &mut Lcg(8701))
         } else {
             (0..m * rb).map(|_| next_u8() & 0x3F).collect()
         };
@@ -2566,6 +2620,9 @@ fn vk_qmv_multi_matches_classic() {
             let mut yb = vec![0f32; n];
             c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
             c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
+            for (input, result) in x.chunks_exact(k).zip(yb.chunks_exact(m)) {
+                check_float_matvec(wt, &raw, input, result);
+            }
             for i in 0..n {
                 let tol = 1e-3 + 1e-4 * yb[i].abs();
                 assert!(
@@ -2745,6 +2802,17 @@ fn vk_qmv_id_matches_classic() {
         let mut yb = vec![0f32; count * m];
         c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
         c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
+        if !int8 {
+            for (slot, &expert) in ids[2..2 + count].iter().enumerate() {
+                let start = expert as usize * slice;
+                check_float_matvec(
+                    wt,
+                    &raw[start..start + slice],
+                    &x[slot * k..(slot + 1) * k],
+                    &yb[slot * m..(slot + 1) * m],
+                );
+            }
+        }
         let (abs, rel) = if int8 { (1.0, 5e-3) } else { (1e-3, 1e-4) };
         for i in 0..count * m {
             assert!(
@@ -2817,6 +2885,9 @@ fn vk_qmm_tiled_matches_qmv() {
             let mut y_qmv = vec![0f32; batch * m];
             c.download(&by_qmm, 0, bytemuck::cast_slice_mut(&mut y_qmm)).unwrap();
             c.download(&by_qmv, 0, bytemuck::cast_slice_mut(&mut y_qmv)).unwrap();
+            for token in [0, batch - 1] {
+                check_float_matvec(wt, &raw, &x[token * k..(token + 1) * k], &y_qmv[token * m..(token + 1) * m]);
+            }
             // The tiled kernel stages weights and activations as fp16 in shared memory (like
             // llama.cpp's mul_mm), so allow fp16-level error relative to the output scale. Indexing
             // bugs produce errors on the order of the scale itself.
@@ -2982,6 +3053,9 @@ fn vk_qmm_int8_matches_qmv() {
             c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
             c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
             c.download(&by_ref, 0, bytemuck::cast_slice_mut(&mut yr)).unwrap();
+            for token in [0, batch - 1] {
+                check_float_matvec(wt, &raw, &x[token * k..(token + 1) * k], &yr[token * m..(token + 1) * m]);
+            }
             assert_eq!(ya, yb, "{wt:?}: reused quantization differs");
             // int8 activations (like llama.cpp's q8_1 MMQ): error ~ amax/254 per element.
             let scale = yr.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
@@ -3069,6 +3143,9 @@ fn vk_qmv_int8_matches_classic() {
             let mut yb = vec![0f32; batch * m];
             c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
             c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
+            for (input, result) in x.chunks_exact(k).zip(yb.chunks_exact(m)) {
+                check_float_matvec(wt, &raw, input, result);
+            }
             let scale = yb.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
             let mut sum = 0f64;
             for i in 0..batch * m {
@@ -3147,6 +3224,9 @@ fn vk_qmm_matches_qmv() {
         let mut y_qmv = vec![0f32; batch * m];
         c.download(&by_qmm, 0, bytemuck::cast_slice_mut(&mut y_qmm)).unwrap();
         c.download(&by_qmv, 0, bytemuck::cast_slice_mut(&mut y_qmv)).unwrap();
+        for (input, result) in x.chunks_exact(k).zip(y_qmv.chunks_exact(m)) {
+            check_float_matvec(wt, &raw, input, result);
+        }
         let max_abs = y_qmv.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
         let tol = 1e-2 + 2e-3 * max_abs;
         for i in 0..batch * m {
@@ -4808,5 +4888,127 @@ fn turboquant_layout_sizes_and_cache_labels() {
                 assert_ne!(mode.label(gtt), KvMode::HK4V2.label(gtt));
             }
         }
+    }
+}
+
+mod routed_rows {
+    use super::*;
+
+    fn device<T: bytemuck::Pod>(data: &[T]) -> Buffer {
+        let c = ctx();
+        let bytes = bytemuck::cast_slice(data);
+        let buf = c.create_device_buffer(bytes.len() as u64).unwrap();
+        c.upload(&buf, 0, bytes).unwrap();
+        buf
+    }
+
+    fn compare(buf: &Buffer, n: usize, expected: impl Fn(usize) -> f32) {
+        let mut values = vec![0f32; n];
+        ctx().download(buf, 0, bytemuck::cast_slice_mut(&mut values)).unwrap();
+        for (i, actual) in values.into_iter().enumerate() {
+            let want = expected(i);
+            assert!((actual - want).abs() <= 2e-6 * (1.0 + want.abs()), "{i}: {actual} vs {want}");
+        }
+    }
+
+    #[test]
+    fn ordered_experts_with_slot_offset_and_optional_scales() {
+        let c = ctx();
+        let weights = device(&[99f32, 0.25, 0.75, 0.5, 0.5]);
+        let ids = device(&[99u32, 1, 0, 0, 1]);
+        let scales = device(&[-1f32, 2.]);
+        for n in [259usize, 1028] {
+            let source: Vec<f32> = (0..4 * n).map(|i| (i % 113) as f32).collect();
+            let b = device(&source);
+            let a = device(&vec![1f32; 2 * n + 8]);
+            let mut cmd = c.begin();
+            cmd.add_scaled_id_tokens(&a, 16, &b, 0, &weights, n as u32, 1, 2, false, 2);
+            cmd.finish_and_wait().unwrap();
+            compare(&a, 2 * n + 8, |j| {
+                if !(4..2 * n + 4).contains(&j) {
+                    return 1.0;
+                }
+                let i = j - 4;
+                if i < n {
+                    1. + source[i] * 0.25 + source[i + n] * 0.75
+                } else {
+                    1. + 0.5 * (source[i + n] + source[i + 2 * n])
+                }
+            });
+            let mut cmd = c.begin();
+            cmd.add_scaled_exp_id_tokens(&a, &b, &weights, &ids, &scales, n as u32, 1, 2, true, 2);
+            cmd.finish_and_wait().unwrap();
+            compare(&a, 2 * n, |i| {
+                if i < n {
+                    0.5 * source[i] - 0.75 * source[i + n]
+                } else {
+                    source[i + 2 * n] - 0.5 * source[i + n]
+                }
+            });
+            let mut cmd = c.begin();
+            cmd.add_bias_id(&a, 0, &b, &ids, 1, 2, n as u32);
+            cmd.finish_and_wait().unwrap();
+            compare(&a, 2 * n, |i| {
+                if i < n {
+                    0.5 * source[i] + 0.25 * source[i + n]
+                } else {
+                    source[i + 2 * n] - 0.5 * source[i + n] + source[i - n]
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn stream_injection_has_separate_token_and_stream_axes() {
+        let c = ctx();
+        let gates = [-2f32, 1., 0., -1., 3., -0.5];
+        let g = device(&gates);
+        for n in [257usize, 1028] {
+            let input: Vec<f32> = (0..2 * n).map(|j| (j % 17) as f32).collect();
+            let x = device(&input);
+            let y = device(&vec![2f32; 2 * n]);
+            for extra in [false, true] {
+                let out = device(&vec![1f32; 6 * n]);
+                let mut cmd = c.begin();
+                if extra {
+                    cmd.hc_combine_add_batch(&out, &x, &y, &g, n as u32, 3, 2);
+                } else {
+                    cmd.hc_combine_batch(&out, &x, &g, n as u32, 3, 2);
+                }
+                cmd.finish_and_wait().unwrap();
+                compare(&out, 6 * n, |i| {
+                    let value = input[i / (3 * n) * n + i % n] + if extra { 2. } else { 0. };
+                    1. + value * 2. / (1. + (-gates[i / n]).exp())
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn gated_rows_column_weights_and_offset_copy() {
+        let c = ctx();
+        let g = [-2f32, 1., 0., -1., 3., -0.5];
+        let gains = device(&g);
+        let host: Vec<f32> = (0..6 * 129).map(|j| (j % 17) as f32 * 0.125).collect();
+        let src = device(&host);
+        let x = device(&vec![-1f32; host.len() + 1]);
+        let mut cmd = c.begin();
+        cmd.copy(&src, 4, &x, 8, (host.len() - 1) as u32);
+        cmd.finish_and_wait().unwrap();
+        compare(&x, host.len() + 1, |i| if i < 2 { -1. } else { host[i - 1] });
+        let mut cmd = c.begin();
+        cmd.mul_cols_act(&x, 8, Some(&gains), (host.len() - 1) as u32, 6, 0.5, true);
+        cmd.finish_and_wait().unwrap();
+        compare(&x, host.len() + 1, |i| {
+            if i < 2 {
+                return -1.;
+            }
+            let value = host[i - 1] * 0.5 * g[(i - 2) % 6];
+            value / (1. + (-value).exp())
+        });
+        let mut cmd = c.begin();
+        cmd.mul_head_sigmoid_batch(&src, &gains, 3, 129, 2);
+        cmd.finish_and_wait().unwrap();
+        compare(&src, host.len(), |i| host[i] / (1. + (-g[i / 129]).exp()));
     }
 }

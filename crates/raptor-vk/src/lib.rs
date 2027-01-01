@@ -4,6 +4,8 @@ mod buffer;
 mod context;
 mod copyq;
 pub mod kv_extra;
+#[cfg(test)]
+mod normalize_gates_tests;
 mod pipelines;
 mod profile;
 mod recorder;

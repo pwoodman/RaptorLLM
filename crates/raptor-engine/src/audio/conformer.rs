@@ -61,7 +61,7 @@ impl Norm {
         let d = self.w.len();
         let mut y = vec![0f32; x.len()];
         y.par_chunks_mut(d).zip(x.par_chunks(d)).for_each(|(o, r)| match &self.b {
-            Some(b) => o.copy_from_slice(&crate::nn::layer_norm(r, &self.w, b, eps)),
+            Some(b) => crate::nn::normalize(r, &self.w, b, eps, o),
             None => {
                 o.copy_from_slice(r);
                 rms(o, &self.w, eps);

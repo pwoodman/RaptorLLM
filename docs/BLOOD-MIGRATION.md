@@ -26,6 +26,11 @@ Names in the Blood column refer to modules in the [shared package](../crates/rap
 
 | Component | Blood ownership | Remaining implementation, duplicate paths and prerequisites | Verification |
 | --- | --- | --- | --- |
+| CPU tensors | `cpu_ops` uses SIMD for RMS normalization and signed Walsh transforms. | Rust dispatches slices, handles attention and retains transcendental operations for numerical agreement. | Check row tails, head boundaries, inverse transforms and scalar comparisons in the CPU library tests. |
+| Model layout and conversion | `model_config` walks each layer and validates expert geometry. `matrix` checks a named adapter range. `shrink` selects projections, computes savings and chooses output suffixes. | Rust decodes GGUF metadata, indexes JSON records, synchronizes seek/read and streams quantization windows. | Exercise geometry boundaries, concurrent BF16/F32 reads and synthetic conversion with both feature sets. |
+| Speech and media | `audio_features` handles framing, mel filters, packing and standardization. `asr` detects pauses, loops and transcript boundaries. `encoder_math` handles GELU and normalization. `media` expands prompt positions, keys and rotary offsets. | Audio codecs, FFT, scalar log conversion, encoder graphs, device buffers and host prefill calls remain native. | Test padded and short waveforms, silence, token fragments, grid extents and cache reuse inside a media span. |
+| Diffusion | `diffusion` samples CPU rows, advances per-request noise, ranks entropy and decides convergence. `canvas_gpu` checks page counts, allocation sizes and position limits before upload. | The host owns model outputs, embeddings and dispatch. GPU selection runs in a compute shader. | Exercise fixed seeds, masked logits, entropy ties and stopping limits. |
+| Document and turn policy | `server_policy` chooses one-shot reasoning mode and validates document fields, spreadsheet gaps, image filters and expansion limits. | Rust owns XML and PDF parsing, codecs, buffers and response assembly. | Run server document, malicious input and response fixtures. |
 | Recurrent checkpoints | `checkpoints` computes rolling page keys and ordered prefill snapshot positions. | [Cache host](../crates/raptor-engine/src/engine/prefix.rs) stores executor state, skips existing entries and evicts by budget. | Page and interval boundaries, high token IDs, partial prefixes and cached offsets against the Rust reference. |
 | Starter suggestions and About | `starter` applies fit thresholds and selects alternatives. `desktop` validates backend labels and versions. | [Catalogue](../crates/raptor-server/src/starter.rs) decodes headers and supplies placement reports. [About](../crates/raptor-app/src/desktop/about.rs) draws the window. | Memory and disk boundaries, shared GPU and CPU cases, vision fallback and unknown backend strings. |
 | Solo prompt evaluation | `prefill` merges recurrent, edit and turn checkpoints, splits non-interruptible work, chooses MTP tail collection and submits segments. | Rust [generate](../crates/raptor-engine/src/engine/generate.rs) supplies snapshots, images, page handles, request checks and warm-up calls. [Round](../crates/raptor-engine/src/engine/round.rs) retains a Rust segment scheduler. | Segment parity across cache offsets and chunk sizes, malformed boundaries, aborted submission and retry, [control tests](../crates/raptor-engine/src/engine/control_tests.rs). |
@@ -82,31 +87,35 @@ Portable inference includes shared execution policy, model loading, tokenizer, K
 
 | Scope | Files | Lines | Blood files | Blood lines | Blood share of lines |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Portable inference | 115 | 63,272 | 29 | 4,450 | 7.03% |
-| Executors and native interfaces | 39 | 35,357 | 0 | 0 | 0.00% |
-| GPU backends and shader source | 190 | 43,816 | 0 | 0 | 0.00% |
-| CLI, API and application logic | 63 | 27,458 | 12 | 1,153 | 4.20% |
-| Desktop and distribution | 29 | 12,156 | 5 | 834 | 6.86% |
-| Development, tests and build | 127 | 26,887 | 3 | 608 | 2.26% |
-| Overall inference including GPU | 344 | 142,445 | 29 | 4,450 | 3.12% |
-| Application including desktop | 92 | 39,614 | 17 | 1,987 | 5.02% |
-| All inventoried project source | 563 | 208,946 | 49 | 7,045 | 3.37% |
+| Portable inference | 126 | 65,527 | 39 | 5,637 | 8.60% |
+| Executors and native interfaces | 39 | 35,865 | 0 | 0 | 0.00% |
+| GPU backends and shader source | 142 | 42,712 | 0 | 0 | 0.00% |
+| CLI, API and application logic | 64 | 28,030 | 13 | 1,407 | 5.02% |
+| Desktop and distribution | 29 | 12,157 | 5 | 834 | 6.86% |
+| Development, tests and build | 131 | 27,808 | 3 | 608 | 2.19% |
+| Overall inference including GPU | 307 | 144,104 | 39 | 5,637 | 3.91% |
+| Application including desktop | 93 | 40,187 | 18 | 2,241 | 5.58% |
+| All inventoried project source | 531 | 212,099 | 60 | 8,486 | 4.00% |
 
 File counts by language include build inputs and test sources.
 
-Blood 53, C 1, GLSL 162, PowerShell 3, Python 49, Rust 262, Shell 7, TOML 18, YAML 8.
+Blood 64, C 1, GLSL 114, PowerShell 3, Python 51, Rust 264, Shell 8, TOML 18, YAML 8.
 
 ## ABI index
 
-The Blood packages declare 163 named exports. Each row associates the exact export names with the Rust files declaring them. An export without a Rust declaration may be used inside Blood.
+The Blood packages declare 202 named exports. Each row associates the exact export names with the Rust files declaring them. An export without a Rust declaration may be used inside Blood.
 
 | Blood source | Rust declarations | Symbols |
 | --- | --- | --- |
 | [crates/raptor-engine/blood/architecture.blood](../crates/raptor-engine/blood/architecture.blood) | [crates/raptor-engine/src/arch.rs](../crates/raptor-engine/src/arch.rs) | `raptor_network` |
+| [crates/raptor-engine/blood/asr.blood](../crates/raptor-engine/blood/asr.blood) | [crates/raptor-engine/src/audio/asr.rs](../crates/raptor-engine/src/audio/asr.rs) | `raptor_asr_boundary`, `raptor_asr_cut`, `raptor_asr_looping`, `raptor_asr_piece`, `raptor_asr_silent` |
+| [crates/raptor-engine/blood/audio_features.blood](../crates/raptor-engine/blood/audio_features.blood) | [crates/raptor-engine/src/audio/mel.rs](../crates/raptor-engine/src/audio/mel.rs) | `raptor_audio_bands`, `raptor_audio_frame`, `raptor_audio_pack`, `raptor_audio_plan`, `raptor_audio_standardize` |
 | [crates/raptor-engine/blood/candidates.blood](../crates/raptor-engine/blood/candidates.blood) | [crates/raptor-engine/src/blood/sampler.rs](../crates/raptor-engine/src/blood/sampler.rs) | `raptor_decode_rows_v2` |
+| [crates/raptor-engine/blood/canvas_gpu.blood](../crates/raptor-engine/blood/canvas_gpu.blood) | [crates/raptor-engine/src/vk_exec/canvas.rs](../crates/raptor-engine/src/vk_exec/canvas.rs) | `raptor_canvas_end`, `raptor_canvas_grid` |
 | [crates/raptor-engine/blood/checkpoints.blood](../crates/raptor-engine/blood/checkpoints.blood) | [crates/raptor-engine/src/engine/prefix.rs](../crates/raptor-engine/src/engine/prefix.rs) | `raptor_prefix_keys`, `raptor_snap_points` |
 | [crates/raptor-engine/blood/codebook.blood](../crates/raptor-engine/blood/codebook.blood) | [crates/raptor-gguf/src/iq_tables.rs](../crates/raptor-gguf/src/iq_tables.rs) | `raptor_iq_lanes` |
 | [crates/raptor-engine/blood/commit.blood](../crates/raptor-engine/blood/commit.blood) | [crates/raptor-engine/src/engine/round.rs](../crates/raptor-engine/src/engine/round.rs) | `raptor_commit_rows` |
+| [crates/raptor-engine/blood/cpu_ops.blood](../crates/raptor-engine/blood/cpu_ops.blood) | [crates/raptor-cpu/src/ops.rs](../crates/raptor-cpu/src/ops.rs) | `raptor_cpu_hadamard`, `raptor_cpu_head_rms`, `raptor_cpu_rms` |
 | [crates/raptor-engine/blood/depth.blood](../crates/raptor-engine/blood/depth.blood) | [crates/raptor-engine/src/blood/gates.rs](../crates/raptor-engine/src/blood/gates.rs) | `raptor_chain_depth`, `raptor_choose`, `raptor_length`, `raptor_observe`, `raptor_rate`, `raptor_safe_depth` |
 | [crates/raptor-engine/blood/desktop.blood](../crates/raptor-engine/blood/desktop.blood) | [crates/raptor-app/src/desktop/about.rs](../crates/raptor-app/src/desktop/about.rs) | `raptor_backend_label`, `raptor_display_version` |
 | [crates/raptor-engine/blood/desktop.blood](../crates/raptor-engine/blood/desktop.blood) | [crates/raptor-app/src/desktop/chat.rs](../crates/raptor-app/src/desktop/chat.rs) | `raptor_chat_edit`, `raptor_chat_shortcut` |
@@ -114,8 +123,10 @@ The Blood packages declare 163 named exports. Each row associates the exact expo
 | [crates/raptor-engine/blood/desktop.blood](../crates/raptor-engine/blood/desktop.blood) | [crates/raptor-app/src/desktop/markdown.rs](../crates/raptor-app/src/desktop/markdown.rs) | `raptor_message_block` |
 | [crates/raptor-engine/blood/desktop.blood](../crates/raptor-engine/blood/desktop.blood) | [crates/raptor-app/src/desktop/onboarding.rs](../crates/raptor-app/src/desktop/onboarding.rs) | `raptor_setup_rank` |
 | [crates/raptor-engine/blood/dflash.blood](../crates/raptor-engine/blood/dflash.blood) | [crates/raptor-engine/src/blood/dflash.rs](../crates/raptor-engine/src/blood/dflash.rs) | `raptor_place`, `raptor_selector`, `raptor_window` |
+| [crates/raptor-engine/blood/diffusion.blood](../crates/raptor-engine/blood/diffusion.blood) | [crates/raptor-engine/src/canvas.rs](../crates/raptor-engine/src/canvas.rs) | `raptor_diffuse`, `raptor_diffusion_row` |
 | [crates/raptor-engine/blood/document_parts.blood](../crates/raptor-engine/blood/document_parts.blood) | [crates/raptor-server/src/documents/zip.rs](../crates/raptor-server/src/documents/zip.rs) | `raptor_document_claim`, `raptor_document_target` |
 | [crates/raptor-engine/blood/drive.blood](../crates/raptor-engine/blood/drive.blood) | [crates/raptor-engine/src/raptor/drive.rs](../crates/raptor-engine/src/raptor/drive.rs) | `raptor_drive_index`, `raptor_drive_legacy`, `raptor_drive_predict` |
+| [crates/raptor-engine/blood/encoder_math.blood](../crates/raptor-engine/blood/encoder_math.blood) | [crates/raptor-engine/src/nn.rs](../crates/raptor-engine/src/nn.rs) | `raptor_encoder_gelu`, `raptor_encoder_norm` |
 | [crates/raptor-engine/blood/generation.blood](../crates/raptor-engine/blood/generation.blood) | No direct declaration | `raptor_lookup_ready` |
 | [crates/raptor-engine/blood/generation.blood](../crates/raptor-engine/blood/generation.blood) | [crates/raptor-engine/src/engine/round.rs](../crates/raptor-engine/src/engine/round.rs) | `raptor_draft_plan`, `raptor_feedback`, `raptor_generate` |
 | [crates/raptor-engine/blood/gguf.blood](../crates/raptor-engine/blood/gguf.blood) | [crates/raptor-gguf/src/blood.rs](../crates/raptor-gguf/src/blood.rs) | `raptor_attributes`, `raptor_float_array`, `raptor_header`, `raptor_integer_array`, `raptor_shard`, `raptor_string_ends`, `raptor_tensor_descriptors` |
@@ -125,11 +136,14 @@ The Blood packages declare 163 named exports. Each row associates the exact expo
 | [crates/raptor-engine/blood/logprobs.blood](../crates/raptor-engine/blood/logprobs.blood) | [crates/raptor-engine/src/sampler.rs](../crates/raptor-engine/src/sampler.rs) | `raptor_logprobs` |
 | [crates/raptor-engine/blood/lookup.blood](../crates/raptor-engine/blood/lookup.blood) | [crates/raptor-engine/src/blood.rs](../crates/raptor-engine/src/blood.rs) | `raptor_block`, `raptor_lookup`, `raptor_lookup_step`, `raptor_lookup_turn`, `raptor_lookup_worth`, `raptor_successor`, `raptor_suffix` |
 | [crates/raptor-engine/blood/markup.blood](../crates/raptor-engine/blood/markup.blood) | [crates/raptor-server/src/documents/html.rs](../crates/raptor-server/src/documents/html.rs) | `raptor_markup` |
+| [crates/raptor-engine/blood/matrix.blood](../crates/raptor-engine/blood/matrix.blood) | [crates/raptor-engine/src/safetensors.rs](../crates/raptor-engine/src/safetensors.rs) | `raptor_matrix_range` |
+| [crates/raptor-engine/blood/media.blood](../crates/raptor-engine/blood/media.blood) | [crates/raptor-engine/src/engine/images.rs](../crates/raptor-engine/src/engine/images.rs) | `raptor_media_layout` |
 | [crates/raptor-engine/blood/memory.blood](../crates/raptor-engine/blood/memory.blood) | [crates/raptor-engine/src/engine/memory.rs](../crates/raptor-engine/src/engine/memory.rs) | `raptor_expert_overflow`, `raptor_kv_geometry` |
 | [crates/raptor-engine/blood/memory.blood](../crates/raptor-engine/blood/memory.blood) | [crates/raptor-engine/src/engine/stock.rs](../crates/raptor-engine/src/engine/stock.rs) | `raptor_stock_placement` |
 | [crates/raptor-engine/blood/memory.blood](../crates/raptor-engine/blood/memory.blood) | [crates/raptor-engine/src/fit.rs](../crates/raptor-engine/src/fit.rs) | `raptor_dense_resident`, `raptor_dense_split` |
 | [crates/raptor-engine/blood/memory.blood](../crates/raptor-engine/blood/memory.blood) | [crates/raptor-engine/src/swa_pool.rs](../crates/raptor-engine/src/swa_pool.rs) | `raptor_swa_fit`, `raptor_swa_holds`, `raptor_swa_plan`, `raptor_swa_resume`, `raptor_swa_table` |
 | [crates/raptor-engine/blood/merge.blood](../crates/raptor-engine/blood/merge.blood) | [crates/raptor-tok/src/blood.rs](../crates/raptor-tok/src/blood.rs) | `raptor_encode_bpe`, `raptor_merge`, `raptor_merge_rules` |
+| [crates/raptor-engine/blood/model_config.blood](../crates/raptor-engine/blood/model_config.blood) | [crates/raptor-engine/src/config/geometry.rs](../crates/raptor-engine/src/config/geometry.rs) | `raptor_expert_width`, `raptor_grid_step`, `raptor_prepare_grid` |
 | [crates/raptor-engine/blood/pace.blood](../crates/raptor-engine/blood/pace.blood) | [crates/raptor-engine/src/blood/gates.rs](../crates/raptor-engine/src/blood/gates.rs) | `raptor_step`, `raptor_turn` |
 | [crates/raptor-engine/blood/pager.blood](../crates/raptor-engine/blood/pager.blood) | [crates/raptor-engine/src/blood/pager.rs](../crates/raptor-engine/src/blood/pager.rs) | `raptor_export_page`, `raptor_pager_alloc`, `raptor_pager_init`, `raptor_pager_insert`, `raptor_pager_match`, `raptor_pager_release` |
 | [crates/raptor-engine/blood/placement.blood](../crates/raptor-engine/blood/placement.blood) | [crates/raptor-engine/src/expert_cache.rs](../crates/raptor-engine/src/expert_cache.rs) | `raptor_expert_plan` |
@@ -154,6 +168,11 @@ The Blood packages declare 163 named exports. Each row associates the exact expo
 | [crates/raptor-engine/blood/schedule.blood](../crates/raptor-engine/blood/schedule.blood) | [crates/raptor-engine/src/engine/prefix.rs](../crates/raptor-engine/src/engine/prefix.rs) | `raptor_checkpoint`, `raptor_keep_head`, `raptor_resume` |
 | [crates/raptor-engine/blood/schedule.blood](../crates/raptor-engine/blood/schedule.blood) | [crates/raptor-engine/src/lib.rs](../crates/raptor-engine/src/lib.rs) | `raptor_admit`, `raptor_batch_chunk` |
 | [crates/raptor-engine/blood/schedule.blood](../crates/raptor-engine/blood/schedule.blood) | [crates/raptor-engine/src/submit_pace.rs](../crates/raptor-engine/src/submit_pace.rs) | `raptor_record_time`, `raptor_submit_layers`, `raptor_submit_rows` |
+| [crates/raptor-engine/blood/server_policy.blood](../crates/raptor-engine/blood/server_policy.blood) | [crates/raptor-server/src/documents/legacy.rs](../crates/raptor-server/src/documents/legacy.rs) | `raptor_ole_kind`, `raptor_word_header`, `raptor_word_visible` |
+| [crates/raptor-engine/blood/server_policy.blood](../crates/raptor-engine/blood/server_policy.blood) | [crates/raptor-server/src/documents/office.rs](../crates/raptor-server/src/documents/office.rs) | `raptor_office_run`, `raptor_sheet_column`, `raptor_sheet_gap` |
+| [crates/raptor-engine/blood/server_policy.blood](../crates/raptor-engine/blood/server_policy.blood) | [crates/raptor-server/src/documents/pdfimg.rs](../crates/raptor-server/src/documents/pdfimg.rs) | `raptor_pdf_claim`, `raptor_pdf_filter`, `raptor_pdf_jpeg`, `raptor_pdf_pixels` |
+| [crates/raptor-engine/blood/server_policy.blood](../crates/raptor-engine/blood/server_policy.blood) | [crates/raptor-server/src/oneshot.rs](../crates/raptor-server/src/oneshot.rs) | `raptor_turn_mode`, `raptor_turn_open` |
+| [crates/raptor-engine/blood/shrink.blood](../crates/raptor-engine/blood/shrink.blood) | [crates/raptor-gguf/src/shrink.rs](../crates/raptor-gguf/src/shrink.rs) | `raptor_shrink_estimate`, `raptor_shrink_suffix`, `raptor_shrink_tensor` |
 | [crates/raptor-engine/blood/slots.blood](../crates/raptor-engine/blood/slots.blood) | [crates/raptor-engine/src/engine/batch_plan.rs](../crates/raptor-engine/src/engine/batch_plan.rs) | `raptor_execute_slots`, `raptor_next_segment`, `raptor_plan_slots`, `raptor_slot_draft` |
 | [crates/raptor-engine/blood/starter.blood](../crates/raptor-engine/blood/starter.blood) | [crates/raptor-server/src/starter.rs](../crates/raptor-server/src/starter.rs) | `raptor_starter_fit`, `raptor_starter_picks` |
 | [crates/raptor-engine/blood/stock_cache.blood](../crates/raptor-engine/blood/stock_cache.blood) | [crates/raptor-engine/src/engine/stock.rs](../crates/raptor-engine/src/engine/stock.rs) | `raptor_stock_cache` |
@@ -193,9 +212,9 @@ The direct dependency table includes optional and platform-specific edges. Lockf
 | --- | --- | --- | --- |
 | raptor-app | anyhow, arboard, axum, base64, clap, eframe, futures, hyper, hyper-util, if-addrs, image, libc, raptor-blood, raptor-engine, raptor-federation, raptor-gguf, raptor-server, raptor-sysfs, raptor-tok, raptor-vk, rfd, russh, serde, serde_json, sha2, tempfile, tokio, tower, tracing, tracing-subscriber, ureq, url, uuid | winresource | rand |
 | raptor-blood | — | sha2 | — |
-| raptor-cpu | half, raptor-gguf, rayon | — | — |
+| raptor-cpu | half, raptor-blood, raptor-gguf, rayon | — | — |
 | raptor-cubecl-lab | bytemuck, cubecl, raptor-vk | — | — |
-| raptor-engine | bytemuck, half, libc, libloading, opus-decoder, raptor-blood, raptor-cpu, raptor-gguf, raptor-hip, raptor-kv, raptor-sysfs, raptor-tok, raptor-vk, rayon, serde, serde_json, sha2, symphonia, thiserror, windows-sys | — | — |
+| raptor-engine | bytemuck, half, libc, libloading, libm, opus-decoder, raptor-blood, raptor-cpu, raptor-gguf, raptor-hip, raptor-kv, raptor-sysfs, raptor-tok, raptor-vk, rayon, serde, serde_json, sha2, symphonia, thiserror, windows-sys | — | — |
 | raptor-federation | libloading, raptor-blood, serde, serde_json, tokio, tracing | — | — |
 | raptor-gguf | half, libc, memmap2, raptor-blood, serde, sha2, thiserror | — | — |
 | raptor-hip | bytemuck, libloading, serde, sha2, thiserror | — | half, raptor-cpu, raptor-gguf |
@@ -213,26 +232,35 @@ The direct dependency table includes optional and platform-specific edges. Lockf
 Expand a group for the source, migration class and physical line count. The final column marks explicit Rust Blood feature checks. The fallback label means the source also contains a negated Blood feature check, for example a Rust reference branch. These lexical markers do not imply the whole file is duplicated or runs in Blood.
 
 <details>
-<summary>Portable inference (115 files)</summary>
+<summary>Portable inference (126 files)</summary>
 
 | Source | Language | Class | Lines | Blood cfg |
 | --- | --- | --- | ---: | --- |
 | [crates/raptor-engine/blood/architecture.blood](../crates/raptor-engine/blood/architecture.blood) | Blood | A | 131 |  |
+| [crates/raptor-engine/blood/asr.blood](../crates/raptor-engine/blood/asr.blood) | Blood | A | 126 |  |
+| [crates/raptor-engine/blood/audio_features.blood](../crates/raptor-engine/blood/audio_features.blood) | Blood | A | 186 |  |
 | [crates/raptor-engine/blood/candidates.blood](../crates/raptor-engine/blood/candidates.blood) | Blood | A | 241 |  |
+| [crates/raptor-engine/blood/canvas_gpu.blood](../crates/raptor-engine/blood/canvas_gpu.blood) | Blood | A | 74 |  |
 | [crates/raptor-engine/blood/checkpoints.blood](../crates/raptor-engine/blood/checkpoints.blood) | Blood | A | 58 |  |
 | [crates/raptor-engine/blood/codebook.blood](../crates/raptor-engine/blood/codebook.blood) | Blood | A | 38 |  |
 | [crates/raptor-engine/blood/commit.blood](../crates/raptor-engine/blood/commit.blood) | Blood | A | 87 |  |
+| [crates/raptor-engine/blood/cpu_ops.blood](../crates/raptor-engine/blood/cpu_ops.blood) | Blood | A | 137 |  |
 | [crates/raptor-engine/blood/depth.blood](../crates/raptor-engine/blood/depth.blood) | Blood | A | 137 |  |
 | [crates/raptor-engine/blood/dflash.blood](../crates/raptor-engine/blood/dflash.blood) | Blood | A | 85 |  |
+| [crates/raptor-engine/blood/diffusion.blood](../crates/raptor-engine/blood/diffusion.blood) | Blood | A | 130 |  |
 | [crates/raptor-engine/blood/drive.blood](../crates/raptor-engine/blood/drive.blood) | Blood | A | 193 |  |
+| [crates/raptor-engine/blood/encoder_math.blood](../crates/raptor-engine/blood/encoder_math.blood) | Blood | A | 52 |  |
 | [crates/raptor-engine/blood/generation.blood](../crates/raptor-engine/blood/generation.blood) | Blood | A | 198 |  |
 | [crates/raptor-engine/blood/gguf.blood](../crates/raptor-engine/blood/gguf.blood) | Blood | A | 327 |  |
 | [crates/raptor-engine/blood/grammar.blood](../crates/raptor-engine/blood/grammar.blood) | Blood | A | 250 |  |
 | [crates/raptor-engine/blood/lib.rs](../crates/raptor-engine/blood/lib.rs) | Rust | D | 20 |  |
 | [crates/raptor-engine/blood/logprobs.blood](../crates/raptor-engine/blood/logprobs.blood) | Blood | A | 48 |  |
 | [crates/raptor-engine/blood/lookup.blood](../crates/raptor-engine/blood/lookup.blood) | Blood | A | 209 |  |
+| [crates/raptor-engine/blood/matrix.blood](../crates/raptor-engine/blood/matrix.blood) | Blood | A | 52 |  |
+| [crates/raptor-engine/blood/media.blood](../crates/raptor-engine/blood/media.blood) | Blood | A | 72 |  |
 | [crates/raptor-engine/blood/memory.blood](../crates/raptor-engine/blood/memory.blood) | Blood | A | 190 |  |
 | [crates/raptor-engine/blood/merge.blood](../crates/raptor-engine/blood/merge.blood) | Blood | A | 235 |  |
+| [crates/raptor-engine/blood/model_config.blood](../crates/raptor-engine/blood/model_config.blood) | Blood | A | 308 |  |
 | [crates/raptor-engine/blood/pace.blood](../crates/raptor-engine/blood/pace.blood) | Blood | A | 79 |  |
 | [crates/raptor-engine/blood/pager.blood](../crates/raptor-engine/blood/pager.blood) | Blood | A | 254 |  |
 | [crates/raptor-engine/blood/placement.blood](../crates/raptor-engine/blood/placement.blood) | Blood | A | 193 |  |
@@ -241,6 +269,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-engine/blood/qwen_graph.blood](../crates/raptor-engine/blood/qwen_graph.blood) | Blood | A | 188 |  |
 | [crates/raptor-engine/blood/sampling.blood](../crates/raptor-engine/blood/sampling.blood) | Blood | A | 263 |  |
 | [crates/raptor-engine/blood/schedule.blood](../crates/raptor-engine/blood/schedule.blood) | Blood | A | 92 |  |
+| [crates/raptor-engine/blood/shrink.blood](../crates/raptor-engine/blood/shrink.blood) | Blood | A | 50 |  |
 | [crates/raptor-engine/blood/slots.blood](../crates/raptor-engine/blood/slots.blood) | Blood | A | 126 |  |
 | [crates/raptor-engine/blood/stock_cache.blood](../crates/raptor-engine/blood/stock_cache.blood) | Blood | A | 56 |  |
 | [crates/raptor-engine/blood/stop.blood](../crates/raptor-engine/blood/stop.blood) | Blood | A | 102 |  |
@@ -248,43 +277,44 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-engine/blood/training.blood](../crates/raptor-engine/blood/training.blood) | Blood | A | 94 |  |
 | [crates/raptor-engine/blood/vulkan.blood](../crates/raptor-engine/blood/vulkan.blood) | Blood | A | 119 |  |
 | [crates/raptor-engine/src/arch.rs](../crates/raptor-engine/src/arch.rs) | Rust | B | 376 | fallback |
-| [crates/raptor-engine/src/audio/asr.rs](../crates/raptor-engine/src/audio/asr.rs) | Rust | C | 249 |  |
+| [crates/raptor-engine/src/audio/asr.rs](../crates/raptor-engine/src/audio/asr.rs) | Rust | C | 411 | fallback |
 | [crates/raptor-engine/src/audio/cohere.rs](../crates/raptor-engine/src/audio/cohere.rs) | Rust | C | 767 |  |
 | [crates/raptor-engine/src/audio/conformer.rs](../crates/raptor-engine/src/audio/conformer.rs) | Rust | C | 846 |  |
 | [crates/raptor-engine/src/audio/decode.rs](../crates/raptor-engine/src/audio/decode.rs) | Rust | C | 350 |  |
 | [crates/raptor-engine/src/audio/encoder.rs](../crates/raptor-engine/src/audio/encoder.rs) | Rust | C | 504 |  |
 | [crates/raptor-engine/src/audio/gemma.rs](../crates/raptor-engine/src/audio/gemma.rs) | Rust | C | 968 |  |
-| [crates/raptor-engine/src/audio/mel.rs](../crates/raptor-engine/src/audio/mel.rs) | Rust | C | 468 |  |
+| [crates/raptor-engine/src/audio/mel.rs](../crates/raptor-engine/src/audio/mel.rs) | Rust | C | 565 | fallback |
 | [crates/raptor-engine/src/audio/mod.rs](../crates/raptor-engine/src/audio/mod.rs) | Rust | C | 15 |  |
 | [crates/raptor-engine/src/audio/parakeet.rs](../crates/raptor-engine/src/audio/parakeet.rs) | Rust | C | 304 |  |
-| [crates/raptor-engine/src/audio/qwen3.rs](../crates/raptor-engine/src/audio/qwen3.rs) | Rust | C | 293 |  |
+| [crates/raptor-engine/src/audio/qwen3.rs](../crates/raptor-engine/src/audio/qwen3.rs) | Rust | C | 291 |  |
 | [crates/raptor-engine/src/audio/resample.rs](../crates/raptor-engine/src/audio/resample.rs) | Rust | C | 402 |  |
-| [crates/raptor-engine/src/audio/whisper.rs](../crates/raptor-engine/src/audio/whisper.rs) | Rust | C | 900 |  |
+| [crates/raptor-engine/src/audio/whisper.rs](../crates/raptor-engine/src/audio/whisper.rs) | Rust | C | 898 |  |
 | [crates/raptor-engine/src/blood.rs](../crates/raptor-engine/src/blood.rs) | Rust | B/D | 189 |  |
 | [crates/raptor-engine/src/blood/dflash.rs](../crates/raptor-engine/src/blood/dflash.rs) | Rust | B/D | 95 |  |
 | [crates/raptor-engine/src/blood/gates.rs](../crates/raptor-engine/src/blood/gates.rs) | Rust | B/D | 140 |  |
 | [crates/raptor-engine/src/blood/pager.rs](../crates/raptor-engine/src/blood/pager.rs) | Rust | B/D | 238 |  |
 | [crates/raptor-engine/src/blood/sampler.rs](../crates/raptor-engine/src/blood/sampler.rs) | Rust | B/D | 255 |  |
-| [crates/raptor-engine/src/canvas.rs](../crates/raptor-engine/src/canvas.rs) | Rust | C/D | 314 |  |
-| [crates/raptor-engine/src/config.rs](../crates/raptor-engine/src/config.rs) | Rust | B | 1,102 |  |
+| [crates/raptor-engine/src/canvas.rs](../crates/raptor-engine/src/canvas.rs) | Rust | C/D | 400 | fallback |
+| [crates/raptor-engine/src/config.rs](../crates/raptor-engine/src/config.rs) | Rust | B | 987 |  |
+| [crates/raptor-engine/src/config/geometry.rs](../crates/raptor-engine/src/config/geometry.rs) | Rust | B | 373 | fallback |
 | [crates/raptor-engine/src/cpu_exec.rs](../crates/raptor-engine/src/cpu_exec.rs) | Rust | C | 1,957 |  |
 | [crates/raptor-engine/src/delta_mla_exec.rs](../crates/raptor-engine/src/delta_mla_exec.rs) | Rust | C | 921 |  |
-| [crates/raptor-engine/src/dflash.rs](../crates/raptor-engine/src/dflash.rs) | Rust | C/D | 1,168 | fallback |
+| [crates/raptor-engine/src/dflash.rs](../crates/raptor-engine/src/dflash.rs) | Rust | C/D | 1,214 | fallback |
 | [crates/raptor-engine/src/dory2_exec.rs](../crates/raptor-engine/src/dory2_exec.rs) | Rust | C | 690 |  |
 | [crates/raptor-engine/src/draft_gate.rs](../crates/raptor-engine/src/draft_gate.rs) | Rust | B | 550 | fallback |
-| [crates/raptor-engine/src/engine.rs](../crates/raptor-engine/src/engine.rs) | Rust | B/D | 1,669 | fallback |
+| [crates/raptor-engine/src/engine.rs](../crates/raptor-engine/src/engine.rs) | Rust | B/D | 1,664 | fallback |
 | [crates/raptor-engine/src/engine/batch_plan.rs](../crates/raptor-engine/src/engine/batch_plan.rs) | Rust | B/D | 325 | fallback |
 | [crates/raptor-engine/src/engine/canvas.rs](../crates/raptor-engine/src/engine/canvas.rs) | Rust | C/D | 154 |  |
 | [crates/raptor-engine/src/engine/drafts.rs](../crates/raptor-engine/src/engine/drafts.rs) | Rust | B | 152 |  |
 | [crates/raptor-engine/src/engine/generate.rs](../crates/raptor-engine/src/engine/generate.rs) | Rust | B/D | 2,132 |  |
-| [crates/raptor-engine/src/engine/images.rs](../crates/raptor-engine/src/engine/images.rs) | Rust | B | 414 |  |
+| [crates/raptor-engine/src/engine/images.rs](../crates/raptor-engine/src/engine/images.rs) | Rust | B | 500 | fallback |
 | [crates/raptor-engine/src/engine/json.rs](../crates/raptor-engine/src/engine/json.rs) | Rust | B | 214 |  |
 | [crates/raptor-engine/src/engine/kv_file.rs](../crates/raptor-engine/src/engine/kv_file.rs) | Rust | B/D | 136 |  |
 | [crates/raptor-engine/src/engine/memory.rs](../crates/raptor-engine/src/engine/memory.rs) | Rust | B | 746 | fallback |
 | [crates/raptor-engine/src/engine/prefix.rs](../crates/raptor-engine/src/engine/prefix.rs) | Rust | B/D | 783 | fallback |
 | [crates/raptor-engine/src/engine/profile.rs](../crates/raptor-engine/src/engine/profile.rs) | Rust | B | 495 |  |
 | [crates/raptor-engine/src/engine/round.rs](../crates/raptor-engine/src/engine/round.rs) | Rust | B/D | 830 | fallback |
-| [crates/raptor-engine/src/engine/slots.rs](../crates/raptor-engine/src/engine/slots.rs) | Rust | B/D | 1,461 | fallback |
+| [crates/raptor-engine/src/engine/slots.rs](../crates/raptor-engine/src/engine/slots.rs) | Rust | B/D | 1,450 | fallback |
 | [crates/raptor-engine/src/engine/speculation_mask.rs](../crates/raptor-engine/src/engine/speculation_mask.rs) | Rust | B | 162 | fallback |
 | [crates/raptor-engine/src/exec.rs](../crates/raptor-engine/src/exec.rs) | Rust | B/D | 551 |  |
 | [crates/raptor-engine/src/expert_cache.rs](../crates/raptor-engine/src/expert_cache.rs) | Rust | B | 511 | fallback |
@@ -296,23 +326,23 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-engine/src/mtp.rs](../crates/raptor-engine/src/mtp.rs) | Rust | C/D | 1,668 |  |
 | [crates/raptor-engine/src/nemochonk_exec.rs](../crates/raptor-engine/src/nemochonk_exec.rs) | Rust | C | 850 |  |
 | [crates/raptor-engine/src/nemotron_h_exec.rs](../crates/raptor-engine/src/nemotron_h_exec.rs) | Rust | C | 676 |  |
-| [crates/raptor-engine/src/nn.rs](../crates/raptor-engine/src/nn.rs) | Rust | C/D | 21 |  |
+| [crates/raptor-engine/src/nn.rs](../crates/raptor-engine/src/nn.rs) | Rust | C/D | 107 | fallback |
 | [crates/raptor-engine/src/qwen4_exec.rs](../crates/raptor-engine/src/qwen4_exec.rs) | Rust | C | 1,781 |  |
 | [crates/raptor-engine/src/raptor.rs](../crates/raptor-engine/src/raptor.rs) | Rust | B | 614 | fallback |
 | [crates/raptor-engine/src/raptor/domains.rs](../crates/raptor-engine/src/raptor/domains.rs) | Rust | B | 929 | fallback |
 | [crates/raptor-engine/src/raptor/drive.rs](../crates/raptor-engine/src/raptor/drive.rs) | Rust | B | 218 |  |
 | [crates/raptor-engine/src/raptor/policy.rs](../crates/raptor-engine/src/raptor/policy.rs) | Rust | B | 592 |  |
-| [crates/raptor-engine/src/safetensors.rs](../crates/raptor-engine/src/safetensors.rs) | Rust | C/D | 124 |  |
+| [crates/raptor-engine/src/safetensors.rs](../crates/raptor-engine/src/safetensors.rs) | Rust | C/D | 242 | fallback |
 | [crates/raptor-engine/src/sampler.rs](../crates/raptor-engine/src/sampler.rs) | Rust | B | 1,158 | fallback |
 | [crates/raptor-engine/src/seq_store.rs](../crates/raptor-engine/src/seq_store.rs) | Rust | B/D | 368 | fallback |
 | [crates/raptor-engine/src/stop.rs](../crates/raptor-engine/src/stop.rs) | Rust | B | 359 | fallback |
 | [crates/raptor-engine/src/submit_pace.rs](../crates/raptor-engine/src/submit_pace.rs) | Rust | B | 216 | fallback |
 | [crates/raptor-engine/src/swa_pool.rs](../crates/raptor-engine/src/swa_pool.rs) | Rust | B | 417 | fallback |
-| [crates/raptor-engine/src/vision.rs](../crates/raptor-engine/src/vision.rs) | Rust | C | 913 |  |
-| [crates/raptor-engine/src/vision_gemma.rs](../crates/raptor-engine/src/vision_gemma.rs) | Rust | C | 1,249 |  |
+| [crates/raptor-engine/src/vision.rs](../crates/raptor-engine/src/vision.rs) | Rust | C | 934 |  |
+| [crates/raptor-engine/src/vision_gemma.rs](../crates/raptor-engine/src/vision_gemma.rs) | Rust | C | 1,252 |  |
 | [crates/raptor-engine/src/vision_muse.rs](../crates/raptor-engine/src/vision_muse.rs) | Rust | C | 591 |  |
 | [crates/raptor-engine/src/xing_exec.rs](../crates/raptor-engine/src/xing_exec.rs) | Rust | C | 2,998 |  |
-| [crates/raptor-engine/src/zaya_exec.rs](../crates/raptor-engine/src/zaya_exec.rs) | Rust | C | 796 |  |
+| [crates/raptor-engine/src/zaya_exec.rs](../crates/raptor-engine/src/zaya_exec.rs) | Rust | C | 801 |  |
 | [crates/raptor-engine/stock/probe.py](../crates/raptor-engine/stock/probe.py) | Python | B | 187 |  |
 | [crates/raptor-gguf/src/blood.rs](../crates/raptor-gguf/src/blood.rs) | Rust | B/D | 349 |  |
 | [crates/raptor-gguf/src/catalog.rs](../crates/raptor-gguf/src/catalog.rs) | Rust | B/D | 208 |  |
@@ -323,7 +353,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-gguf/src/lib.rs](../crates/raptor-gguf/src/lib.rs) | Rust | B | 11 |  |
 | [crates/raptor-gguf/src/preset.rs](../crates/raptor-gguf/src/preset.rs) | Rust | B | 129 | fallback |
 | [crates/raptor-gguf/src/quant.rs](../crates/raptor-gguf/src/quant.rs) | Rust | B | 1,159 |  |
-| [crates/raptor-gguf/src/shrink.rs](../crates/raptor-gguf/src/shrink.rs) | Rust | B/D | 290 |  |
+| [crates/raptor-gguf/src/shrink.rs](../crates/raptor-gguf/src/shrink.rs) | Rust | B/D | 410 | fallback |
 | [crates/raptor-kv/src/lib.rs](../crates/raptor-kv/src/lib.rs) | Rust | B/D | 1,029 |  |
 | [crates/raptor-tok/src/blood.rs](../crates/raptor-tok/src/blood.rs) | Rust | B/D | 746 |  |
 | [crates/raptor-tok/src/blood_grammar.rs](../crates/raptor-tok/src/blood_grammar.rs) | Rust | B/D | 136 |  |
@@ -341,9 +371,9 @@ Expand a group for the source, migration class and physical line count. The fina
 | Source | Language | Class | Lines | Blood cfg |
 | --- | --- | --- | ---: | --- |
 | [crates/raptor-cpu/src/gemv.rs](../crates/raptor-cpu/src/gemv.rs) | Rust | B/E | 992 |  |
-| [crates/raptor-cpu/src/lib.rs](../crates/raptor-cpu/src/lib.rs) | Rust | B/E | 5 |  |
-| [crates/raptor-cpu/src/ops.rs](../crates/raptor-cpu/src/ops.rs) | Rust | B/E | 803 |  |
-| [crates/raptor-cpu/src/q8.rs](../crates/raptor-cpu/src/q8.rs) | Rust | B/E | 1,831 |  |
+| [crates/raptor-cpu/src/lib.rs](../crates/raptor-cpu/src/lib.rs) | Rust | B/E | 11 |  |
+| [crates/raptor-cpu/src/ops.rs](../crates/raptor-cpu/src/ops.rs) | Rust | B/E | 912 | fallback |
+| [crates/raptor-cpu/src/q8.rs](../crates/raptor-cpu/src/q8.rs) | Rust | B/E | 1,826 |  |
 | [crates/raptor-engine/src/audio/gemma_vk.rs](../crates/raptor-engine/src/audio/gemma_vk.rs) | Rust | C/E | 264 |  |
 | [crates/raptor-engine/src/delta_mla_vk.rs](../crates/raptor-engine/src/delta_mla_vk.rs) | Rust | C/E | 1,214 |  |
 | [crates/raptor-engine/src/dory2_vk.rs](../crates/raptor-engine/src/dory2_vk.rs) | Rust | C/E | 673 |  |
@@ -359,18 +389,18 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-engine/src/nemochonk_vk.rs](../crates/raptor-engine/src/nemochonk_vk.rs) | Rust | C/E | 1,824 |  |
 | [crates/raptor-engine/src/nemotron_h_vk.rs](../crates/raptor-engine/src/nemotron_h_vk.rs) | Rust | C/E | 1,447 |  |
 | [crates/raptor-engine/src/qwen4_hip.rs](../crates/raptor-engine/src/qwen4_hip.rs) | Rust | C/E | 1,268 |  |
-| [crates/raptor-engine/src/qwen4_vk.rs](../crates/raptor-engine/src/qwen4_vk.rs) | Rust | C/E | 5,542 | fallback |
-| [crates/raptor-engine/src/qwen4_vk/graph.rs](../crates/raptor-engine/src/qwen4_vk/graph.rs) | Rust | C/E | 413 | fallback |
+| [crates/raptor-engine/src/qwen4_vk.rs](../crates/raptor-engine/src/qwen4_vk.rs) | Rust | C/E | 5,634 | fallback |
+| [crates/raptor-engine/src/qwen4_vk/graph.rs](../crates/raptor-engine/src/qwen4_vk/graph.rs) | Rust | C/E | 469 | fallback |
 | [crates/raptor-engine/src/qwen4_vk/snapshot.rs](../crates/raptor-engine/src/qwen4_vk/snapshot.rs) | Rust | C/E | 226 |  |
 | [crates/raptor-engine/src/vision_gemma_vk.rs](../crates/raptor-engine/src/vision_gemma_vk.rs) | Rust | C/E | 502 |  |
 | [crates/raptor-engine/src/vision_muse_vk.rs](../crates/raptor-engine/src/vision_muse_vk.rs) | Rust | C/E | 355 |  |
 | [crates/raptor-engine/src/vision_vk.rs](../crates/raptor-engine/src/vision_vk.rs) | Rust | C/E | 377 |  |
-| [crates/raptor-engine/src/vk_exec.rs](../crates/raptor-engine/src/vk_exec.rs) | Rust | C/E | 2,088 |  |
-| [crates/raptor-engine/src/vk_exec/canvas.rs](../crates/raptor-engine/src/vk_exec/canvas.rs) | Rust | C/E | 107 |  |
+| [crates/raptor-engine/src/vk_exec.rs](../crates/raptor-engine/src/vk_exec.rs) | Rust | C/E | 2,081 |  |
+| [crates/raptor-engine/src/vk_exec/canvas.rs](../crates/raptor-engine/src/vk_exec/canvas.rs) | Rust | C/E | 360 | fallback |
 | [crates/raptor-engine/src/vk_exec/graph.rs](../crates/raptor-engine/src/vk_exec/graph.rs) | Rust | C/E | 208 | fallback |
 | [crates/raptor-engine/src/vk_exec/kv.rs](../crates/raptor-engine/src/vk_exec/kv.rs) | Rust | C/E | 298 |  |
 | [crates/raptor-engine/src/vk_exec/layers.rs](../crates/raptor-engine/src/vk_exec/layers.rs) | Rust | C/E | 1,502 |  |
-| [crates/raptor-engine/src/vk_exec/load.rs](../crates/raptor-engine/src/vk_exec/load.rs) | Rust | C/E | 1,323 | fallback |
+| [crates/raptor-engine/src/vk_exec/load.rs](../crates/raptor-engine/src/vk_exec/load.rs) | Rust | C/E | 1,327 | fallback |
 | [crates/raptor-engine/src/vk_exec/lora.rs](../crates/raptor-engine/src/vk_exec/lora.rs) | Rust | C/E | 70 |  |
 | [crates/raptor-engine/src/vk_exec/moe.rs](../crates/raptor-engine/src/vk_exec/moe.rs) | Rust | C/E | 703 |  |
 | [crates/raptor-engine/src/xing_hip.rs](../crates/raptor-engine/src/xing_hip.rs) | Rust | C/E | 1,303 |  |
@@ -383,7 +413,7 @@ Expand a group for the source, migration class and physical line count. The fina
 </details>
 
 <details>
-<summary>GPU backends and shader source (190 files)</summary>
+<summary>GPU backends and shader source (142 files)</summary>
 
 | Source | Language | Class | Lines | Blood cfg |
 | --- | --- | --- | ---: | --- |
@@ -399,14 +429,8 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-hip/src/qwen4_ops.rs](../crates/raptor-hip/src/qwen4_ops.rs) | Rust | B/E | 851 |  |
 | [crates/raptor-hip/src/rtc.rs](../crates/raptor-hip/src/rtc.rs) | Rust | D/E | 335 |  |
 | [crates/raptor-hip/src/runtime.rs](../crates/raptor-hip/src/runtime.rs) | Rust | D/E | 1,018 |  |
-| [crates/raptor-vk/shaders/add.comp](../crates/raptor-vk/shaders/add.comp) | GLSL | E | 11 |  |
-| [crates/raptor-vk/shaders/add_bias_id.comp](../crates/raptor-vk/shaders/add_bias_id.comp) | GLSL | E | 19 |  |
 | [crates/raptor-vk/shaders/add_rms_norm.comp](../crates/raptor-vk/shaders/add_rms_norm.comp) | GLSL | E | 40 |  |
 | [crates/raptor-vk/shaders/add_rms_norm_quant.comp](../crates/raptor-vk/shaders/add_rms_norm_quant.comp) | GLSL | E | 68 |  |
-| [crates/raptor-vk/shaders/add_scaled.comp](../crates/raptor-vk/shaders/add_scaled.comp) | GLSL | E | 9 |  |
-| [crates/raptor-vk/shaders/add_scaled_exp_id.comp](../crates/raptor-vk/shaders/add_scaled_exp_id.comp) | GLSL | E | 21 |  |
-| [crates/raptor-vk/shaders/add_scaled_id.comp](../crates/raptor-vk/shaders/add_scaled_id.comp) | GLSL | E | 20 |  |
-| [crates/raptor-vk/shaders/add_scaled_id4.comp](../crates/raptor-vk/shaders/add_scaled_id4.comp) | GLSL | E | 21 |  |
 | [crates/raptor-vk/shaders/argmax.comp](../crates/raptor-vk/shaders/argmax.comp) | GLSL | E | 54 |  |
 | [crates/raptor-vk/shaders/attention.comp](../crates/raptor-vk/shaders/attention.comp) | GLSL | E | 187 |  |
 | [crates/raptor-vk/shaders/attention_bidir.comp](../crates/raptor-vk/shaders/attention_bidir.comp) | GLSL | E | 93 |  |
@@ -422,11 +446,8 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-vk/shaders/canvas_sample.comp](../crates/raptor-vk/shaders/canvas_sample.comp) | GLSL | E | 103 |  |
 | [crates/raptor-vk/shaders/cca_mix.comp](../crates/raptor-vk/shaders/cca_mix.comp) | GLSL | E | 141 |  |
 | [crates/raptor-vk/shaders/cca_state.comp](../crates/raptor-vk/shaders/cca_state.comp) | GLSL | E | 42 |  |
-| [crates/raptor-vk/shaders/clamp.comp](../crates/raptor-vk/shaders/clamp.comp) | GLSL | E | 11 |  |
 | [crates/raptor-vk/shaders/conformer_conv.comp](../crates/raptor-vk/shaders/conformer_conv.comp) | GLSL | E | 25 |  |
 | [crates/raptor-vk/shaders/conv2d_s2.comp](../crates/raptor-vk/shaders/conv2d_s2.comp) | GLSL | E | 46 |  |
-| [crates/raptor-vk/shaders/copy.comp](../crates/raptor-vk/shaders/copy.comp) | GLSL | E | 9 |  |
-| [crates/raptor-vk/shaders/copy_v4.comp](../crates/raptor-vk/shaders/copy_v4.comp) | GLSL | E | 11 |  |
 | [crates/raptor-vk/shaders/deltanet_chunk.comp](../crates/raptor-vk/shaders/deltanet_chunk.comp) | GLSL | E | 190 |  |
 | [crates/raptor-vk/shaders/deltanet_step.comp](../crates/raptor-vk/shaders/deltanet_step.comp) | GLSL | E | 145 |  |
 | [crates/raptor-vk/shaders/deltanet_step_tok.comp](../crates/raptor-vk/shaders/deltanet_step_tok.comp) | GLSL | E | 108 |  |
@@ -437,22 +458,13 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-vk/shaders/dflash_topk16.comp](../crates/raptor-vk/shaders/dflash_topk16.comp) | GLSL | E | 228 |  |
 | [crates/raptor-vk/shaders/embed.comp](../crates/raptor-vk/shaders/embed.comp) | GLSL | E | 274 |  |
 | [crates/raptor-vk/shaders/fib.inc](../crates/raptor-vk/shaders/fib.inc) | GLSL | E | 16 |  |
-| [crates/raptor-vk/shaders/gated_norm.comp](../crates/raptor-vk/shaders/gated_norm.comp) | GLSL | E | 64 |  |
-| [crates/raptor-vk/shaders/gated_rms_norm.comp](../crates/raptor-vk/shaders/gated_rms_norm.comp) | GLSL | E | 32 |  |
-| [crates/raptor-vk/shaders/gated_rms_norm_sig.comp](../crates/raptor-vk/shaders/gated_rms_norm_sig.comp) | GLSL | E | 32 |  |
+| [crates/raptor-vk/shaders/floating.comp](../crates/raptor-vk/shaders/floating.comp) | GLSL | E | 102 |  |
+| [crates/raptor-vk/shaders/gates.comp](../crates/raptor-vk/shaders/gates.comp) | GLSL | E | 110 |  |
 | [crates/raptor-vk/shaders/gdp_step.comp](../crates/raptor-vk/shaders/gdp_step.comp) | GLSL | E | 213 |  |
-| [crates/raptor-vk/shaders/geglu.comp](../crates/raptor-vk/shaders/geglu.comp) | GLSL | E | 15 |  |
-| [crates/raptor-vk/shaders/geglu_erf.comp](../crates/raptor-vk/shaders/geglu_erf.comp) | GLSL | E | 18 |  |
-| [crates/raptor-vk/shaders/geglu_split.comp](../crates/raptor-vk/shaders/geglu_split.comp) | GLSL | E | 21 |  |
 | [crates/raptor-vk/shaders/glu_dwconv.comp](../crates/raptor-vk/shaders/glu_dwconv.comp) | GLSL | E | 24 |  |
-| [crates/raptor-vk/shaders/glu_limited.comp](../crates/raptor-vk/shaders/glu_limited.comp) | GLSL | E | 21 |  |
 | [crates/raptor-vk/shaders/hadamard.comp](../crates/raptor-vk/shaders/hadamard.comp) | GLSL | E | 94 |  |
 | [crates/raptor-vk/shaders/hc3_read.comp](../crates/raptor-vk/shaders/hc3_read.comp) | GLSL | E | 23 |  |
 | [crates/raptor-vk/shaders/hc3_write.comp](../crates/raptor-vk/shaders/hc3_write.comp) | GLSL | E | 27 |  |
-| [crates/raptor-vk/shaders/hc_combine.comp](../crates/raptor-vk/shaders/hc_combine.comp) | GLSL | E | 15 |  |
-| [crates/raptor-vk/shaders/hc_combine4.comp](../crates/raptor-vk/shaders/hc_combine4.comp) | GLSL | E | 18 |  |
-| [crates/raptor-vk/shaders/hc_combine_add.comp](../crates/raptor-vk/shaders/hc_combine_add.comp) | GLSL | E | 17 |  |
-| [crates/raptor-vk/shaders/hc_combine_add4.comp](../crates/raptor-vk/shaders/hc_combine_add4.comp) | GLSL | E | 20 |  |
 | [crates/raptor-vk/shaders/hc_gate_mix.comp](../crates/raptor-vk/shaders/hc_gate_mix.comp) | GLSL | E | 19 |  |
 | [crates/raptor-vk/shaders/hc_gate_mix_quant.comp](../crates/raptor-vk/shaders/hc_gate_mix_quant.comp) | GLSL | E | 45 |  |
 | [crates/raptor-vk/shaders/hc_lo.comp](../crates/raptor-vk/shaders/hc_lo.comp) | GLSL | E | 19 |  |
@@ -490,51 +502,23 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-vk/shaders/moe_group.comp](../crates/raptor-vk/shaders/moe_group.comp) | GLSL | E | 25 |  |
 | [crates/raptor-vk/shaders/moe_topk.comp](../crates/raptor-vk/shaders/moe_topk.comp) | GLSL | E | 83 |  |
 | [crates/raptor-vk/shaders/moe_topk_softmax.comp](../crates/raptor-vk/shaders/moe_topk_softmax.comp) | GLSL | E | 81 |  |
-| [crates/raptor-vk/shaders/mul_cols_act.comp](../crates/raptor-vk/shaders/mul_cols_act.comp) | GLSL | E | 16 |  |
-| [crates/raptor-vk/shaders/mul_head_sigmoid.comp](../crates/raptor-vk/shaders/mul_head_sigmoid.comp) | GLSL | E | 13 |  |
-| [crates/raptor-vk/shaders/mul_sigmoid.comp](../crates/raptor-vk/shaders/mul_sigmoid.comp) | GLSL | E | 11 |  |
+| [crates/raptor-vk/shaders/normalize_gates.comp](../crates/raptor-vk/shaders/normalize_gates.comp) | GLSL | E | 132 |  |
 | [crates/raptor-vk/shaders/ple_combine.comp](../crates/raptor-vk/shaders/ple_combine.comp) | GLSL | E | 41 |  |
 | [crates/raptor-vk/shaders/ple_conv.comp](../crates/raptor-vk/shaders/ple_conv.comp) | GLSL | E | 26 |  |
 | [crates/raptor-vk/shaders/ple_gate.comp](../crates/raptor-vk/shaders/ple_gate.comp) | GLSL | E | 30 |  |
+| [crates/raptor-vk/shaders/q4_rows.comp](../crates/raptor-vk/shaders/q4_rows.comp) | GLSL | E | 88 |  |
 | [crates/raptor-vk/shaders/qk_norm_rope.comp](../crates/raptor-vk/shaders/qk_norm_rope.comp) | GLSL | E | 33 |  |
-| [crates/raptor-vk/shaders/qmm_coop.comp](../crates/raptor-vk/shaders/qmm_coop.comp) | GLSL | E | 160 |  |
+| [crates/raptor-vk/shaders/qmm_coop.comp](../crates/raptor-vk/shaders/qmm_coop.comp) | GLSL | E | 170 |  |
 | [crates/raptor-vk/shaders/qmm_q8.comp](../crates/raptor-vk/shaders/qmm_q8.comp) | GLSL | E | 396 |  |
 | [crates/raptor-vk/shaders/qmm_tiled.comp](../crates/raptor-vk/shaders/qmm_tiled.comp) | GLSL | E | 168 |  |
-| [crates/raptor-vk/shaders/qmv_bf16.comp](../crates/raptor-vk/shaders/qmv_bf16.comp) | GLSL | E | 24 |  |
-| [crates/raptor-vk/shaders/qmv_bf16_wg.comp](../crates/raptor-vk/shaders/qmv_bf16_wg.comp) | GLSL | E | 46 |  |
-| [crates/raptor-vk/shaders/qmv_f16.comp](../crates/raptor-vk/shaders/qmv_f16.comp) | GLSL | E | 24 |  |
-| [crates/raptor-vk/shaders/qmv_f16_wg.comp](../crates/raptor-vk/shaders/qmv_f16_wg.comp) | GLSL | E | 48 |  |
-| [crates/raptor-vk/shaders/qmv_f32.comp](../crates/raptor-vk/shaders/qmv_f32.comp) | GLSL | E | 24 |  |
-| [crates/raptor-vk/shaders/qmv_f32_wg.comp](../crates/raptor-vk/shaders/qmv_f32_wg.comp) | GLSL | E | 39 |  |
 | [crates/raptor-vk/shaders/qmv_id_multi.comp](../crates/raptor-vk/shaders/qmv_id_multi.comp) | GLSL | E | 37 |  |
-| [crates/raptor-vk/shaders/qmv_iq1_m.comp](../crates/raptor-vk/shaders/qmv_iq1_m.comp) | GLSL | E | 66 |  |
-| [crates/raptor-vk/shaders/qmv_iq1_s.comp](../crates/raptor-vk/shaders/qmv_iq1_s.comp) | GLSL | E | 48 |  |
-| [crates/raptor-vk/shaders/qmv_iq2_s.comp](../crates/raptor-vk/shaders/qmv_iq2_s.comp) | GLSL | E | 48 |  |
-| [crates/raptor-vk/shaders/qmv_iq2_xs.comp](../crates/raptor-vk/shaders/qmv_iq2_xs.comp) | GLSL | E | 71 |  |
-| [crates/raptor-vk/shaders/qmv_iq2_xxs.comp](../crates/raptor-vk/shaders/qmv_iq2_xxs.comp) | GLSL | E | 47 |  |
-| [crates/raptor-vk/shaders/qmv_iq3_s.comp](../crates/raptor-vk/shaders/qmv_iq3_s.comp) | GLSL | E | 47 |  |
-| [crates/raptor-vk/shaders/qmv_iq3_xxs.comp](../crates/raptor-vk/shaders/qmv_iq3_xxs.comp) | GLSL | E | 43 |  |
-| [crates/raptor-vk/shaders/qmv_iq4_nl.comp](../crates/raptor-vk/shaders/qmv_iq4_nl.comp) | GLSL | E | 33 |  |
-| [crates/raptor-vk/shaders/qmv_iq4_xs.comp](../crates/raptor-vk/shaders/qmv_iq4_xs.comp) | GLSL | E | 41 |  |
 | [crates/raptor-vk/shaders/qmv_multi.comp](../crates/raptor-vk/shaders/qmv_multi.comp) | GLSL | E | 85 |  |
-| [crates/raptor-vk/shaders/qmv_nvfp4.comp](../crates/raptor-vk/shaders/qmv_nvfp4.comp) | GLSL | E | 43 |  |
 | [crates/raptor-vk/shaders/qmv_nvfp4_id.comp](../crates/raptor-vk/shaders/qmv_nvfp4_id.comp) | GLSL | E | 47 |  |
-| [crates/raptor-vk/shaders/qmv_ptq1_0.comp](../crates/raptor-vk/shaders/qmv_ptq1_0.comp) | GLSL | E | 52 |  |
-| [crates/raptor-vk/shaders/qmv_q2_k.comp](../crates/raptor-vk/shaders/qmv_q2_k.comp) | GLSL | E | 53 |  |
-| [crates/raptor-vk/shaders/qmv_q3_k.comp](../crates/raptor-vk/shaders/qmv_q3_k.comp) | GLSL | E | 65 |  |
-| [crates/raptor-vk/shaders/qmv_q4_0.comp](../crates/raptor-vk/shaders/qmv_q4_0.comp) | GLSL | E | 32 |  |
-| [crates/raptor-vk/shaders/qmv_q4_k.comp](../crates/raptor-vk/shaders/qmv_q4_k.comp) | GLSL | E | 45 |  |
 | [crates/raptor-vk/shaders/qmv_q4_k_id.comp](../crates/raptor-vk/shaders/qmv_q4_k_id.comp) | GLSL | E | 49 |  |
-| [crates/raptor-vk/shaders/qmv_q5_0.comp](../crates/raptor-vk/shaders/qmv_q5_0.comp) | GLSL | E | 36 |  |
-| [crates/raptor-vk/shaders/qmv_q5_1.comp](../crates/raptor-vk/shaders/qmv_q5_1.comp) | GLSL | E | 38 |  |
-| [crates/raptor-vk/shaders/qmv_q5_k.comp](../crates/raptor-vk/shaders/qmv_q5_k.comp) | GLSL | E | 48 |  |
-| [crates/raptor-vk/shaders/qmv_q6_k.comp](../crates/raptor-vk/shaders/qmv_q6_k.comp) | GLSL | E | 43 |  |
 | [crates/raptor-vk/shaders/qmv_q8.comp](../crates/raptor-vk/shaders/qmv_q8.comp) | GLSL | E | 299 |  |
-| [crates/raptor-vk/shaders/qmv_q8_0.comp](../crates/raptor-vk/shaders/qmv_q8_0.comp) | GLSL | E | 26 |  |
 | [crates/raptor-vk/shaders/qmv_q8r.comp](../crates/raptor-vk/shaders/qmv_q8r.comp) | GLSL | E | 72 |  |
 | [crates/raptor-vk/shaders/quant_q8.comp](../crates/raptor-vk/shaders/quant_q8.comp) | GLSL | E | 51 |  |
 | [crates/raptor-vk/shaders/quant_swiglu_q8.comp](../crates/raptor-vk/shaders/quant_swiglu_q8.comp) | GLSL | E | 32 |  |
-| [crates/raptor-vk/shaders/relu2_clamp.comp](../crates/raptor-vk/shaders/relu2_clamp.comp) | GLSL | E | 21 |  |
 | [crates/raptor-vk/shaders/rms_norm.comp](../crates/raptor-vk/shaders/rms_norm.comp) | GLSL | E | 39 |  |
 | [crates/raptor-vk/shaders/rms_norm_heads.comp](../crates/raptor-vk/shaders/rms_norm_heads.comp) | GLSL | E | 46 |  |
 | [crates/raptor-vk/shaders/rms_norm_quant.comp](../crates/raptor-vk/shaders/rms_norm_quant.comp) | GLSL | E | 66 |  |
@@ -545,43 +529,41 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-vk/shaders/rope_vision.comp](../crates/raptor-vk/shaders/rope_vision.comp) | GLSL | E | 25 |  |
 | [crates/raptor-vk/shaders/rope_vision_g4.comp](../crates/raptor-vk/shaders/rope_vision_g4.comp) | GLSL | E | 30 |  |
 | [crates/raptor-vk/shaders/rope_yarn_mla.comp](../crates/raptor-vk/shaders/rope_yarn_mla.comp) | GLSL | E | 66 |  |
+| [crates/raptor-vk/shaders/routing.comp](../crates/raptor-vk/shaders/routing.comp) | GLSL | E | 91 |  |
 | [crates/raptor-vk/shaders/sample_topk.comp](../crates/raptor-vk/shaders/sample_topk.comp) | GLSL | E | 86 |  |
-| [crates/raptor-vk/shaders/scale.comp](../crates/raptor-vk/shaders/scale.comp) | GLSL | E | 11 |  |
 | [crates/raptor-vk/shaders/scaled_residual_norm.comp](../crates/raptor-vk/shaders/scaled_residual_norm.comp) | GLSL | E | 38 |  |
 | [crates/raptor-vk/shaders/shortconv_step.comp](../crates/raptor-vk/shaders/shortconv_step.comp) | GLSL | E | 40 |  |
 | [crates/raptor-vk/shaders/situ.comp](../crates/raptor-vk/shaders/situ.comp) | GLSL | E | 21 |  |
 | [crates/raptor-vk/shaders/situ_id.comp](../crates/raptor-vk/shaders/situ_id.comp) | GLSL | E | 24 |  |
-| [crates/raptor-vk/shaders/softcap.comp](../crates/raptor-vk/shaders/softcap.comp) | GLSL | E | 11 |  |
 | [crates/raptor-vk/shaders/split_qg.comp](../crates/raptor-vk/shaders/split_qg.comp) | GLSL | E | 16 |  |
 | [crates/raptor-vk/shaders/ssm_conv_silu.comp](../crates/raptor-vk/shaders/ssm_conv_silu.comp) | GLSL | E | 52 |  |
 | [crates/raptor-vk/shaders/sum_splits.comp](../crates/raptor-vk/shaders/sum_splits.comp) | GLSL | E | 13 |  |
-| [crates/raptor-vk/shaders/swiglu.comp](../crates/raptor-vk/shaders/swiglu.comp) | GLSL | E | 13 |  |
-| [crates/raptor-vk/shaders/swiglu_oai.comp](../crates/raptor-vk/shaders/swiglu_oai.comp) | GLSL | E | 23 |  |
 | [crates/raptor-vk/shaders/tq4.inc](../crates/raptor-vk/shaders/tq4.inc) | GLSL | E | 1 |  |
 | [crates/raptor-vk/shaders/turboquant.glsl](../crates/raptor-vk/shaders/turboquant.glsl) | GLSL | E | 58 |  |
 | [crates/raptor-vk/shaders/two_streams.comp](../crates/raptor-vk/shaders/two_streams.comp) | GLSL | E | 102 |  |
+| [crates/raptor-vk/shaders/vector.comp](../crates/raptor-vk/shaders/vector.comp) | GLSL | E | 85 |  |
 | [crates/raptor-vk/shaders/zaya_route.comp](../crates/raptor-vk/shaders/zaya_route.comp) | GLSL | E | 32 |  |
 | [crates/raptor-vk/src/buffer.rs](../crates/raptor-vk/src/buffer.rs) | Rust | D/E | 131 |  |
 | [crates/raptor-vk/src/context.rs](../crates/raptor-vk/src/context.rs) | Rust | D/E | 1,776 |  |
 | [crates/raptor-vk/src/copyq.rs](../crates/raptor-vk/src/copyq.rs) | Rust | D/E | 230 |  |
 | [crates/raptor-vk/src/kv_extra.rs](../crates/raptor-vk/src/kv_extra.rs) | Rust | D/E | 195 |  |
-| [crates/raptor-vk/src/lib.rs](../crates/raptor-vk/src/lib.rs) | Rust | D/E | 46 |  |
-| [crates/raptor-vk/src/pipelines.rs](../crates/raptor-vk/src/pipelines.rs) | Rust | D/E | 1,747 |  |
+| [crates/raptor-vk/src/lib.rs](../crates/raptor-vk/src/lib.rs) | Rust | D/E | 48 |  |
+| [crates/raptor-vk/src/pipelines.rs](../crates/raptor-vk/src/pipelines.rs) | Rust | D/E | 1,705 |  |
 | [crates/raptor-vk/src/profile.rs](../crates/raptor-vk/src/profile.rs) | Rust | D/E | 125 |  |
 | [crates/raptor-vk/src/recorder/attention.rs](../crates/raptor-vk/src/recorder/attention.rs) | Rust | B/E | 1,324 |  |
-| [crates/raptor-vk/src/recorder/matmul.rs](../crates/raptor-vk/src/recorder/matmul.rs) | Rust | B/E | 656 |  |
+| [crates/raptor-vk/src/recorder/matmul.rs](../crates/raptor-vk/src/recorder/matmul.rs) | Rust | B/E | 644 |  |
 | [crates/raptor-vk/src/recorder/mod.rs](../crates/raptor-vk/src/recorder/mod.rs) | Rust | B/E | 480 |  |
 | [crates/raptor-vk/src/recorder/moe.rs](../crates/raptor-vk/src/recorder/moe.rs) | Rust | B/E | 610 |  |
 | [crates/raptor-vk/src/recorder/ops.rs](../crates/raptor-vk/src/recorder/ops.rs) | Rust | B/E | 2,796 |  |
 | [crates/raptor-vk/src/select.rs](../crates/raptor-vk/src/select.rs) | Rust | B/E | 335 |  |
 | [crates/raptor-vk/src/shader_limits.rs](../crates/raptor-vk/src/shader_limits.rs) | Rust | D/E | 108 |  |
 | [crates/raptor-vk/src/turboquant.rs](../crates/raptor-vk/src/turboquant.rs) | Rust | B/E | 67 |  |
-| [crates/raptor-vk/src/wtype.rs](../crates/raptor-vk/src/wtype.rs) | Rust | B/E | 96 |  |
+| [crates/raptor-vk/src/wtype.rs](../crates/raptor-vk/src/wtype.rs) | Rust | B/E | 80 |  |
 
 </details>
 
 <details>
-<summary>CLI, API and application logic (63 files)</summary>
+<summary>CLI, API and application logic (64 files)</summary>
 
 | Source | Language | Class | Lines | Blood cfg |
 | --- | --- | --- | ---: | --- |
@@ -602,6 +584,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-engine/blood/requests.blood](../crates/raptor-engine/blood/requests.blood) | Blood | A | 179 |  |
 | [crates/raptor-engine/blood/residency.blood](../crates/raptor-engine/blood/residency.blood) | Blood | A | 164 |  |
 | [crates/raptor-engine/blood/rtf.blood](../crates/raptor-engine/blood/rtf.blood) | Blood | A | 143 |  |
+| [crates/raptor-engine/blood/server_policy.blood](../crates/raptor-engine/blood/server_policy.blood) | Blood | A | 254 |  |
 | [crates/raptor-engine/blood/starter.blood](../crates/raptor-engine/blood/starter.blood) | Blood | A | 66 |  |
 | [crates/raptor-engine/blood/stream.blood](../crates/raptor-engine/blood/stream.blood) | Blood | A | 121 |  |
 | [crates/raptor-engine/blood/switch.blood](../crates/raptor-engine/blood/switch.blood) | Blood | A | 48 |  |
@@ -613,20 +596,20 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-server/src/batch.rs](../crates/raptor-server/src/batch.rs) | Rust | B/D | 1,046 |  |
 | [crates/raptor-server/src/contexts.rs](../crates/raptor-server/src/contexts.rs) | Rust | B/D | 134 |  |
 | [crates/raptor-server/src/documents/html.rs](../crates/raptor-server/src/documents/html.rs) | Rust | C/D | 151 | fallback |
-| [crates/raptor-server/src/documents/legacy.rs](../crates/raptor-server/src/documents/legacy.rs) | Rust | C/D | 873 |  |
+| [crates/raptor-server/src/documents/legacy.rs](../crates/raptor-server/src/documents/legacy.rs) | Rust | C/D | 922 | fallback |
 | [crates/raptor-server/src/documents/mod.rs](../crates/raptor-server/src/documents/mod.rs) | Rust | C/D | 663 |  |
-| [crates/raptor-server/src/documents/office.rs](../crates/raptor-server/src/documents/office.rs) | Rust | C/D | 448 |  |
-| [crates/raptor-server/src/documents/pdfimg.rs](../crates/raptor-server/src/documents/pdfimg.rs) | Rust | C/D | 942 |  |
+| [crates/raptor-server/src/documents/office.rs](../crates/raptor-server/src/documents/office.rs) | Rust | C/D | 509 | fallback |
+| [crates/raptor-server/src/documents/pdfimg.rs](../crates/raptor-server/src/documents/pdfimg.rs) | Rust | C/D | 1,051 | fallback |
 | [crates/raptor-server/src/documents/rtf.rs](../crates/raptor-server/src/documents/rtf.rs) | Rust | C/D | 302 | fallback |
 | [crates/raptor-server/src/documents/xml.rs](../crates/raptor-server/src/documents/xml.rs) | Rust | C/D | 134 |  |
 | [crates/raptor-server/src/documents/zip.rs](../crates/raptor-server/src/documents/zip.rs) | Rust | C/D | 180 | fallback |
 | [crates/raptor-server/src/drive.rs](../crates/raptor-server/src/drive.rs) | Rust | B/D | 731 |  |
-| [crates/raptor-server/src/drive/catalog.rs](../crates/raptor-server/src/drive/catalog.rs) | Rust | B/D | 442 |  |
+| [crates/raptor-server/src/drive/catalog.rs](../crates/raptor-server/src/drive/catalog.rs) | Rust | B/D | 443 |  |
 | [crates/raptor-server/src/folders.rs](../crates/raptor-server/src/folders.rs) | Rust | B/D | 236 |  |
 | [crates/raptor-server/src/hf.rs](../crates/raptor-server/src/hf.rs) | Rust | B/D | 1,347 |  |
 | [crates/raptor-server/src/hf/publication.rs](../crates/raptor-server/src/hf/publication.rs) | Rust | B/D | 221 |  |
 | [crates/raptor-server/src/lib.rs](../crates/raptor-server/src/lib.rs) | Rust | B/D | 169 |  |
-| [crates/raptor-server/src/oneshot.rs](../crates/raptor-server/src/oneshot.rs) | Rust | B/D | 36 |  |
+| [crates/raptor-server/src/oneshot.rs](../crates/raptor-server/src/oneshot.rs) | Rust | B/D | 134 | fallback |
 | [crates/raptor-server/src/radeon.rs](../crates/raptor-server/src/radeon.rs) | Rust | C/D | 110 |  |
 | [crates/raptor-server/src/reasoning.rs](../crates/raptor-server/src/reasoning.rs) | Rust | B/D | 733 |  |
 | [crates/raptor-server/src/routes/admin.rs](../crates/raptor-server/src/routes/admin.rs) | Rust | C/D | 277 |  |
@@ -684,12 +667,12 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-package/src/bin/raptor-notices.rs](../crates/raptor-package/src/bin/raptor-notices.rs) | Rust | B/D | 310 |  |
 | [crates/raptor-package/src/bin/raptor-setup.rs](../crates/raptor-package/src/bin/raptor-setup.rs) | Rust | B/D | 498 | fallback |
 | [crates/raptor-package/src/lib.rs](../crates/raptor-package/src/lib.rs) | Rust | B/D | 357 | yes |
-| [crates/raptor-package/src/main.rs](../crates/raptor-package/src/main.rs) | Rust | B/D | 361 | fallback |
+| [crates/raptor-package/src/main.rs](../crates/raptor-package/src/main.rs) | Rust | B/D | 362 | fallback |
 
 </details>
 
 <details>
-<summary>Development, tests and build (127 files)</summary>
+<summary>Development, tests and build (131 files)</summary>
 
 | Source | Language | Class | Lines | Blood cfg |
 | --- | --- | --- | ---: | --- |
@@ -702,7 +685,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [.github/workflows/audit.yml](../.github/workflows/audit.yml) | YAML | D | 33 |  |
 | [.github/workflows/ci.yml](../.github/workflows/ci.yml) | YAML | D | 116 |  |
 | [.github/workflows/drafters.yml](../.github/workflows/drafters.yml) | YAML | D | 31 |  |
-| [.github/workflows/packages.yml](../.github/workflows/packages.yml) | YAML | D | 127 |  |
+| [.github/workflows/packages.yml](../.github/workflows/packages.yml) | YAML | D | 146 |  |
 | [.github/workflows/release.yml](../.github/workflows/release.yml) | YAML | D | 44 |  |
 | [Cargo.toml](../Cargo.toml) | TOML | D | 62 |  |
 | [ci/bench_check.py](../ci/bench_check.py) | Python | B/D | 85 |  |
@@ -714,14 +697,17 @@ Expand a group for the source, migration class and physical line count. The fina
 | [ci/mtp_lossless.sh](../ci/mtp_lossless.sh) | Shell | B/D | 28 |  |
 | [ci/naming_gate.sh](../ci/naming_gate.sh) | Shell | B/D | 31 |  |
 | [ci/nightly_gpu_check.sh](../ci/nightly_gpu_check.sh) | Shell | B/D | 33 |  |
-| [ci/render_build.py](../ci/render_build.py) | Python | B/D | 113 |  |
+| [ci/render_build.py](../ci/render_build.py) | Python | B/D | 120 |  |
+| [ci/render_sandbox.sh](../ci/render_sandbox.sh) | Shell | B/D | 48 |  |
 | [ci/run_nextest.py](../ci/run_nextest.py) | Python | B/D | 32 |  |
+| [ci/setup_blood.py](../ci/setup_blood.py) | Python | B/D | 121 |  |
 | [ci/setup_glslang.ps1](../ci/setup_glslang.ps1) | PowerShell | B/D | 14 |  |
 | [ci/smoke_windows.py](../ci/smoke_windows.py) | Python | B/D | 253 |  |
 | [ci/soak.py](../ci/soak.py) | Python | B/D | 486 |  |
 | [ci/soak.sh](../ci/soak.sh) | Shell | B/D | 32 |  |
 | [ci/test_gpu_check.py](../ci/test_gpu_check.py) | Python | B/D | 225 |  |
 | [ci/test_nextest_policy.py](../ci/test_nextest_policy.py) | Python | B/D | 76 |  |
+| [ci/test_setup_blood.py](../ci/test_setup_blood.py) | Python | B/D | 50 |  |
 | [ci/test_windows_pe.py](../ci/test_windows_pe.py) | Python | B/D | 47 |  |
 | [ci/windows_pe.py](../ci/windows_pe.py) | Python | B/D | 93 |  |
 | [crates/raptor-app/Cargo.toml](../crates/raptor-app/Cargo.toml) | TOML | D | 62 |  |
@@ -729,12 +715,12 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-app/examples/decode_study.rs](../crates/raptor-app/examples/decode_study.rs) | Rust | B | 141 |  |
 | [crates/raptor-app/examples/drive_train.rs](../crates/raptor-app/examples/drive_train.rs) | Rust | B | 185 |  |
 | [crates/raptor-app/src/desktop/sharing/tunnel/tests.rs](../crates/raptor-app/src/desktop/sharing/tunnel/tests.rs) | Rust | B | 137 |  |
-| [crates/raptor-cpu/Cargo.toml](../crates/raptor-cpu/Cargo.toml) | TOML | D | 10 |  |
+| [crates/raptor-cpu/Cargo.toml](../crates/raptor-cpu/Cargo.toml) | TOML | D | 14 |  |
 | [crates/raptor-cpu/examples/bench_gemm.rs](../crates/raptor-cpu/examples/bench_gemm.rs) | Rust | B | 50 |  |
 | [crates/raptor-cpu/examples/bench_gemv.rs](../crates/raptor-cpu/examples/bench_gemv.rs) | Rust | B | 53 |  |
 | [crates/raptor-cpu/examples/real_tensor.rs](../crates/raptor-cpu/examples/real_tensor.rs) | Rust | B | 126 |  |
 | [crates/raptor-cpu/examples/support/matrix.rs](../crates/raptor-cpu/examples/support/matrix.rs) | Rust | B | 53 |  |
-| [crates/raptor-engine/Cargo.toml](../crates/raptor-engine/Cargo.toml) | TOML | D | 38 |  |
+| [crates/raptor-engine/Cargo.toml](../crates/raptor-engine/Cargo.toml) | TOML | D | 39 |  |
 | [crates/raptor-engine/blood/Cargo.toml](../crates/raptor-engine/blood/Cargo.toml) | TOML | D | 14 |  |
 | [crates/raptor-engine/blood/build.rs](../crates/raptor-engine/blood/build.rs) | Rust | D | 58 |  |
 | [crates/raptor-engine/blood/package.blood](../crates/raptor-engine/blood/package.blood) | Blood | D | 5 |  |
@@ -745,7 +731,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-engine/src/engine/control_tests.rs](../crates/raptor-engine/src/engine/control_tests.rs) | Rust | B | 939 |  |
 | [crates/raptor-engine/src/engine/tests.rs](../crates/raptor-engine/src/engine/tests.rs) | Rust | B | 1,650 |  |
 | [crates/raptor-engine/src/hip_exec/tests.rs](../crates/raptor-engine/src/hip_exec/tests.rs) | Rust | B | 171 |  |
-| [crates/raptor-engine/src/vk_exec/tests.rs](../crates/raptor-engine/src/vk_exec/tests.rs) | Rust | B | 12 |  |
+| [crates/raptor-engine/src/vk_exec/tests.rs](../crates/raptor-engine/src/vk_exec/tests.rs) | Rust | B | 67 |  |
 | [crates/raptor-engine/tests/cpu_bonsai.rs](../crates/raptor-engine/tests/cpu_bonsai.rs) | Rust | B | 55 |  |
 | [crates/raptor-engine/tests/cpu_synth.rs](../crates/raptor-engine/tests/cpu_synth.rs) | Rust | B | 2,854 |  |
 | [crates/raptor-engine/tests/hostile_audio.rs](../crates/raptor-engine/tests/hostile_audio.rs) | Rust | B | 69 |  |
@@ -771,14 +757,15 @@ Expand a group for the source, migration class and physical line count. The fina
 | [crates/raptor-tok/tests/hostile_templates.rs](../crates/raptor-tok/tests/hostile_templates.rs) | Rust | B | 82 |  |
 | [crates/raptor-tok/tests/jinja_templates.rs](../crates/raptor-tok/tests/jinja_templates.rs) | Rust | B | 175 |  |
 | [crates/raptor-vk/Cargo.toml](../crates/raptor-vk/Cargo.toml) | TOML | D | 15 |  |
-| [crates/raptor-vk/build.rs](../crates/raptor-vk/build.rs) | Rust | D | 754 |  |
-| [crates/raptor-vk/src/tests.rs](../crates/raptor-vk/src/tests.rs) | Rust | B | 4,656 |  |
+| [crates/raptor-vk/build.rs](../crates/raptor-vk/build.rs) | Rust | D | 757 |  |
+| [crates/raptor-vk/src/normalize_gates_tests.rs](../crates/raptor-vk/src/normalize_gates_tests.rs) | Rust | B | 137 |  |
+| [crates/raptor-vk/src/tests.rs](../crates/raptor-vk/src/tests.rs) | Rust | B | 5,014 |  |
 | [experiments/cubecl/Cargo.toml](../experiments/cubecl/Cargo.toml) | TOML | D | 12 |  |
 | [experiments/cubecl/build.rs](../experiments/cubecl/build.rs) | Rust | B/D | 7 |  |
 | [experiments/cubecl/src/main.rs](../experiments/cubecl/src/main.rs) | Rust | B/D | 132 |  |
 | [rustfmt.toml](../rustfmt.toml) | TOML | D | 1 |  |
 | [scripts/New-Drafter.ps1](../scripts/New-Drafter.ps1) | PowerShell | B/D | 63 |  |
-| [scripts/bench_control.py](../scripts/bench_control.py) | Python | B/D | 210 |  |
+| [scripts/bench_control.py](../scripts/bench_control.py) | Python | B/D | 216 |  |
 | [scripts/blood_inventory.py](../scripts/blood_inventory.py) | Python | B/D | 260 |  |
 | [scripts/build_blood.ps1](../scripts/build_blood.ps1) | PowerShell | B/D | 25 |  |
 | [scripts/decode_study.py](../scripts/decode_study.py) | Python | B/D | 99 |  |
@@ -792,7 +779,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [scripts/expert_profile.py](../scripts/expert_profile.py) | Python | B/D | 56 |  |
 | [scripts/expert_replay.py](../scripts/expert_replay.py) | Python | B/D | 152 |  |
 | [scripts/ggml_data.py](../scripts/ggml_data.py) | Python | B/D | 52 |  |
-| [scripts/gpu_bench.py](../scripts/gpu_bench.py) | Python | B/D | 818 |  |
+| [scripts/gpu_bench.py](../scripts/gpu_bench.py) | Python | B/D | 868 |  |
 | [scripts/kv_blood/__init__.py](../scripts/kv_blood/__init__.py) | Python | B/D | 12 |  |
 | [scripts/kv_blood/codebooks.blood](../scripts/kv_blood/codebooks.blood) | Blood | A | 173 |  |
 | [scripts/kv_blood/main.blood](../scripts/kv_blood/main.blood) | Blood | A | 206 |  |
@@ -808,7 +795,7 @@ Expand a group for the source, migration class and physical line count. The fina
 | [scripts/test_drafters.py](../scripts/test_drafters.py) | Python | B/D | 111 |  |
 | [scripts/test_drive_training.py](../scripts/test_drive_training.py) | Python | B/D | 132 |  |
 | [scripts/test_expert_replay.py](../scripts/test_expert_replay.py) | Python | B/D | 108 |  |
-| [scripts/test_gpu_bench.py](../scripts/test_gpu_bench.py) | Python | B/D | 740 |  |
+| [scripts/test_gpu_bench.py](../scripts/test_gpu_bench.py) | Python | B/D | 802 |  |
 | [scripts/test_kv_blood.py](../scripts/test_kv_blood.py) | Python | B/D | 65 |  |
 | [scripts/test_official_runtime.py](../scripts/test_official_runtime.py) | Python | B/D | 120 |  |
 | [scripts/test_release_guard.py](../scripts/test_release_guard.py) | Python | B/D | 93 |  |

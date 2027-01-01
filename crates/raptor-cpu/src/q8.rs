@@ -1457,11 +1457,6 @@ mod avx2 {
         }
         hsum_ps(acc)
     }
-
-    #[allow(dead_code)]
-    pub unsafe fn _unused(v: __m256i) -> i32 {
-        hsum_epi32(v)
-    }
 }
 
 /// True when `row_dot4_q8` has a four-token kernel for `ty`.

@@ -1,0 +1,308 @@
+namespace raptor
+
+// A graph walk owns its cache numbering and the latest writer of each
+// attention family. The caller supplies metadata and tensor shapes only.
+@repr(C)
+pub struct ModelGrid {
+    pub tensors: u64,
+    pub blocks: u64,
+    pub draft: u64,
+    pub repeats: u64,
+    pub physical: u64,
+    pub layers: u64,
+    pub width: u64,
+    pub heads: u64,
+    pub dim: u64,
+    pub keys: u64,
+    pub rotary: u64,
+    pub local_dim: u64,
+    pub local_rot: u64,
+    pub window: u64,
+    pub period: u64,
+    pub pattern_len: u64,
+    pub shared: u64,
+    pub interval: u64,
+    pub slots: u64,
+    pub widest: u64,
+    pub last_local: u64,
+    pub last_global: u64,
+    pub keys_local: u64,
+    pub keys_global: u64,
+    pub layout: u8,
+    pub gate: u8,
+    pub looped: bool,
+    pub custom: bool,
+    pub explicit_dim: bool,
+    pub explicit_keys: bool,
+    pub explicit_rot: bool,
+    pub explicit_local_rot: bool,
+    pub explicit_period: bool,
+    pub global_nope: bool,
+    pub factors: bool,
+    pub has_freqs: bool,
+    pub yarn: bool,
+    pub linear: bool,
+    pub hybrid: bool,
+    pub gemma_base: bool,
+}
+
+@repr(C)
+pub struct ModelStep {
+    pub index: u64,
+    pub local_keys: u64,
+    pub q_rows: u64,
+    pub k_rows: u64,
+    pub heads: u64,
+    pub keys: u64,
+    pub dim: u64,
+    pub rotary: u64,
+    pub slot: u64,
+    pub window: u64,
+    pub pattern: u8,
+    pub recurrent: u8,
+    pub kind: u8,
+    pub key_tensor: bool,
+    pub gate_tensor: bool,
+    pub norm_tensor: bool,
+    pub local: bool,
+    pub writer: bool,
+    pub norm: bool,
+    pub factors: bool,
+    pub interleaved: bool,
+    pub scalar_gate: bool,
+    pub vector_gate: bool,
+}
+
+// Layout codes follow Network.graph. Rejection codes are mapped to the
+// model-specific diagnostics by the GGUF adapter.
+@export("raptor_prepare_grid")
+pub fn prepare_grid(name: [u8], mut p: ModelGrid) -> u32 {
+    if p.blocks > p.tensors { return 1 }
+    if p.heads == 0 || p.width == 0 { return 2 }
+    p.physical = p.blocks.saturating_sub(p.draft)
+    if !p.looped || p.repeats == 0 { p.repeats = 1 }
+    p.layers = p.physical.saturating_mul(p.repeats)
+    if p.layers > 65536 { return 3 }
+    if !p.explicit_dim { p.dim = p.width / p.heads }
+    if !p.explicit_keys { p.keys = p.heads }
+    if !p.explicit_rot { p.rotary = p.dim }
+    if !p.explicit_local_rot {
+        p.local_rot = if p.layout == 2 { p.local_dim } else { p.rotary }
+    }
+    let arch = std.text.from_utf8_slice(name) ?? ""
+    p.gemma_base = p.layout == 2 || (p.layout == 1 && arch.starts_with("gemma"))
+    p.hybrid = p.layout == 0 && p.custom
+    p.slots = 0
+    p.widest = if p.layout <= 1 { p.keys } else { 0 }
+    p.last_local = 0
+    p.last_global = 0
+    if p.interval == 0 { p.interval = 1 }
+    if p.layout == 1 {
+        if arch == "gemma2" {
+            if p.layers == 46 { return 4 }
+            p.period = 2
+        } else if !p.explicit_period {
+            p.period = if arch == "gpt-oss" { 2 } else { 6 }
+        }
+        if p.window == 0 || p.period == 0 { return 5 }
+    }
+    if p.layout == 2 && (p.layers.saturating_sub(p.shared) < 2 || p.pattern_len < p.layers || p.window == 0) {
+        return 6
+    }
+    0
+}
+
+// pattern and recurrent use 2 for missing entries. Slots in the two writer
+// cursors are one-based so slot zero never stands in for an absent writer.
+@export("raptor_grid_step")
+pub fn grid_step(mut p: ModelGrid, mut s: ModelStep) -> u32 {
+    if s.index >= p.layers || p.layout > 4 { return 7 }
+    let periodic = p.layout == 1
+    let paired = p.layout == 2
+    let conv = p.layout == 3
+    let delta = p.layout == 4
+    if conv && s.local_keys == 0 {
+        p.hybrid = true
+        s.kind = 1
+        return 0
+    }
+    if delta && (s.recurrent == 1 || (s.recurrent == 2 && (s.index + 1) % p.interval != 0)) {
+        p.hybrid = true
+        s.kind = 2
+        return 0
+    }
+    s.kind = 0
+    s.local = (conv || paired || periodic) && s.pattern == 1
+    if periodic && p.pattern_len < p.layers { s.local = (s.index + 1) % p.period != 0 }
+    s.window = if s.local || p.layout == 0 { p.window } else { 0 }
+    s.norm = paired || delta || s.norm_tensor
+    s.interleaved = delta && p.gate == 1
+    s.scalar_gate = (periodic || conv) && p.gate == 2 && s.gate_tensor
+    s.vector_gate = p.layout <= 1 && p.gate == 3 && s.gate_tensor
+    s.factors = if delta { p.yarn }
+        else if periodic { p.yarn || (!s.local && p.linear) }
+        else { !s.local && p.has_freqs && (p.factors || (p.layout == 0 && p.yarn)) }
+    s.dim = if paired && s.local { p.local_dim } else { p.dim }
+    s.rotary = if (periodic || paired) && s.local { p.local_rot }
+        else if periodic && p.global_nope { 0 }
+        else { p.rotary }
+    if s.rotary > s.dim { s.rotary = s.dim }
+    s.heads = p.heads
+    s.keys = if conv { s.local_keys } else { p.keys }
+    s.writer = !paired || s.index < p.layers.saturating_sub(p.shared)
+    s.slot = p.slots
+    if paired {
+        if s.dim == 0 { return 8 }
+        s.heads = s.q_rows / s.dim
+        if !s.writer {
+            let last = if s.local { p.last_local } else { p.last_global }
+            if last == 0 { return 9 }
+            s.slot = last - 1
+            s.keys = if s.local { p.keys_local } else { p.keys_global }
+        } else {
+            if s.key_tensor { s.keys = s.k_rows / s.dim }
+            if s.local {
+                p.last_local = p.slots + 1
+                p.keys_local = s.keys
+            } else {
+                p.last_global = p.slots + 1
+                p.keys_global = s.keys
+            }
+        }
+    }
+    if s.writer { p.slots += 1 }
+    if s.keys > p.widest { p.widest = s.keys }
+    0
+}
+
+// Return zero for invalid routing geometry. The router's index capacity is
+// independent of how many of the experts are active at a given token.
+@export("raptor_expert_width")
+pub fn expert_width(count: u64, active: u64, columns: u64, router: u8) -> u64 {
+    let limit: u64 = if router == 3 { 512 } else { 256 }
+    if count > limit || active > count || active == 0 { return 0 }
+    let width = active.checked_mul(columns) ?? 0
+    if router == 4 && width > std.u64.MAX / 2 { return 0 }
+    width
+}
+
+test "routed widths validate both the router and the combined scratch space" {
+    assert expert_width(512, 8, 256, 3) == 2048
+    assert expert_width(257, 2, 32, 1) == 0
+    assert expert_width(8, 9, 32, 3) == 0
+    assert expert_width(16, 4, std.u64.MAX, 3) == 0
+    assert expert_width(2, 1, std.u64.MAX, 4) == 0
+}
+
+priv fn fixture_grid() -> ModelGrid {
+    let p = ModelGrid {
+        tensors: 0,
+        blocks: 0,
+        draft: 0,
+        repeats: 0,
+        physical: 0,
+        layers: 0,
+        width: 0,
+        heads: 0,
+        dim: 0,
+        keys: 0,
+        rotary: 0,
+        local_dim: 0,
+        local_rot: 0,
+        window: 0,
+        period: 0,
+        pattern_len: 0,
+        shared: 0,
+        interval: 0,
+        slots: 0,
+        widest: 0,
+        last_local: 0,
+        last_global: 0,
+        keys_local: 0,
+        keys_global: 0,
+        layout: 0,
+        gate: 0,
+        looped: false,
+        custom: false,
+        explicit_dim: false,
+        explicit_keys: false,
+        explicit_rot: false,
+        explicit_local_rot: false,
+        explicit_period: false,
+        global_nope: false,
+        factors: false,
+        has_freqs: false,
+        yarn: false,
+        linear: false,
+        hybrid: false,
+        gemma_base: false,
+    }
+    p.tensors = 100
+    p.blocks = 6
+    p.heads = 4
+    p.width = 128
+    p.window = 16
+    p.local_dim = 16
+    p.pattern_len = 6
+    p
+}
+
+priv fn fixture_step() -> ModelStep {
+    ModelStep {
+        index: 0,
+        local_keys: 0,
+        q_rows: 0,
+        k_rows: 0,
+        heads: 0,
+        keys: 0,
+        dim: 0,
+        rotary: 0,
+        slot: 0,
+        window: 0,
+        pattern: 0,
+        recurrent: 0,
+        kind: 0,
+        key_tensor: false,
+        gate_tensor: false,
+        norm_tensor: false,
+        local: false,
+        writer: false,
+        norm: false,
+        factors: false,
+        interleaved: false,
+        scalar_gate: false,
+        vector_gate: false,
+    }
+}
+
+test "two KV families can share slot zero and a later global projection" {
+    let p = fixture_grid()
+    p.layout = 2
+    p.shared = 3
+    assert prepare_grid(std.bytes.of_str("gemma4"),mut p) == 0
+    let s = fixture_step()
+    s.key_tensor = true
+    s.q_rows = 128
+    for i in 0..6 {
+        s.index = i
+        s.pattern = if i == 0 || i == 4 { 1 } else { 0 }
+        s.k_rows = if i == 0 { 32 } else { 96 }
+        assert grid_step(mut p,mut s) == 0
+        if i == 4 { assert s.slot == 0 && s.keys == 2 && !s.writer && s.heads == 8 }
+        if i == 5 { assert s.slot == 2 && s.keys == 3 && !s.writer && s.heads == 4 }
+    }
+    assert p.slots == 3 && p.widest == 3
+}
+
+test "trunk sizing rejects excessive loop counts before allocating any layers" {
+    let p = fixture_grid()
+    p.looped = true
+    p.draft = 2
+    p.repeats = std.u64.MAX
+    assert prepare_grid([],mut p) == 3
+    p.repeats = 16384
+    assert prepare_grid([],mut p) == 0
+    assert p.layers == 65536 && p.physical == 4
+    p.heads = 0
+    assert prepare_grid([],mut p) == 2
+}

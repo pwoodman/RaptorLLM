@@ -9,6 +9,7 @@ use std::rc::Rc;
 /// A page image must have at least this many pixels (smaller ones are logos, stamps, bullets).
 const MIN_AREA: i64 = 160_000;
 /// Largest image decoded from raw pixels (RGB in memory is three times this).
+#[cfg(not(feature = "blood"))]
 const MAX_PIXELS: i64 = 40 << 20;
 /// How many pages are looked at to find `max` page images (pages without one are skipped).
 const MAX_SCAN_PAGES: usize = 64;
@@ -18,6 +19,34 @@ const MAX_TOTAL_STREAMS: u64 = 1 << 30;
 /// Most bytes of page images one document may hand to the model (they are cached, and base64 doubles them in the
 /// request): real scans are a few MB a page.
 const MAX_SCAN_BYTES: usize = 64 << 20;
+
+fn claim_bytes(used: &mut u64, size: u64, images: bool) -> Result<(), String> {
+    #[cfg(feature = "blood")]
+    let status = {
+        unsafe extern "C" {
+            fn raptor_pdf_claim(used: *mut u64, size: u64, images: bool) -> u8;
+        }
+        raptor_blood::checked(unsafe { raptor_pdf_claim(used, size, images) })
+    };
+    #[cfg(not(feature = "blood"))]
+    let status = {
+        let budget = if images { MAX_SCAN_BYTES as u64 } else { MAX_TOTAL_STREAMS };
+        match used.checked_add(size) {
+            _ if !images && size > MAX_STREAM => 1,
+            Some(total) if total <= budget => {
+                *used = total;
+                0
+            }
+            _ => 2,
+        }
+    };
+    match status {
+        0 => Ok(()),
+        1 => Err(format!("a stream inflates to more than {} MiB", MAX_STREAM >> 20)),
+        _ if images => Err(format!("its page images add up to more than {} MiB", MAX_SCAN_BYTES >> 20)),
+        _ => Err("the PDF inflates to more than 1 GiB of stream data".into()),
+    }
+}
 
 /// Collects at most `max` bytes, then fails.
 struct Capped {
@@ -156,8 +185,7 @@ fn check_packed(bytes: &[u8]) -> Result<(), String> {
         let data = data.strip_prefix(b"\r").unwrap_or(data);
         let data = data.strip_prefix(b"\n").unwrap_or(data);
         let n = flate_len(data, MAX_STREAM);
-        total += n;
-        if n > MAX_STREAM || total > MAX_TOTAL_STREAMS {
+        if claim_bytes(&mut total, n, false).is_err() {
             return Err("the PDF inflates to an absurd size".into());
         }
     }
@@ -181,14 +209,7 @@ fn check_doc(doc: &Document) -> Result<(), String> {
             if is_image(st) {
                 continue;
             }
-            let n = inflated_len(st, MAX_STREAM);
-            if n > MAX_STREAM {
-                return Err(format!("a stream inflates to more than {} MiB", MAX_STREAM >> 20));
-            }
-            total += n;
-            if total > MAX_TOTAL_STREAMS {
-                return Err("the PDF inflates to more than 1 GiB of stream data".into());
-            }
+            claim_bytes(&mut total, inflated_len(st, MAX_STREAM), false)?;
         }
     }
     Ok(())
@@ -416,12 +437,16 @@ pub(super) fn scan(bytes: &[u8], max: usize) -> Result<Scan, String> {
     let pages = doc.get_pages();
     let mut out = Vec::new();
     let mut first_err: Option<String> = None;
+    let mut retained = 0;
     for (&no, &id) in pages.iter().take(MAX_SCAN_PAGES) {
         if out.len() >= max {
             break;
         }
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| page_image(&doc, id))) {
-            Ok(Ok(Some((bytes, mime)))) => out.push(PageImage { page: no, bytes, mime }),
+            Ok(Ok(Some((bytes, mime)))) => {
+                claim_bytes(&mut retained, bytes.len() as u64, true)?;
+                out.push(PageImage { page: no, bytes, mime });
+            }
             Ok(Ok(None)) => {}
             Ok(Err(e)) => {
                 first_err.get_or_insert(format!("page {no}: {e}"));
@@ -433,9 +458,6 @@ pub(super) fn scan(bytes: &[u8], max: usize) -> Result<Scan, String> {
     }
     if out.is_empty() {
         return Err(first_err.unwrap_or_else(|| "it has no text layer and no page images".into()));
-    }
-    if out.iter().map(|p| p.bytes.len()).sum::<usize>() > MAX_SCAN_BYTES {
-        return Err(format!("its page images add up to more than {} MiB", MAX_SCAN_BYTES >> 20));
     }
     Ok(Scan {
         pages: out,
@@ -559,7 +581,10 @@ fn page_image(doc: &Document, page: ObjectId) -> Result<Option<(Vec<u8>, &'stati
             }
         }
     }
-    let size = |s: &&Stream| int(doc, &s.dict, b"Width").unwrap_or(0) * int(doc, &s.dict, b"Height").unwrap_or(0);
+    let size = |s: &&Stream| {
+        let dimension = |key| int(doc, &s.dict, key).unwrap_or(0).max(0);
+        dimension(b"Width").saturating_mul(dimension(b"Height"))
+    };
     images.retain(|s| !s.dict.get(b"ImageMask").and_then(Object::as_bool).unwrap_or(false));
     let Some(best) = images.iter().max_by_key(|s| size(s)) else {
         return Ok(None);
@@ -574,60 +599,115 @@ fn page_image(doc: &Document, page: ObjectId) -> Result<Option<(Vec<u8>, &'stati
     image_file(doc, best, w, h).map(Some)
 }
 
-fn image_file(doc: &Document, st: &Stream, w: i64, h: i64) -> Result<(Vec<u8>, &'static str), String> {
-    let filters: Vec<Vec<u8>> = st.filters().map(|f| f.iter().map(|n| n.to_vec()).collect()).unwrap_or_default();
-    for f in &filters {
-        match f.as_slice() {
-            b"CCITTFaxDecode" | b"CCF" => return Err("the scan uses CCITT fax compression, which is not supported yet".into()),
-            b"JBIG2Decode" => return Err("the scan uses JBIG2 compression, which is not supported yet".into()),
-            b"JPXDecode" => return Err("the scan uses JPEG 2000, which is not supported yet".into()),
-            b"RunLengthDecode" | b"RL" | b"Crypt" => return Err("the scan uses an unsupported compression".into()),
-            _ => {}
+fn scan_filter(name: &[u8]) -> u8 {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_pdf_filter(name: *const u8, len: usize) -> u8;
         }
+        raptor_blood::checked(unsafe { raptor_pdf_filter(name.as_ptr(), name.len()) })
     }
-    if filters.last().map(Vec::as_slice) == Some(b"DCTDecode") || filters.last().map(Vec::as_slice) == Some(b"DCT") {
+    #[cfg(not(feature = "blood"))]
+    match name {
+        b"CCF" | b"CCITTFaxDecode" => 1,
+        b"JBIG2Decode" => 2,
+        b"JPXDecode" => 3,
+        b"RL" | b"RunLengthDecode" | b"Crypt" => 4,
+        b"DCT" | b"DCTDecode" => 5,
+        _ => 0,
+    }
+}
+
+fn image_file(doc: &Document, st: &Stream, w: i64, h: i64) -> Result<(Vec<u8>, &'static str), String> {
+    let filters = st.filters().unwrap_or_default();
+    let mut jpeg = false;
+    for &name in &filters {
+        jpeg = match scan_filter(name) {
+            1 => return Err("the scan uses CCITT fax compression, which is not supported yet".into()),
+            2 => return Err("the scan uses JBIG2 compression, which is not supported yet".into()),
+            3 => return Err("the scan uses JPEG 2000, which is not supported yet".into()),
+            4 => return Err("the scan uses an unsupported compression".into()),
+            code => code == 5,
+        };
+    }
+    if jpeg {
         if filters.len() != 1 {
             return Err("the scan's JPEG is wrapped in another filter".into());
         }
         check_jpeg(&st.content)?;
         return Ok((st.content.clone(), "image/jpeg"));
     }
-    if w <= 0 || h <= 0 || w * h > MAX_PIXELS {
+    let limit = pixel_limit(w, h);
+    if limit == 0 {
         return Err(format!("image of {w}x{h} pixels is out of range"));
     }
-    // Raw pixels: at most 4 components of 16 bits per pixel, plus slack for predictor rows.
-    let data = decoded(st, (w as u64 * h as u64 * 8 + (64 << 10)).min(MAX_STREAM * 2))
-        .map_err(|e| format!("the pixel data could not be decoded ({e})"))?;
+    let data = decoded(st, limit).map_err(|e| format!("the pixel data could not be decoded ({e})"))?;
     Ok((raw_to_png(doc, st, w as usize, h as usize, &data)?, "image/png"))
 }
 
-/// A JPEG the server can decode: not CMYK / YCCK (four components).
-fn check_jpeg(d: &[u8]) -> Result<(), String> {
-    if !d.starts_with(&[0xFF, 0xD8]) {
-        return Err("the scan's JPEG data is damaged".into());
+// The decoder needs at most four 16-bit components per pixel plus predictor slack.
+fn pixel_limit(width: i64, height: i64) -> u64 {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_pdf_pixels(width: i64, height: i64) -> u64;
+        }
+        raptor_blood::checked(unsafe { raptor_pdf_pixels(width, height) })
     }
-    let mut p = 2;
-    while p + 4 <= d.len() {
-        if d[p] != 0xFF {
-            p += 1;
-            continue;
-        }
-        let m = d[p + 1];
-        if m == 0xFF || (0xD0..=0xD8).contains(&m) || m == 0x01 {
-            p += if m == 0xFF { 1 } else { 2 };
-            continue;
-        }
-        let len = u16::from_be_bytes([d[p + 2], d[p + 3]]) as usize;
-        if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
-            return match d.get(p + 9) {
-                Some(4) => Err("the scan is a CMYK JPEG, which is not supported yet".into()),
-                Some(_) => Ok(()),
-                None => Err("the scan's JPEG data is damaged".into()),
-            };
-        }
-        p += 2 + len;
+    #[cfg(not(feature = "blood"))]
+    match width.checked_mul(height) {
+        Some(area @ 1..=MAX_PIXELS) if width > 0 => (area as u64 * 8 + 65536).min(MAX_STREAM * 2),
+        _ => 0,
     }
-    Err("the scan's JPEG data is damaged".into())
+}
+
+fn check_jpeg(data: &[u8]) -> Result<(), String> {
+    #[cfg(feature = "blood")]
+    let status = {
+        unsafe extern "C" {
+            fn raptor_pdf_jpeg(data: *const u8, len: usize) -> u8;
+        }
+        raptor_blood::checked(unsafe { raptor_pdf_jpeg(data.as_ptr(), data.len()) })
+    };
+    #[cfg(not(feature = "blood"))]
+    let status = match frame_components(data) {
+        Some(4) => 2,
+        Some(_) => 0,
+        None => 1,
+    };
+    match status {
+        0 => Ok(()),
+        2 => Err("the scan is a CMYK JPEG, which is not supported yet".into()),
+        _ => Err("the scan's JPEG data is damaged".into()),
+    }
+}
+
+#[cfg(not(feature = "blood"))]
+fn frame_components(data: &[u8]) -> Option<u8> {
+    let mut input = data.strip_prefix(&[0xff, 0xd8])?;
+    loop {
+        input = input.strip_prefix(&[0xff])?;
+        while let Some(rest) = input.strip_prefix(&[0xff]) {
+            input = rest;
+        }
+        let (&marker, rest) = input.split_first()?;
+        input = rest;
+        match marker {
+            1 | 0xd0..=0xd8 => continue,
+            0xd9 | 0xda => return None,
+            _ => {}
+        }
+        let size = u16::from_be_bytes(input.get(..2)?.try_into().ok()?) as usize;
+        if size < 2 {
+            return None;
+        }
+        let (segment, more) = input.split_at_checked(size)?;
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            let count = *segment.get(7)?;
+            return (count == 4 || (count != 0 && size == 8 + 3 * usize::from(count))).then_some(count);
+        }
+        input = more;
+    }
 }
 
 enum Cs {
@@ -802,6 +882,35 @@ fn raw_to_png(doc: &Document, st: &Stream, w: usize, h: usize, data: &[u8]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dimensions_and_aggregate_limits_reject_overflow_before_decode() {
+        assert_eq!(pixel_limit(1, 1), 65544);
+        assert_eq!(pixel_limit(40 << 20, 1), 2 * MAX_STREAM);
+        assert_eq!(pixel_limit(i64::MAX, i64::MAX), 0);
+        assert_eq!(pixel_limit(-2, -2), 0);
+        assert_eq!(pixel_limit(1, 0), 0);
+        for (images, cap) in [(true, MAX_SCAN_BYTES as u64), (false, MAX_TOTAL_STREAMS)] {
+            let mut n = cap - 1;
+            claim_bytes(&mut n, 1, images).unwrap();
+            assert!(claim_bytes(&mut n, 1, images).is_err());
+            assert!(claim_bytes(&mut n, u64::MAX, images).is_err());
+            assert_eq!(n, cap);
+        }
+    }
+
+    #[test]
+    fn jpeg_frame_requires_an_in_bounds_segment() {
+        let mut data = vec![255, 216, 255, 224, 0, 4, 255, 192, 255, 255, 194, 0, 11, 8, 0, 1, 0, 1, 1, 1, 17, 0];
+        check_jpeg(&data).unwrap();
+        for i in 0..data.len() {
+            assert!(check_jpeg(&data[..i]).is_err());
+        }
+        data[18] = 4;
+        assert!(check_jpeg(&data).unwrap_err().contains("CMYK"));
+        data[12] = 0;
+        assert!(check_jpeg(&data).is_err());
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(

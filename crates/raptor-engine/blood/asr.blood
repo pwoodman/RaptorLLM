@@ -1,0 +1,126 @@
+namespace raptor
+
+// Compare in sample space. NaNs and the threshold itself both require decoding.
+@export("raptor_asr_silent")
+pub fn asr_silent(samples: [f32]) -> bool {
+    for sample in samples {
+        if !(sample.abs() < 0.0005f32) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SpeechTriple {
+    priv first: u32,
+    priv second: u32,
+    priv third: u32,
+}
+
+// The decoder checks unfinished sequences too. As soon as enough distinct
+// triples have appeared, the remaining positions cannot change the answer.
+@export("raptor_asr_looping")
+pub fn asr_looping(ids: [u32]) -> bool {
+    if ids.len() < 32 { return false }
+    let count = ids.len() - 2
+    let required = count.to_f32() * 0.4f32
+    let seen = std.Set.new<SpeechTriple>()
+    for i in 0..count {
+        let key = SpeechTriple { first: ids[i], second: ids[i+1], third: ids[i+2] }
+        if seen.insert(key) && seen.len().to_f32() >= required { return false }
+    }
+    true
+}
+
+// Search a full candidate span at 16 kHz. Rank 100 ms energy windows at
+// 50 ms intervals. Keep the earliest midpoint when two windows tie.
+@export("raptor_asr_cut")
+pub fn asr_cut(span: [f32]) -> u64 {
+    let size = span.len()
+    let cursor = size - size / 4
+    let boundary = size
+    let best = std.u32.MAX
+    while size - cursor > 1600 {
+        let energy = 0.0f32
+        for j in cursor..cursor+1600 {
+            let amplitude = span[j]
+            energy += amplitude * amplitude
+        }
+        // IEEE total order also determines which non-finite window wins.
+        let bits = energy.to_bits()
+        let rank = if bits >= 0x80000000 { std.u32.MAX - bits } else { bits + 0x80000000 }
+        if boundary == size || rank < best {
+            best = rank
+            boundary = cursor + 800
+        }
+        cursor += 800
+    }
+    boundary
+}
+
+// Model vocabulary entries are byte fragments. UTF-8 validation happens
+// only once all the bytes of a sentence have been assembled.
+@export("raptor_asr_piece")
+pub fn asr_piece(token: [u8], mut output: [u8]) -> u64 {
+    if output.len() < token.len() { return std.u64.MAX }
+    if token.len() == 6 && std.bytes.starts_with(token, "<0x") && token[5] == 62 {
+        let high: Option<u8> = if token[3] == 43 { .Some(0u8) } else { std.enc.hex_nibble(token[3]) }
+        if high is .Some(hi) {
+            if std.enc.hex_nibble(token[4]) is .Some(lo) {
+                output[0] = hi * 16 + lo
+                return 1
+            }
+        }
+    }
+    let next = 0u64
+    let written = 0u64
+    while next < token.len() {
+        if std.bytes.starts_with(token[next..token.len()], "▁") {
+            output[written] = 32
+            next += 3
+        } else {
+            output[written] = token[next]
+            next += 1
+        }
+        written += 1
+    }
+    written
+}
+
+@export("raptor_asr_boundary")
+pub fn asr_boundary(previous: [u8], spaced: bool, gap: f32) -> bool {
+    if std.bytes.ends_with(previous, "。") || std.bytes.ends_with(previous, "？") ||
+       std.bytes.ends_with(previous, "！") { return true }
+    spaced && (gap > 2.0f32 || std.bytes.ends_with(previous, "…") ||
+        std.bytes.ends_with(previous, ".") || std.bytes.ends_with(previous, "?") ||
+        std.bytes.ends_with(previous, "!"))
+}
+
+test "speech thresholds include nonfinite samples and trigrams retain the full token ID" {
+    assert asr_silent([0.00049f32, -0.00049f32])
+    assert !asr_silent([-0.0005f32])
+    assert !asr_silent([std.f32.from_bits(0x7fc00000)])
+    let ids = Vec.filled(32, 0u32)
+    assert !asr_looping(ids[0..31])
+    assert asr_looping(ids)
+    for i in 0..ids.len() { ids[i] = (i % 12).to_u32() << 24 }
+    assert !asr_looping(ids)
+}
+
+test "speech windows respect the exclusive final start and prefer the earliest tie" {
+    let data = Vec.filled(9600, 1.0f32)
+    assert asr_cut(data) == 8000
+    assert asr_cut(data[0..6400]) == 6400
+    assert asr_cut(data[0..6404]) == 5603
+}
+
+test "speech byte escapes, word boundaries and punctuation" {
+    let result = [0u8; 8]
+    assert asr_piece("<0xFf>", mut result) == 1 && result[0] == 255
+    assert asr_piece("▁A▁", mut result) == 3 && result[0] == 32 && result[1] == 65 && result[2] == 32
+    assert asr_piece("<0xGH>", mut result) == 6 && result[0] == 60
+    assert asr_piece("123456789", mut result) == std.u64.MAX
+    assert !asr_boundary("text", true, 2.0f32)
+    assert asr_boundary("text", true, 2.001f32)
+    assert asr_boundary("。", false, 0.0f32)
+    assert !asr_boundary("…", false, 8.0f32)
+}

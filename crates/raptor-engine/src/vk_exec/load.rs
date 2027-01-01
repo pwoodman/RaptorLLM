@@ -2,16 +2,20 @@
 
 use super::*;
 
-/// Prefill batch of a MoE model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
-/// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
-/// batch would overwrite keys that its first rows still attend to.
+/// Portable counterpart to the measured scratch plan in vulkan.blood.
+/// Reserve the margin first and divide once. A zero-width row costs nothing,
+/// and a large row must never wrap around to look affordable.
 #[cfg(any(test, not(feature = "blood")))]
 pub(super) fn moe_prefill_batch(free: u64, row_bytes: u64, ring_chunk: Option<usize>) -> usize {
-    let mut pb = ring_chunk.map_or(PREFILL_BATCH_MOE, |c| c.min(PREFILL_BATCH_MOE));
-    while pb > PREFILL_BATCH_TIGHT && pb as u64 * row_bytes + PREFILL_BATCH_MARGIN > free {
-        pb /= 2;
+    let affordable = free.saturating_sub(PREFILL_BATCH_MARGIN).checked_div(row_bytes).unwrap_or(u64::MAX);
+    let target = affordable.max(PREFILL_BATCH_TIGHT as u64);
+    // Halve the ring's actual capacity. Rounding back up to the tight tier
+    // could overwrite keys in a short sliding window.
+    let mut rows = PREFILL_BATCH_MOE.min(ring_chunk.unwrap_or(usize::MAX));
+    while rows as u64 > target {
+        rows >>= 1;
     }
-    pb
+    rows
 }
 
 /// Times both ways of computing with weights in host memory on this machine (about 0.1 s), with the model's own FFN

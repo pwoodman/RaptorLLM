@@ -20,8 +20,6 @@ mod moe;
 use canvas::Canvas;
 use kv::{dequant_kv_words, quant_kv_words};
 use layers::pre_norm;
-#[cfg(test)]
-use load::moe_prefill_batch;
 use load::{qk_norm_dims, upload_f32, upload_weight};
 use lora::MaskLora;
 
@@ -1022,14 +1020,9 @@ impl Executor for VkExec {
     }
 
     fn denoise(&mut self, step: &CanvasStep, page_table: &[u32]) -> Result<CanvasGuess, EngineError> {
-        if self.canvas.is_none() {
-            return Err(EngineError::Unsupported("the model has no canvas".into()));
-        }
-        if page_table.len() > self.max_pages {
-            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
-        }
+        let end = self.canvas_end(step, page_table.len())?;
         self.upload_pt(page_table)?;
-        (self.image_vis_end, self.denoising) = ((step.pos + step.tokens.len()) as u32, true);
+        (self.image_vis_end, self.denoising) = (end, true);
         let r = self.run_canvas(step);
         (self.image_vis_end, self.denoising) = (0, false);
         r

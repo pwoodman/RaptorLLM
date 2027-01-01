@@ -224,18 +224,7 @@ impl NativeEngine {
             dropped,
         } = self.prepare_prompt(req, None)?;
         let has_images = !spans.is_empty();
-        // Qwen-VL: the RoPE position falls behind the KV slot after every image; Gemma image tokens keep plain positions.
-        let slot_delta: i64 = if self.cfg.image_linear_positions() {
-            0
-        } else {
-            spans
-                .iter()
-                .map(|sp| {
-                    let img = &req.images[sp.image];
-                    img.grid.0.max(img.grid.1) as i64 - img.main.len() as i64
-                })
-                .sum()
-        };
+        let slot_delta = spans.last().map_or(0, ImageSpan::delta);
         let rec_slot = if self.cfg.is_hybrid {
             match self.acquire_rec_slot()? {
                 Some(id) => Some(id),

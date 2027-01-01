@@ -43,7 +43,7 @@ def classify(path):
     if p.suffix == ".blood":
         return (APP if p.name in {"requests.blood", "stream.blood", "history.blood", "transport.blood", "starter.blood",
                                   "relay.blood", "markup.blood", "document_parts.blood", "rtf.blood",
-                                  "hardware.blood", "switch.blood", "residency.blood"} else PORTABLE), "A"
+                                  "server_policy.blood", "hardware.blood", "switch.blood", "residency.blood"} else PORTABLE), "A"
     if path.startswith(("ci/", "scripts/", "experiments/", ".githooks/")):
         return TOOLS, "B/D"
     if "examples" in p.parts or "tests" in p.parts or p.name.endswith(("_tests.rs", "tests.rs", "hostile.rs")):

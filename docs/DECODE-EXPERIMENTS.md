@@ -2,6 +2,12 @@
 
 Check this log before repeating a trial. For each new result record the date, code or binary identity, control, changed variable, workload, output checks, timing, decision and reason to retry. Keep raw traces local.
 
+## Grouped projections and routing
+
+1 January 2027. Use the previous installed Windows x64 2.0.0 CLI as the control for a 2.1.0 release-mode build. Keep the input files, generation settings and fresh paired protocol below. The candidate uses the multi-vector kernel for single-row quantized reference dispatch, specialized floating-point and activation shaders, and stream-indexed residual updates. Quantized weights, routing coefficients and cache precision are unchanged. Inspect scalar, aligned, multi-token and strided rows in the Vulkan tests before using the paired results.
+
+Run the Muse candidate with `--trial vk-verify --candidate-dflash $draft --dflash-max-proposals 3` and Qwen with `--require-mtp --trial staged-batch`. Each comparison measures the combined candidate and its optional settings. Isolate the shader change with matching settings on both arms before attributing any speed difference to a kernel. Reject a general speedup claim if prompt or decode throughput regresses, outputs differ, or either order fails. Keep the options off by default pending that evidence.
+
 ## Muse generation on Vulkan
 
 31 December 2026, Windows x64, Radeon RX 9060 XT, driver 32.0.32031.5009. Follow the [fresh paired protocol](#vulkan-throughput-trials) below with the same control. The Muse UD-IQ3_XXS target and DFlash2 INT4 Q4_K checkpoint have the exact filenames, lengths and local revision in [the testing guide](../AGENTS.md). Each draft test checks its full SHA-256 before linking it into an isolated test library. Vulkan retained all 52 layers and Q4 KV. The original default uses lookup and Drive without an external checkpoint.

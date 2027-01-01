@@ -1,0 +1,72 @@
+namespace raptor
+
+// Media remain in prompt order. A slot is a physical KV position. The
+// rotary clock advances by grid extent for spatial inputs, not patch count.
+@repr(C) @derive(Copy)
+pub struct Clip {
+    pub marker: u32,
+    pub padding: u32,
+    pub count: u64,
+    pub extent: u64,
+    pub identity: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct MediaSpan {
+    pub first: u64,
+    pub limit: u64,
+    pub clock: u64,
+    pub next: u64,
+}
+
+// SplitMix64 finalizer. Preserve previously stored prompt cache identities.
+priv fn patch_id(identity: u64, offset: u64) -> u32 {
+    let seed = identity ^ offset.wrapping_mul(std.rand.SPLITMIX_GAMMA)
+    (std.rand.splitmix_mix(seed) & 0x3fffffff).to_u32()
+}
+
+@export("raptor_media_layout")
+pub fn media_layout(prompt: [u32], image: u32, audio: u32, base: u32, clips: [Clip],
+                    mut segments: [MediaSpan], mut expanded: [u32], mut keys: [u32]) -> bool {
+    if segments.len() != clips.len() || keys.len() != expanded.len() || base > 0xc0000000 { return false }
+    let cursor = 0u64
+    let clock = 0u64
+    let item = 0u64
+    for token in prompt {
+        if cursor >= keys.len() { return false }
+        if token != image && token != audio {
+            expanded[cursor] = token
+            keys[cursor] = token
+            cursor += 1
+            clock += 1
+            continue
+        }
+        if item == clips.len() { return false }
+        let clip = clips[item]
+        if token != clip.marker || clip.count == 0 || clip.count > keys.len() - cursor ||
+           clip.extent == 0 || clip.extent > clip.count { return false }
+        segments[item] = MediaSpan { first: cursor, limit: cursor + clip.count, clock, next: clock + clip.extent }
+        for j in 0..clip.count {
+            keys[cursor+j] = base + patch_id(clip.identity, j)
+            expanded[cursor+j] = token
+        }
+        clock += clip.extent
+        cursor += clip.count
+        item += 1
+    }
+    item == clips.len() && cursor == keys.len()
+}
+
+test "mixed media order, KV slots, spatial positions and cache separation" {
+    let photo = Clip { marker: 7, padding: 0, count: 4, extent: 2, identity: 42 }
+    let sound = Clip { marker: 8, padding: 0, count: 2, extent: 2, identity: 43 }
+    let spans = [MediaSpan {first: 0, limit: 0, clock: 0, next: 0}; 2]
+    let tokens = [0u32; 8]
+    let keys = [0u32; 8]
+    let input = [1u32,7u32,8u32,2u32]
+    assert media_layout(input,7,8,100,[photo,sound],mut spans,mut tokens,mut keys)
+    assert spans[0].first == 1 && spans[1].first == 5 && spans[1].clock == 3 && spans[1].next == 5
+    assert keys[7] == 2 && keys[4] >= 100 && keys[5] != keys[1] && tokens[4] == 7 && tokens[5] == 8
+    assert !media_layout(input,7,8,100,[sound,photo],mut spans,mut tokens,mut keys)
+    assert !media_layout(input,7,8,100,[photo,photo],mut spans,mut tokens,mut keys)
+}

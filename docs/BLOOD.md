@@ -8,6 +8,13 @@ The port covers these decisions.
 
 | Work | Source |
 | --- | --- |
+| Expand media positions and cache identities | [media.blood](../crates/raptor-engine/blood/media.blood) |
+| Prepare spectrograms, normalize encoder rows and segment transcripts | [audio_features.blood](../crates/raptor-engine/blood/audio_features.blood), [encoder_math.blood](../crates/raptor-engine/blood/encoder_math.blood) and [asr.blood](../crates/raptor-engine/blood/asr.blood) |
+| Check layer geometry, adapter ranges and conversion rules | [model_config.blood](../crates/raptor-engine/blood/model_config.blood), [matrix.blood](../crates/raptor-engine/blood/matrix.blood) and [shrink.blood](../crates/raptor-engine/blood/shrink.blood) |
+| Apply host RMS normalization and signed Walsh transforms | [cpu_ops.blood](../crates/raptor-engine/blood/cpu_ops.blood) |
+| Check diffusion GPU geometry before upload | [canvas_gpu.blood](../crates/raptor-engine/blood/canvas_gpu.blood) |
+| Sample diffusion rows and decide convergence | [diffusion.blood](../crates/raptor-engine/blood/diffusion.blood) |
+| Select reasoning behavior and document extraction limits | [server_policy.blood](../crates/raptor-engine/blood/server_policy.blood) |
 | Compose the desktop, navigate, edit messages and split code fences | [desktop.blood](../crates/raptor-engine/blood/desktop.blood) |
 | Plan Windows, Debian and Arch packages, choose updates and drive installation | [package plan](../crates/raptor-package/blood/package_plan.blood) and [installer](../crates/raptor-package/blood/installer.blood) |
 | Choose verification widths, reserve the anchor row, time probes and limit speculative depth | [depth.blood](../crates/raptor-engine/blood/depth.blood) |

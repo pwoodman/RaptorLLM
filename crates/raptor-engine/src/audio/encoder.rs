@@ -2,7 +2,7 @@
 //! FFN, no positions inside the blocks. A CPU version and a Vulkan one that is checked against it.
 
 use crate::exec::EngineError;
-use crate::nn::{gelu_erf, layer_norm};
+use crate::nn::{gelu, normalize};
 use crate::vision_gemma::{Lin, LinW};
 use raptor_gguf::GgufFile;
 use rayon::prelude::*;
@@ -41,7 +41,7 @@ impl Norm {
         let mut y = vec![0f32; x.len()];
         y.par_chunks_mut(d)
             .zip(x.par_chunks(d))
-            .for_each(|(o, r)| o.copy_from_slice(&layer_norm(r, &self.w, &self.b, eps)));
+            .for_each(|(o, r)| normalize(r, &self.w, &self.b, eps, o));
         y
     }
 }
@@ -147,7 +147,7 @@ impl AudioEncoder {
             let o = apply(&b.o, &self.g, &attention(&q, &k, &v, n, self.d, self.n_head), n);
             add(&mut hid, &o);
             let mut up = apply(&b.up, &self.g, &b.ln2.rows(&hid, self.eps), n);
-            up.par_iter_mut().for_each(|x| *x = gelu_erf(*x));
+            up.par_chunks_mut(4096).for_each(|chunk| gelu(chunk, &[]));
             add(&mut hid, &apply(&b.down, &self.g, &up, n));
         }
         hid

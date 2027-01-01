@@ -1,0 +1,132 @@
+#version 460
+// The two head gates operate on one token/head pair. The low-rank gate
+// operates on a whole feature row and may accumulate into a residual.
+#ifdef OP_GATED_NORM
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 256) in;
+#elif defined(OP_GATED_RMS_NORM) || defined(OP_GATED_RMS_NORM_SIG)
+layout(local_size_x = 128) in;
+#else
+#error Specify a gated normalization operation
+#endif
+
+layout(binding=0) readonly buffer Samples { float inputValue[]; };
+layout(binding=1) readonly buffer Gains { float gain[]; };
+
+#ifndef OP_GATED_NORM
+layout(binding=2) readonly buffer Controls { float logits[]; };
+layout(binding=3) writeonly buffer Normalized { float result[]; };
+layout(push_constant) uniform Heads { uint headCount, width; float epsilon; };
+shared float tree[gl_WorkGroupSize.x];
+
+float headScale(uint origin, uint lane) {
+    float power = 0.;
+    for (uint column = lane; column < width; column += gl_WorkGroupSize.x) {
+        float value = inputValue[origin + column];
+        power += value * value;
+    }
+    // Pair equal halves, including the zero contributions of short heads.
+    tree[lane] = power;
+    uint live = gl_WorkGroupSize.x;
+    while (live > 1) {
+        barrier();
+        live /= 2;
+        if (lane < live) tree[lane] += tree[live + lane];
+    }
+    barrier();
+    return inversesqrt(tree[0] / float(width) + epsilon);
+}
+
+float headGate(float value) {
+#ifdef OP_GATED_RMS_NORM_SIG
+    return 1. / (1. + exp(-value));
+#else
+    return value / (1. + exp(-value));
+#endif
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint start = width * (gl_WorkGroupID.x + headCount * gl_WorkGroupID.y);
+    float scale = headScale(start, lane);
+    for (uint channel = lane; channel < width; channel += gl_WorkGroupSize.x) {
+        uint index = start + channel;
+        float weighted = inputValue[index] * scale * gain[channel];
+        result[index] = weighted * headGate(logits[index]);
+    }
+}
+#else
+layout(binding=2) readonly buffer Analysis { float expand[]; };
+layout(binding=3) readonly buffer Synthesis { float contract[]; };
+layout(binding=4) buffer Residual { float result[]; };
+layout(push_constant) uniform Rows {
+    uint width, sourcePitch, targetPitch, first, accumulate;
+    float epsilon, multiplier;
+};
+
+// Four channels per vector. Each group of 32 invocations contributes
+// one partial projection and one sum of squares, even on wave64 devices.
+const uint blocks = 4;
+const uint clusters = gl_WorkGroupSize.x / 32;
+shared vec4 projection[blocks][clusters];
+shared float energies[clusters];
+shared vec4 hidden[blocks];
+shared float scale;
+
+void project(uint origin, uint lane) {
+    vec4 sums[blocks];
+    for (uint b = 0; b < blocks; ++b) sums[b] = vec4(0.);
+    float energy = 0.;
+    for (uint c = lane; c < width; c += gl_WorkGroupSize.x) {
+        float value = inputValue[origin + c];
+        energy += value * value;
+        float weighted = value * gain[c];
+        for (uint b = 0; b < blocks; ++b) {
+            uint offset = 4u * b * width + c;
+            vec4 coeff = vec4(expand[offset], expand[offset + width],
+                              expand[offset + 2u * width], expand[offset + 3u * width]);
+            sums[b] += coeff * weighted;
+        }
+    }
+    float partial = subgroupClusteredAdd(energy, 32u);
+    if (lane % 32 == 0) energies[lane / 32] = partial;
+    for (uint b = 0; b < blocks; ++b) {
+        vec4 channels = subgroupClusteredAdd(sums[b], 32u);
+        if (lane % 32 == 0) projection[b][lane / 32] = channels;
+    }
+    barrier();
+
+    // Evaluate each hidden channel once and share it across output columns.
+    if (lane < blocks) {
+        float power = 0.;
+        vec4 total = vec4(0.);
+        for (uint k = 0; k < clusters; ++k) {
+            power += energies[k];
+            total += projection[lane][k];
+        }
+        float inverse = inversesqrt(power / float(width) + epsilon);
+        if (lane == 0) scale = inverse;
+        vec4 x = total * inverse;
+        hidden[lane] = x / (1. + exp(-x));
+    }
+    barrier();
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint origin = (first + gl_WorkGroupID.y) * sourcePitch;
+    uint target = gl_WorkGroupID.y * targetPitch;
+    project(origin, lane);
+    for (uint c = lane; c < width; c += gl_WorkGroupSize.x) {
+        // Contract in channel order to preserve FP32 accumulation.
+        float logit = 0.;
+        for (uint j = 0; j < 4u * blocks; ++j)
+            logit += contract[4u * blocks * c + j] * hidden[j / 4u][j % 4u];
+        float weighted = inputValue[origin + c] * scale * gain[c];
+        float value = weighted * multiplier * 2. / (1. + exp(-logit));
+        uint index = target + c;
+        if (accumulate != 0) value = result[index] + value;
+        result[index] = value;
+    }
+}
+#endif

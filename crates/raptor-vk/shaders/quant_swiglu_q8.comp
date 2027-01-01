@@ -1,7 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
 // Fused swiglu + int8 quantization for the grouped down projection: out = quantize(silu(gate) * up)
-// with the exact same arithmetic as swiglu.comp followed by quant_q8.comp (blocks of 32, per-block
+// with the exact same arithmetic as the SwiGLU variant of gates.comp followed by quant_q8.comp (blocks of 32, per-block
 // scales in sc as (dx, dx*sum0, dx*sum1, 0)). 8 lanes per block (4 values each), 32 blocks per workgroup.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer G { vec4 g4[]; };

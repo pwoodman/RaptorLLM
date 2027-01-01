@@ -1,0 +1,254 @@
+namespace raptor
+
+@repr(C)
+@derive(Copy)
+pub struct TurnOptions {
+    pub requested: bool,
+    pub allowed: bool,
+    pub mandatory: bool,
+    pub needs_tag: bool,
+}
+
+// Rendering has three modes: effort off, template-managed and an explicit
+// ChatML opening tag. A model with mandatory reasoning overrides opt-outs.
+@export("raptor_turn_mode")
+pub fn turn_mode(opts: TurnOptions) -> u8 {
+    if !opts.mandatory && !(opts.requested && opts.allowed) { return 0 }
+    if opts.needs_tag { 2 } else { 1 }
+}
+
+// Wire syntaxes: 0 ordinary, 1 Xing, 2 Jinja, 3 message channels.
+// Inspect bytes so that a short suffix can start inside a UTF-8 character.
+@export("raptor_turn_open")
+pub fn turn_open(mode: u8, syntax: u8, tail: [u8]) -> bool {
+    if syntax == 3 { return std.bytes.ends_with(tail,"<|message|>") }
+    if mode == 2 || (syntax == 1 && mode != 0) { return true }
+    syntax == 2 && (std.bytes.ends_with(tail,"<think>") || std.bytes.ends_with(tail,"<|channel>thought"))
+}
+
+// The first two directory entries signal encryption even when a decoy
+// document stream is also present.
+@export("raptor_ole_kind")
+pub fn ole_kind(flags: u8) -> u8 {
+    if (flags & 3) != 0 { return 1 }
+    if (flags & 4) != 0 { return 2 }
+    if (flags & 8) != 0 { return 3 }
+    if (flags & 16) != 0 { return 4 }
+    if (flags & 32) != 0 { return 5 }
+    0
+}
+
+// MS-DOC File Information Block. Table selection uses fWhichTblStm only
+// after the signature and fEncrypted checks have succeeded.
+@export("raptor_word_header")
+pub fn word_header(doc: [u8]) -> u8 {
+    if doc.len() < 2 || doc[1] != 165 { return 0 }
+    if doc[0] == 220 { return 1 }
+    if doc[0] != 236 || doc.len() < 12 { return 0 }
+    if (doc[11] & 1) != 0 { return 2 }
+    if (doc[11] & 2) != 0 { 4 } else { 3 }
+}
+
+// Only the outermost unresolved instruction can resume visible text.
+// Compact UTF-16 in place with constant auxiliary storage for any depth.
+@export("raptor_word_visible")
+pub fn word_visible(mut units: [u16]) -> u64 {
+    let depth: u64 = 0
+    let hidden: u64 = 0
+    let n: u64 = 0
+    let previous: u16 = 0
+    for i in 0..units.len() {
+        let u = units[i]
+        let pair = previous == 7 && u == 7
+        previous = u
+        if u == 19 {
+            depth += 1
+            if hidden == 0 { hidden = depth }
+        } else if u == 20 || u == 21 {
+            if hidden == depth { hidden = 0 }
+            if u == 21 { depth = depth.saturating_sub(1) }
+        } else if hidden == 0 {
+            if pair {
+                if n != 0 && units[n-1] == 9 { n -= 1 }
+                units[n] = 10
+            } else if u == 7 || u == 9 {
+                units[n] = 9
+            } else if u >= 11 && u <= 13 {
+                units[n] = 10
+            } else if u == 30 {
+                units[n] = 45
+            } else if u < 32 {
+                continue
+            } else {
+                units[n] = u
+            }
+            n += 1
+        }
+    }
+    n
+}
+
+@repr(C)
+@derive(Copy)
+pub struct OfficeRun {
+    pub depth: u64,
+    pub capture: bool,
+    pub drawing: bool,
+}
+
+// WordprocessingML and DrawingML share the same run layout. Events are
+// start (0), empty (1), end (2). Actions identify literal whitespace (ASCII),
+// a cell boundary (1) or a row boundary (2) with trailing padding to trim.
+@export("raptor_office_run")
+pub fn office_run(mut run: OfficeRun, kind: u8, name: [u8]) -> u8 {
+    if name.len() < 3 || name.len() > 5 || name[1] != 58 { return 0 }
+    let tag = std.text.from_utf8_slice(name) ?? ""
+    if kind != 2 {
+        if tag == "w:tab" || tag == "a:tab" { return 9 }
+        if tag == "w:br" || tag == "w:cr" || tag == "a:br" { return 10 }
+    }
+    if kind == 1 || name[0] != (if run.drawing { 97 } else { 119 }) { return 0 }
+    if tag == "w:t" || tag == "a:t" { run.capture = kind == 0 }
+    if tag == "w:tc" || tag == "a:tc" {
+        if kind == 2 {
+            run.depth = run.depth.saturating_sub(1)
+            return 1
+        }
+        run.depth = run.depth.saturating_add(1)
+    }
+    if kind == 2 {
+        if tag == "w:tr" || tag == "a:tr" { return 2 }
+        if tag == "w:p" || tag == "a:p" {
+            if run.depth == 0 { return 10 }
+            return 32
+        }
+    }
+    0
+}
+
+// One-based column, zero for an absent or overlong letter run.
+@export("raptor_sheet_column")
+pub fn sheet_column(reference: [u8]) -> u64 {
+    let result: u64 = 0
+    for i in 0..reference.len() {
+        let c = reference[i]
+        if !std.text.is_ascii_alpha(c) { break }
+        if i == 3 { return 0 }
+        result = result * 26 + (c.to_u64() & 31)
+    }
+    result
+}
+
+// For sparse and repeated cells, cap the expansion before adding padding.
+@export("raptor_sheet_gap")
+pub fn sheet_gap(next: u64, column: u64) -> u64 {
+    std.num.min(64,column.saturating_sub(next))
+}
+
+// Reserve expanded streams and retained page images against separate
+// budgets. Rejection leaves the caller's running total unchanged.
+@export("raptor_pdf_claim")
+pub fn pdf_claim(mut used: u64, size: u64, images: bool) -> u8 {
+    if !images && size > 134217728 { return 1 }
+    let limit: u64 = if images { 67108864 } else { 1073741824 }
+    if used > limit || size > limit - used { return 2 }
+    used += size
+    0
+}
+
+@export("raptor_pdf_pixels")
+pub fn pdf_pixels(width: i64, height: i64) -> u64 {
+    if width <= 0 || height <= 0 || width > 41943040 / height { return 0 }
+    std.num.min(268435456,width.to_u64() * height.to_u64() * 8 + 65536)
+}
+
+// Classify compression before decoding a scan. Keep filter names bounded
+// even if an input provides a very long PDF name.
+@export("raptor_pdf_filter")
+pub fn pdf_filter(name: [u8]) -> u8 {
+    if name.len() > 16 { return 0 }
+    let filter = std.text.from_utf8_slice(name) ?? ""
+    if filter == "CCITTFaxDecode" || filter == "CCF" { return 1 }
+    if filter == "JBIG2Decode" { return 2 }
+    if filter == "JPXDecode" { return 3 }
+    if filter == "RunLengthDecode" || filter == "RL" || filter == "Crypt" { return 4 }
+    if filter == "DCTDecode" || filter == "DCT" { return 5 }
+    0
+}
+
+// Read marker headers only. Skip application data by its declared extent,
+// stopping at the first frame before any entropy-coded data.
+@export("raptor_pdf_jpeg")
+pub fn pdf_jpeg(data: [u8]) -> u8 {
+    if data.len() < 2 || data[0] != 255 || data[1] != 216 { return 1 }
+    let pos: u64 = 2
+    while pos < data.len() {
+        if data[pos] != 255 { return 1 }
+        while pos < data.len() && data[pos] == 255 { pos += 1 }
+        if pos == data.len() { return 1 }
+        let code = data[pos]
+        pos += 1
+        if code == 1 || (code >= 208 && code <= 216) { continue }
+        if code == 217 || code == 218 || data.len() - pos < 2 { return 1 }
+        let size = 256 * data[pos].to_u64() + data[pos+1].to_u64()
+        if size < 2 || size > data.len() - pos { return 1 }
+        if code >= 192 && code <= 207 && code != 196 && code != 200 && code != 204 {
+            if size < 8 { return 1 }
+            let components = data[pos+7]
+            if components == 4 { return 2 }
+            if components == 0 || size != 8 + 3 * components.to_u64() { return 1 }
+            return 0
+        }
+        pos += size
+    }
+    1
+}
+
+test "rendering requests respect model capability and channel syntax" {
+    assert turn_mode(TurnOptions { requested: false, allowed: true, mandatory: false, needs_tag: true }) == 0
+    assert turn_mode(TurnOptions { requested: true, allowed: false, mandatory: false, needs_tag: false }) == 0
+    assert turn_mode(TurnOptions { requested: false, allowed: false, mandatory: true, needs_tag: true }) == 2
+    assert turn_mode(TurnOptions { requested: true, allowed: true, mandatory: false, needs_tag: false }) == 1
+    assert turn_open(0,2,std.bytes.of_str("<|channel>thought"))
+    assert turn_open(0,3,std.bytes.of_str("<|message|>"))
+    assert !turn_open(2,3,std.bytes.of_str("<think>"))
+}
+
+test "Office field and cell transitions" {
+    assert ole_kind(63) == 1 && ole_kind(60) == 2 && ole_kind(48) == 4
+    let codes: Vec<u16> = [19,19,20,65,21,20,66,7,7,21,30]
+    assert word_visible(mut codes) == 3
+    assert codes[0] == 66 && codes[1] == 10 && codes[2] == 45
+    let run = OfficeRun { depth: 0, capture: false, drawing: false }
+    assert office_run(mut run,0,std.bytes.of_str("w:tc")) == 0 && run.depth == 1
+    assert office_run(mut run,2,std.bytes.of_str("w:p")) == 32
+    assert office_run(mut run,2,std.bytes.of_str("w:tc")) == 1 && run.depth == 0
+    assert sheet_column(std.bytes.of_str("xfD22")) == 16384
+    assert sheet_column(std.bytes.of_str("ABCD")) == 0
+    assert sheet_gap(1,std.u64.MAX) == 64 && sheet_gap(5,1) == 0
+}
+
+test "a rejected PDF charge is atomic and dimensions cannot wrap" {
+    let n: u64 = 0
+    assert pdf_claim(mut n,67108864,true) == 0
+    assert pdf_claim(mut n,1,true) == 2 && n == 67108864
+    assert pdf_claim(mut n,std.u64.MAX,false) == 1 && n == 67108864
+    assert pdf_pixels(std.i64.MAX,2) == 0 && pdf_pixels(5,0) == 0
+    assert pdf_pixels(2,2) == 65568
+    let jpeg: Vec<u8> = [255,216,255,255,192,0,11,8,0,1,0,1,1,1,17,0]
+    assert pdf_jpeg(jpeg) == 0
+    for i in 0..jpeg.len() { assert pdf_jpeg(jpeg[0..i]) == 1 }
+}
+
+test "document header and scan filter classification" {
+    let doc: Vec<u8> = [236,165,0,0,0,0,0,0,0,0,0,2]
+    assert word_header(doc) == 4 && word_header(doc[0..11]) == 0
+    doc[11] = 3
+    assert word_header(doc) == 2
+    doc[0] = 220
+    assert word_header(doc) == 1
+    assert pdf_filter(std.bytes.of_str("CCITTFaxDecode")) == 1
+    assert pdf_filter(std.bytes.of_str("RunLengthDecode")) == 4
+    assert pdf_filter(std.bytes.of_str("DCT")) == 5
+    assert pdf_filter(std.bytes.of_str("FlateDecode")) == 0
+}

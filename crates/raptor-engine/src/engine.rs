@@ -197,19 +197,12 @@ impl NativeEngine {
                 trim_ctx
             );
         }
-        let spans = if req.images.is_empty() {
-            Vec::new()
+        let (spans, cache_keys) = if req.images.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             self.expand_image_tokens(&mut tokens, &req.images)?
         };
         let has_images = !spans.is_empty();
-        // Radix-cache keys: the pad tokens of an image are replaced by ids derived from the image content (above
-        // the vocabulary), so two prompts share KV pages only when their pictures are the same.
-        let cache_keys: Vec<u32> = if has_images {
-            self.image_cache_keys(&tokens, &spans, &req.images)
-        } else {
-            Vec::new()
-        };
         if let Some(path) = self.kv_cache_path.clone() {
             let keys = if has_images { &cache_keys } else { &tokens };
             match self.load_kv_cache(&path, keys) {

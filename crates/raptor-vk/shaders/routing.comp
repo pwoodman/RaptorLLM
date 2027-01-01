@@ -1,0 +1,91 @@
+#version 460
+// Axis X selects a column tile, Y a token, Z an output stream.
+// Widths and offsets on the wire count scalar elements.
+layout(local_size_x=256) in;
+
+#if defined(OP_ADD_SCALED_ID4) || defined(OP_HC_COMBINE4) || defined(OP_HC_COMBINE_ADD4)
+#define Element vec4
+const uint lanes = 4;
+#else
+#define Element float
+const uint lanes = 1;
+#endif
+layout(binding=0) buffer Residual { Element outputValues[]; };
+layout(binding=1) readonly buffer Source { Element features[]; };
+
+#if defined(OP_ADD_SCALED_ID) || defined(OP_ADD_SCALED_ID4) || defined(OP_ADD_SCALED_EXP_ID)
+// Collapse the ordered expert axis. Never reassociate a contribution
+// with a different expert or the previous residual.
+layout(binding=2) readonly buffer Mix { float probability[]; };
+#ifdef OP_ADD_SCALED_EXP_ID
+layout(binding=3) readonly buffer Selection { uint selection[]; };
+layout(binding=4) readonly buffer Scales { float scale[]; };
+const uint outputBase = 0, inputBase = 0;
+#endif
+layout(push_constant) uniform Reduction {
+#ifndef OP_ADD_SCALED_EXP_ID
+    uint outputBase, inputBase;
+#endif
+    uint columns, first, experts, reset;
+};
+
+float gain(uint index) {
+    float p = probability[first + index];
+#ifdef OP_ADD_SCALED_EXP_ID
+    p *= scale[selection[first + index]];
+#endif
+    return p;
+}
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    uint pitch = columns / lanes;
+    if (at.x >= pitch) return;
+    uint target = outputBase / lanes + at.y * pitch + at.x;
+    Element sum = Element(0);
+    if (reset == 0) sum = outputValues[target];
+    uint begin = at.y * experts;
+    uint cursor = inputBase / lanes + pitch * begin + at.x;
+    for (uint index = begin; index < begin + experts; ++index) {
+        sum += features[cursor] * gain(index);
+        cursor += pitch;
+    }
+    outputValues[target] = sum;
+}
+#else
+// Expand selected bias rows or gated token features across residual streams.
+#ifdef OP_ADD_BIAS_ID
+layout(binding=2) readonly buffer Selection { uint selection[]; };
+layout(push_constant) uniform Gather { uint outputBase, first, columns; };
+#else
+layout(push_constant) uniform Expand { uint columns, streams; };
+#if defined(OP_HC_COMBINE_ADD) || defined(OP_HC_COMBINE_ADD4)
+#define TWO_SOURCES
+layout(binding=2) readonly buffer Shared { Element sharedFeatures[]; };
+layout(binding=3) readonly buffer Gates { float gates[]; };
+#else
+layout(binding=2) readonly buffer Gates { float gates[]; };
+#endif
+#endif
+void main() {
+    uvec3 at = gl_GlobalInvocationID;
+    uint pitch = columns / lanes;
+    if (at.x >= pitch) return;
+#ifdef OP_ADD_BIAS_ID
+    uint sourceRow = selection[first + at.y];
+    uint destination = outputBase + at.y * pitch;
+    float factor = 1.;
+#else
+    uint stream = at.y * streams + at.z;
+    uint sourceRow = at.y;
+    uint destination = stream * pitch;
+    float factor = 2. / (1. + exp(-gates[stream]));
+#endif
+    uint index = sourceRow * pitch + at.x;
+    Element value = features[index];
+#ifdef TWO_SOURCES
+    value += sharedFeatures[index];
+#endif
+    outputValues[destination + at.x] += value * factor;
+}
+#endif
