@@ -6,7 +6,6 @@ mod documents;
 mod drive;
 mod folders;
 mod hf;
-pub mod legacy;
 pub use folders::model_destination;
 pub mod oneshot;
 #[cfg(windows)]
@@ -18,6 +17,9 @@ mod sharing;
 mod starter;
 mod state;
 mod telemetry;
+#[cfg(test)]
+#[path = "../../../ci/model_fixtures.rs"]
+mod test_fixtures;
 pub use telemetry::{history_directory, CliTrace};
 #[cfg(test)]
 mod tests;
@@ -30,7 +32,6 @@ use axum::Router;
 use raptor_engine::BackendKind;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tower::Layer;
 use tower_http::limit::RequestBodyLimitLayer;
 
 pub(crate) use routes::*;
@@ -53,7 +54,7 @@ pub struct ServerConfig {
     pub additional_api_keys: Vec<String>,
     pub allow_remote_host: bool,
     /// Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4: a decoder with a vision `mmproj` next to it) with the
-    /// native engine, with image input. Off (`RAPTOR_NATIVE_VISION=0`): they stay on the llama-server bridge.
+    /// native engine, with image input. Off (`RAPTOR_NATIVE_VISION=0`): native image input is disabled.
     pub native_vision: bool,
     /// Upper bound on the decoder tokens one image may take (larger images are scaled down).
     pub vision_max_tokens: usize,
@@ -61,6 +62,9 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
+        #[cfg(test)]
+        let models_dir = test_fixtures::root().map_or_else(PathBuf::new, |p| PathBuf::from(p).join("models"));
+        #[cfg(not(test))]
         let models_dir = std::env::var("RAPTOR_MODELS_DIR")
             .ok()
             .filter(|s| !s.is_empty())
@@ -70,9 +74,17 @@ impl Default for ServerConfig {
                     .map(|h| PathBuf::from(h).join("models"))
                     .unwrap_or_else(|_| PathBuf::from("./models"))
             });
-        let presets_path = models_dir.join("models-preset.ini");
+        let presets_path = if models_dir.as_os_str().is_empty() {
+            PathBuf::new()
+        } else {
+            models_dir.join("models-preset.ini")
+        };
         Self {
-            models_dirs: vec![models_dir],
+            models_dirs: if models_dir.as_os_str().is_empty() {
+                vec![]
+            } else {
+                vec![models_dir]
+            },
             history_dir: if cfg!(test) { None } else { history_directory() },
             presets_path,
             sleep_idle_seconds: raptor_sysfs::governor::DEFAULT_SLEEP_IDLE_SECONDS,
@@ -109,14 +121,13 @@ fn inference_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route_layer(middleware::from_fn_with_state(state.clone(), telemetry::capture))
-        .route_layer(middleware::from_fn(legacy::rewrite_route))
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     if state.cfg.allow_remote_host && state.cfg.api_key.is_none() && state.cfg.additional_api_keys.is_empty() {
         tracing::warn!("Remote administration is open. We strongly recommend an API key. Use --share-port for guest access.");
     }
-    let routes = inference_routes(&state)
+    inference_routes(&state)
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/raptor/sharing", get(sharing::status).post(sharing::update))
@@ -154,6 +165,5 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // transport limit below.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
-        .with_state(state);
-    Router::new().fallback_service(middleware::from_fn(legacy::rewrite_route).layer(routes))
+        .with_state(state)
 }

@@ -854,7 +854,10 @@ impl History {
             .on_hover_text("Local JSON only. Names, paths, prompts and replies are excluded.")
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new().set_file_name("raptor-diagnostics.json").save_file() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&super::interface::layout().dialogs[2])
+                .save_file()
+            {
                 use std::io::Write;
                 let result = std::fs::OpenOptions::new()
                     .write(true)

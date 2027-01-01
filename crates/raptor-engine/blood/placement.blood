@@ -1,0 +1,193 @@
+namespace raptor
+
+// The device allocator reports live budgets. All placement arithmetic uses
+// bytes, except for the count of complete experts that fit on each layer.
+@export("raptor_expert_plan")
+pub fn expert_plan(enabled: bool, target: u64, layers: u64, resident: u64, experts: u64, used: u64, maximum: u64, mut slots: u64) -> u64 {
+    slots = 0
+    let cap = experts * 3 / 8
+    if !enabled || resident >= layers || target == 0 || experts == 0 || cap < used { return resident }
+    let desired = std.num.clamp(target, used, cap)
+    let capacity = resident * experts
+    let total = capacity.saturating_sub(experts / 2)
+    if maximum < total && maximum * 4 >= capacity * 3 { total = maximum }
+    let keep = std.num.min(resident, total.saturating_sub(layers * desired) / (experts - desired))
+    let fitted = std.num.min((total - keep * experts) / (layers - keep), experts - 1)
+    if fitted < used { return resident }
+    slots = fitted
+    keep
+}
+
+@export("raptor_head_slots")
+pub fn head_slots(total: u64, used: u64, requested: u64, explicit: bool) -> u64 {
+    let n = if explicit { requested } else { std.num.min(used.saturating_mul(6),128) }
+    let slots = std.num.min(n,total)
+    if slots < used { 0 } else { slots }
+}
+
+@export("raptor_affordable")
+pub fn affordable(planned: u64, free: u64, per_slot: u64) -> u64 {
+    std.num.min(planned, free.saturating_sub(256 << 20) / std.num.max(1,per_slot))
+}
+
+@export("raptor_prefill_rows")
+pub fn prefill_rows(memory: u64, requested: u64, explicit: bool) -> u64 {
+    if explicit { std.num.clamp(requested,256,3072) }
+    else if memory >= (14u64 << 30) { 2048 } else { 1024 }
+}
+
+@export("raptor_slot_capacity")
+pub fn slot_capacity(need: u64, initial: u64, limit: u64) -> u64 {
+    let size = std.num.max(initial, 1)
+    while size < need && size < limit { size = size.saturating_mul(2) }
+    std.num.min(size, limit)
+}
+
+@export("raptor_placement_budget")
+pub fn placement_budget(total: u64, free: u64, known: bool, host: u64) -> u64 {
+    let bytes = if known { free } else { total.saturating_sub(768 << 20) }
+    if host > 0 { std.num.min(bytes,host) } else { bytes }
+}
+
+@repr(C) @derive(Copy)
+pub struct Budget {
+    pub device: u64,
+    pub host: u64,
+    pub slice_bytes: u64,
+    pub floor: u64,
+    pub minimum: u64,
+    pub maximum: u64,
+    pub verify: u64,
+    pub disabled: u64,
+}
+
+priv const DEVICE: u64 = std.u64.MAX
+priv const CPU: u64 = std.u64.MAX - 1
+
+// Largest layers first on host. At equal size, retain original layer order.
+@export("raptor_host_layers")
+pub fn host_layers(sizes: [u64], budget: u64, experts: u64, mut host: [u8], mut order: [u64]) -> u64 {
+    for i in 0..sizes.len() { order[i] = i }
+    std.slice.sort_by(mut order) { a,b =>
+        if sizes[a] > sizes[b] { .Less } else if sizes[a] == sizes[b] { .Equal } else { .Greater }
+    }
+    let left = budget
+    let largest: u64 = 0
+    for j in 0..order.len() {
+        let i = order[j]
+        host[i] = 0
+        if sizes[i] <= left {
+            host[i] = 1
+            left -= sizes[i]
+            largest = std.num.max(largest, sizes[i] / std.num.max(experts,1))
+        }
+    }
+    std.num.max(largest,1)
+}
+
+@export("raptor_promotions")
+pub fn promotions(sizes: [u64], host: [u8], mut order: [u64], used: u64, plain: bool, minimum: u64, maximum: u64, mut floor: u64) -> u64 {
+    let steps = if plain { 9u64 } else { 6u64 }
+    floor = std.num.min(maximum,std.num.max(minimum,used.saturating_mul(steps)))
+    let n: u64 = 0
+    for j in 0..sizes.len() {
+        let i = sizes.len() - 1 - j
+        if host[i] == 1 { order[n] = i
+            n += 1 }
+    }
+    std.slice.sort_by(mut order[0..n]) { a,b =>
+        if sizes[a] < sizes[b] { .Less } else if sizes[a] == sizes[b] { .Equal } else { .Greater }
+    }
+    n
+}
+
+// Redistribute only between layers with identical byte costs. The last
+// equal-weight layer wins a tie, as in the original routing policy.
+priv fn distribute_slots(sizes: [u64], weights: [u64], mut places: [u64], slots: u64, budget: Budget) {
+    let floor = std.num.max(budget.minimum,budget.verify)
+    if weights.len() == 0 || slots <= floor || slots >= budget.maximum { return }
+    for start in 0..sizes.len() {
+        if places[start] == DEVICE { continue }
+        let seen = for i in 0..start {
+            if sizes[i] == sizes[start] && places[i] != DEVICE { break true }
+        } else { false }
+        if seen { continue }
+        let grants: u64 = 0
+        for i in start..sizes.len() {
+            if sizes[i] == sizes[start] && places[i] != DEVICE {
+                places[i] = floor
+                grants += slots - floor
+            }
+        }
+        for _ in 0..grants {
+            let best = sizes.len()
+            for i in start..sizes.len() {
+                if sizes[i] != sizes[start] || places[i] >= budget.maximum { continue }
+                if best == sizes.len() || weights[i] * (places[best] - floor + 1) >= weights[best] * (places[i] - floor + 1) {
+                    best = i
+                }
+            }
+            places[best] += 1
+        }
+    }
+}
+
+@export("raptor_route_layers")
+pub fn route_layers(budget: Budget, sizes: [u64], host: [u8], promote: [u64], weights: [u64], mut places: [u64]) -> u64 {
+    let total: u64 = 0
+    for i in 0..sizes.len() {
+        places[i] = DEVICE
+        total += sizes[i]
+    }
+    if total <= budget.device { return DEVICE }
+    let count: u64 = 0
+    let resident: u64 = 0
+    for i in 0..sizes.len() {
+        if host[i] == 1 {
+            places[i] = 0
+            count += 1
+        } else { resident += sizes[i] }
+    }
+    if budget.disabled == 0 {
+        for i in 0..promote.len() {
+            let layer = promote[i]
+            let next = resident + sizes[layer]
+            let reserve = (count - 1) * budget.slice_bytes * budget.floor
+            if next > budget.device || reserve > budget.device - next { break }
+            places[layer] = DEVICE
+            count -= 1
+            resident = next
+        }
+        let slots = if count == 0 { 0u64 } else {
+            budget.device.saturating_sub(resident) / (count * std.num.max(1,budget.slice_bytes))
+        }
+        if resident <= budget.device && slots >= budget.minimum {
+            let fitted = if budget.maximum < budget.minimum { 0u64 } else { std.num.min(slots,budget.maximum) }
+            for i in 0..places.len() {
+                if places[i] != DEVICE { places[i] = fitted }
+            }
+            distribute_slots(sizes, weights, mut places, fitted, budget)
+            return fitted
+        }
+    }
+    let device_left = budget.device
+    let host_left = budget.host
+    for i in 0..sizes.len() {
+        if sizes[i] <= device_left {
+            device_left -= sizes[i]
+            places[i] = DEVICE
+        } else if sizes[i] <= host_left {
+            host_left -= sizes[i]
+            places[i] = 0
+        } else { places[i] = CPU }
+    }
+    DEVICE
+}
+
+test "expert budgets include verifier headroom and explicit disable" {
+    assert affordable(128, 575 << 20, 32 << 20) == 9
+    assert head_slots(256,8,0,true) == 0
+    assert head_slots(256,8,0,false) == 48
+    assert slot_capacity(4097,4096,6000) == 6000
+    assert prefill_rows(16u64 << 30,0,false) == 2048
+}

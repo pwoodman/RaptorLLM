@@ -258,7 +258,7 @@ fn parked_lru_is_shared_and_oldest_first() {
 #[test]
 fn per_layer_kv_page_bytes() {
     use super::kv_page_bytes;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     for (file, shrinks) in [("Qwen3-4B-Q4_K_M.gguf", false), ("gemma-4-12b-it-Q4_K_M.gguf", true)] {
         let path = std::path::PathBuf::from(&home).join("models").join(file);
         if !path.exists() {
@@ -345,7 +345,7 @@ fn smart_trim_keeps_system_and_last_turn() {
         "filler ".repeat(300)
     );
     let ids = eng.tokenizer.encode(&prompt, true, true);
-    let (kept, _) = eng.fit_prompt_tokens_smart(&ids, 1, eng.max_ctx);
+    let (kept, _) = eng.fit_prompt_tokens_smart(ids, 1, eng.max_ctx);
     let text = eng.tokenizer.decode(&kept);
     assert!(kept.len() <= 63, "kept {} tokens", kept.len());
     assert!(text.contains("SYS"), "system message lost: {text}");
@@ -358,7 +358,7 @@ fn smart_trim_keeps_system_and_last_turn() {
 /// config must carry the attention factor. Skips when the model is not present.
 #[test]
 fn phi3_fused_tensors_become_llama_views() {
-    let Some(home) = std::env::var_os("HOME") else { return };
+    let Some(home) = crate::test_fixtures::root() else { return };
     let path = std::path::Path::new(&home).join("models-sweep/Phi-3.5-mini-instruct-Q4_K_M.gguf");
     let Ok(mut g) = raptor_gguf::GgufFile::open(&path) else { return };
     let cfg = crate::config::ModelConfig::from_gguf(&g).unwrap();
@@ -390,7 +390,7 @@ fn phi3_fused_tensors_become_llama_views() {
 #[test]
 fn olmo2_and_gemma2_configs() {
     use crate::config::{LayerKind, ModelConfig};
-    let Some(home) = std::env::var_os("HOME") else { return };
+    let Some(home) = crate::test_fixtures::root() else { return };
     let dir = std::path::Path::new(&home).join("models-sweep");
     if let Ok(g) = raptor_gguf::GgufFile::open(dir.join("OLMo-2-0425-1B-Instruct-Q4_K_M.gguf")) {
         let c = ModelConfig::from_gguf(&g).unwrap();
@@ -422,8 +422,12 @@ fn disk_kv_cache_restores_like_memory_hit() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_MODEL").unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     if !std::path::Path::new(&model).exists() {
         eprintln!("skipping: {model} not found");
         return;
@@ -477,8 +481,12 @@ fn hybrid_prefix_reuse_matches_full_prefill() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_HYBRID_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     if !std::path::Path::new(&model).exists() {
         eprintln!("skipping: {model} not found");
         return;
@@ -657,8 +665,12 @@ fn prompt_lookup_matches_plain_decoding() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_LOOKUP_MODEL").unwrap_or_else(|_| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_LOOKUP_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/minicpm5-2b-abliterated-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     if !std::path::Path::new(&model).exists() {
         eprintln!("skipping: {model} not found");
         return;
@@ -715,7 +727,7 @@ fn draft_model_matches_plain_decoding() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     let target = format!("{home}/models/Qwen3-4B-Q4_K_M.gguf");
     let draft = format!("{home}/models/Qwen3-1.7B-Q4_K_M.gguf");
     if !std::path::Path::new(&target).exists() || !std::path::Path::new(&draft).exists() {
@@ -776,7 +788,7 @@ fn qwen3_and_gemma3_basic_generation() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     let cases = [
         (
             "Qwen3-1.7B-Q4_K_M.gguf",
@@ -863,8 +875,12 @@ fn qwen3moe_slots_and_lookup_match_plain() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_MOE_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3-30B-A3B-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_MOE_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/Qwen3-30B-A3B-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     if !std::path::Path::new(&model).exists() {
         eprintln!("skipping: {model} not found");
         return;
@@ -935,7 +951,7 @@ fn cpu_split_matches_vram() {
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::fit::CpuSplit;
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     let mk = |p: &str| GenRequest {
         control: Default::default(),
         prompt: p.to_string().into(),
@@ -1016,8 +1032,12 @@ fn prompt_lookup_lossless_on_hybrid_repetitive_prompt() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_HYBRID_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     if !std::path::Path::new(&model).exists() {
         return;
     }
@@ -1064,8 +1084,12 @@ fn prompt_lookup_lossless_on_hybrid_repetitive_prompt() {
 /// the others are mid-decode, must each produce the tokens of their solo `generate` run.
 #[test]
 fn hybrid_multi_slot_matches_solo_generate() {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_HYBRID_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/LFM2.5-2.6B-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     let prompts = [
         "Write the first five prime numbers separated by commas:".to_string(),
         "The capital of France is Paris. The capital of Italy is Rome. The capital of Spain is".to_string(),
@@ -1240,8 +1264,12 @@ fn qwen4_chunked_slot_matches_solo_generate() {
 /// sliding window (512 on E2B/E4B) and long enough for split-K attention must still match solo runs.
 #[test]
 fn gemma4_multi_slot_matches_solo_generate() {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_GEMMA4_MODEL").unwrap_or_else(|_| format!("{home}/models/gemma-4-E4B-it-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_GEMMA4_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/gemma-4-E4B-it-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     let facts: String = (1..=120).map(|i| format!("Item {i} costs {} coins. ", i * 7 % 50 + 3)).collect();
     // Six slots: the 26B-A4B's 8 experts per token exceed one expert-cache lookup (32 ids) past four.
     let prompts = [
@@ -1263,15 +1291,17 @@ fn hand_over_to_slot_matches_uninterrupted_run() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, Generated, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
     let models = match std::env::var("RAPTOR_TEST_HANDOVER_MODEL") {
         Ok(m) => vec![m],
         // Plain KV pages, and a sliding-window ring.
         // A hybrid model too: its recurrent state moves along.
-        Err(_) => ["Qwen3-1.7B-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.gguf", "Qwen3.5-4B-Q4_K_M.gguf"]
-            .iter()
-            .map(|f| format!("{home}/models/{f}"))
-            .collect(),
+        Err(_) => {
+            let Some(home) = crate::test_fixtures::root() else { return };
+            ["Qwen3-1.7B-Q4_K_M.gguf", "gemma-3-4b-it-Q4_K_M.gguf", "Qwen3.5-4B-Q4_K_M.gguf"]
+                .iter()
+                .map(|f| format!("{home}/models/{f}"))
+                .collect()
+        }
     };
     for model in models.iter().filter(|m| std::path::Path::new(m.as_str()).exists()) {
         let mut eng = NativeEngine::load(
@@ -1517,8 +1547,12 @@ fn hybrid_multi_slot_throughput() {
     let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use super::{BackendKind, EngineOptions, GenRequest, NativeEngine};
     use crate::sampler::SamplerParams;
-    let home = std::env::var("HOME").unwrap_or_default();
-    let model = std::env::var("RAPTOR_TEST_HYBRID_MODEL").unwrap_or_else(|_| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf"));
+    let Some(model) = std::env::var("RAPTOR_TEST_HYBRID_MODEL")
+        .ok()
+        .or_else(|| crate::test_fixtures::root().map(|home| format!("{home}/models/Qwen3.5-4B-Q4_K_M.gguf")))
+    else {
+        return;
+    };
     let backend = if std::env::var("RAPTOR_TEST_HIP").is_ok() {
         BackendKind::Hip
     } else {
@@ -1580,7 +1614,7 @@ fn hybrid_multi_slot_throughput() {
 #[ignore = "manual: needs MoE models in ~/models"]
 fn n_cpu_moe_derivation_report() {
     use super::{choose_n_cpu_moe, vram_total_free, BackendKind};
-    let home = std::env::var("HOME").unwrap_or_default();
+    let Some(home) = crate::test_fixtures::root() else { return };
     for m in ["Xing4.0-29B-A4B-IQ3_XXS", "Xing4.0-29B-A4B-IQ3_M", "Inkling-2-Mini-UD-Q4_K_XL"] {
         let p = format!("{home}/models/{m}.gguf");
         let Ok(g) = raptor_gguf::GgufFile::open(&p) else { continue };

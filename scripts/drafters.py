@@ -16,8 +16,9 @@ REPO = "pwoodman/RaptorLLM"
 WEB = f"https://github.com/{REPO}"
 TASKS = {"code": "Rust tutorial", "audit": "Production audit", "copy": "Python copy"}
 HEX = re.compile("[0-9a-f]{64}")
-# Only this exact, already released measurement predates per-source counters.
-LEGACY_QWEN_REPORT = "d5842730972ccf9a3d6ea75abd94278c3e36c29d419cc0c3eba157a9d5d9dbcc"
+# The archived 1.0.0 measurement predates per-source counters. Its hardware
+# banner omits an obsolete GPU flag. The measurements are unchanged.
+LEGACY_QWEN_REPORT = "cfd3165e081c97830d14ddeaaa27dcb7de89f38a4e9bba8ff26a25233ca8c66c"
 
 
 def require(ok, message):

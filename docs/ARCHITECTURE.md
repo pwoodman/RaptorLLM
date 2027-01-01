@@ -4,9 +4,12 @@
 flowchart TD
     Clients["Clients: OpenAI / Anthropic SDKs, Claude Code, Web UI, raptor top"] --> Server["raptor-server: axum HTTP + SSE, batcher, power governor"]
     Server --> Engine["raptor-engine: model executors, sampler, MTP, prefix cache"]
-    Server --> Fed["raptor-federation: llama-server bridge, fleet bridge, parity oracle"]
+    Server --> Fed["raptor-federation: fleet connections and HIP probe"]
     Server --> Sysfs["raptor-sysfs: amdgpu telemetry, VRAM budget, idle sleep"]
     Engine --> Tok["raptor-tok: tokenizers, chat templates, JSON grammar"]
+    Engine --> Blood["raptor-blood (optional)"]
+    Tok --> Blood
+    GGUF --> Blood
     Engine --> KV["raptor-kv: paged KV allocator, radix prefix tree, disk cache"]
     Engine --> VK["raptor-vk: Vulkan compute runtime + GLSL kernels"]
     Engine --> HIP["raptor-hip: optional HIP backend (hiprtc kernels, HIP graphs)"]
@@ -18,6 +21,7 @@ flowchart TD
 
 | Crate | Responsibility |
 | :--- | :--- |
+| `raptor-blood` | Shared [Blood library](BLOOD.md#execution-boundaries) for the single-request generation loop, sampling, prefix paging, stop filtering, placement, JSON parsing, reasoning limits, token merging and GGUF validation. Blood compiles Qwen4 chunk schedules, plans attention and rollback, sizes Vulkan scratch, drives desktop transitions and selects streaming and queue transitions. See the [hardware contract](BLOOD-HARDWARE.md) and [migration inventory](BLOOD-MIGRATION.md). |
 | `raptor-gguf` | Zero-copy `mmap` GGUF v2/v3 parsing (validated against malformed files), reference dequantization for all formats, the model catalog and `models-preset.ini`. |
 | `raptor-tok` | SentencePiece and byte-level BPE tokenizers (pre-tokenizers matching llama.cpp's), chat templates (built-in plus the model's own Jinja template), the reasoning-budget governor and the JSON grammar used for JSON mode. |
 | `raptor-kv` | The paged KV allocator (16-token pages), the radix tree that shares prompt prefixes between requests, and the disk-backed prefix cache. |
@@ -26,7 +30,7 @@ flowchart TD
 | `raptor-cpu` | CPU kernels (AVX2/FMA build flags): quantized matvecs and transformer ops, used by the CPU backend, as the reference in tests, and for MoE experts offloaded to the CPU. |
 | `raptor-engine` | Model loading and execution: one executor per backend and model family, the generation loop, sampling, speculative decoding and prefix reuse. |
 | `raptor-server` | The HTTP API, request batching, model residency and idle sleep. |
-| `raptor-federation` | The `llama-server` bridge for architectures RaptorLLM does not implement, the fleet bridge, and the llama.cpp logit oracle used by `raptor parity-test`. |
+| `raptor-federation` | HIP discovery, explicit fleet connections and native CPU/Vulkan logit comparisons. |
 | `raptor-sysfs` | `amdgpu` sysfs / hwmon telemetry (VRAM, GTT, power, temperature, load) and the VRAM / idle governor. |
 | `raptor-app` | The `raptor-server` server binary and the `raptor` command line. |
 
@@ -138,12 +142,24 @@ so greedy output is exactly the same with MTP on or off (`ci/mtp_lossless.sh` ch
 recurrent layers, the state after each drafted token is snapshotted so rejected drafts can be
 rolled back.
 
-Models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` for Muse Glimmer 1.5 30B,
-`LFM3-1.7B-DFlash2-*.gguf` for LFM3 1.7B) use lossless greedy verification and exact rejection sampling at
-`temperature > 0`, and dense models that spill to host memory can also use a small same-family draft model
+On Vulkan, models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` for Muse Glimmer 1.5 30B,
+`LFM3-1.7B-DFlash2-*.gguf` for LFM3 1.7B) use greedy target verification and exact rejection sampling at
+`temperature > 0` by default. With [greedy proposals](BLOOD.md), the verifier samples from the target and accepts matching tokens.
+The GPU reads the DFlash matrices that exceed the VRAM budget from host memory. With Blood enabled, the selector
+reads the mapped BF16 predecessor and successor tables and scores the GPU top-k rows in one call.
+Dense models that spill to host memory can also use a small same-family draft model
 (`RAPTOR_DRAFT_MODEL`). On LFM3 the verify also keeps the short-conv state after every token for the rollback, and drafts
 are short (7 tokens, ended early where the drafter is unsure): its plain steps are so fast that verifying unlikely
 tokens costs more than it saves.
+
+With Blood enabled, the [request policies](../crates/raptor-engine/blood/requests.blood) select CLI input and context size.
+The API estimator and chat route use the same output policy for structured answers, forced tools and reasoning markers.
+The host supplies the selected template and model flags, performs file and network I/O and compiles the schema.
+[Log probability reporting](../crates/raptor-engine/blood/logprobs.blood) computes the normalizer and top alternatives
+over the original unpenalized row, with caller storage bounded by the requested number of alternatives.
+Sampling masks and penalties affect the draw separately.
+
+The native host has no external inference fallback. The [official Windows runtime](OFFICIAL-RUNTIME.md) is an explicit in-process executor with one contiguous sequence per context. Vulkan is the default. CPU and HIP remain available for supported architectures. A missing executor yields an explicit error before model replacement. The [Blood product build](BLOOD.md#desktop-and-distribution) shares the same native model engine across the desktop, CLI and API.
 
 Models without an MTP or DFlash drafter use **prompt lookup** instead: the most recent earlier occurrence of the
 current n-gram in the prompt and output so far proposes following tokens (3 on recurrent/hybrid models including

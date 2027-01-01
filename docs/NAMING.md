@@ -5,37 +5,25 @@ server executables are `raptor-cli` and `raptor-server`. The desktop host
 package is `raptor-app`, the server package is `raptor-server`, and internal
 packages use the `raptor-` prefix.
 
-Configuration uses `RAPTOR_`; administrative API routes use `/v1/raptor/`.
+Configuration uses `RAPTOR_`. Administrative API routes use `/v1/raptor/`.
 Conversations and attachments use `.raptor-chats` and `.raptor-attachments`
 under the models directory. Backup files use `.raptorllm-backup`; Drive uses
 the existing `.raptor-drive`.
 
-## Compatibility and attribution
+## Upgrading clients and profiles
 
-The 2.0 release retains legacy route and environment aliases and migrates old
-profile paths without deleting or overwriting user data. The compatibility
-implementation and its tests are narrowly isolated so they can be removed in
-2.1 only after an explicit data-access review. If old and new locations both
-exist, neither is overwritten.
+Point clients at `/v1/raptor/` for administration. Use `x-raptor-tier` to
+select the fleet and read the `raptor` object on each `/v1/models` entry.
+Set `RAPTOR_API_KEY` or pass `--api-key` before exposing an authenticated
+service. Choose the base library with `RAPTOR_MODELS_DIR` or `--models-dir`.
+The server does not rename files on startup. See the
+[backup and recovery instructions](DESKTOP.md#files-and-compatibility).
 
-Copyright and license notices must remain intact. Attribution belongs in
-`CREDITS.md`, the license, generated third-party notices and the native About
-and Credits dialog. Historical measurements must not be presented as new
-results after renaming.
+## Checks
 
-## Naming gate
-
-The exact command and exclusions are maintained in
-[`ci/naming_gate.sh`](../ci/naming_gate.sh). It searches tracked content
-case-insensitively. Exclusions cover attribution, this policy, the gate,
-the isolated compatibility module, the About dialog and exactly two immutable
-archived benchmark reports. The reports retain original measurement
-provenance rather than being rewritten. These exceptions do not cover entire
-crates or general documentation. The untracked execution plan is outside the
-search. Review compatibility and data access before removing its exception.
-
-The historical exceptions are exactly
-[`drive/models/muse-glimmer-1-5-30b/1.0.0/runs.jsonl`](../drive/models/muse-glimmer-1-5-30b/1.0.0/runs.jsonl)
-and [`drive/models/qwen4-35b-a3b/1.0.0/runs.jsonl`](../drive/models/qwen4-35b-a3b/1.0.0/runs.jsonl).
-Their recorded hardware output contains the original configuration spelling.
-Changing those records would alter the provenance of the measurements.
+The [workspace check](../ci/naming_gate.sh) verifies that all local packages
+and internal dependencies use the `raptor-` prefix and resolve inside the
+source tree. The [Windows smoke test](../ci/smoke_windows.py) verifies
+program identities, API authentication, history persistence and rollback.
+The [model test](../scripts/validate_windows.py) checks the public metadata
+fields. See the [license](../LICENSE) for the copyright and permission notice.

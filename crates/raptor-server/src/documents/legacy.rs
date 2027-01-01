@@ -42,22 +42,43 @@ impl<'a> Ole<'a> {
     }
 }
 
-/// The text of a legacy Office file.
-pub(crate) fn text(bytes: &[u8]) -> Result<String, String> {
-    let mut ole = Ole::open(bytes)?;
-    if ole.has("EncryptedPackage") || ole.has("EncryptionInfo") {
-        return Err("the file is password-protected".into());
+// These bits correspond to root entries in the compound file directory.
+const OLE_STREAMS: [&str; 6] = [
+    "EncryptedPackage",
+    "EncryptionInfo",
+    "WordDocument",
+    "Workbook",
+    "Book",
+    "PowerPoint Document",
+];
+
+fn ole_kind(flags: u8) -> u8 {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_ole_kind(flags: u8) -> u8;
+        }
+        raptor_blood::checked(unsafe { raptor_ole_kind(flags) })
     }
-    if ole.has("WordDocument") {
-        word(&mut ole)
-    } else if ole.has("Workbook") {
-        excel(&mut ole)
-    } else if ole.has("Book") {
-        Err(format!("Excel 5 / 95 workbook: {SAVE_AS}"))
-    } else if ole.has("PowerPoint Document") {
-        powerpoint(&mut ole)
-    } else {
-        Err("unsupported Office file (Word .doc, Excel .xls and PowerPoint .ppt are read)".into())
+    #[cfg(not(feature = "blood"))]
+    {
+        [1, 1, 2, 3, 4, 5].get(flags.trailing_zeros() as usize).copied().unwrap_or(0)
+    }
+}
+
+pub(crate) fn text(bytes: &[u8]) -> Result<String, String> {
+    let mut file = Ole::open(bytes)?;
+    let entries = OLE_STREAMS
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (i, name)| mask | (u8::from(file.has(name)) << i));
+    match ole_kind(entries) {
+        1 => Err("the file is password-protected".into()),
+        2 => word(&mut file),
+        3 => excel(&mut file),
+        4 => Err(format!("Excel 5 / 95 workbook: {SAVE_AS}")),
+        5 => powerpoint(&mut file),
+        _ => Err("unsupported Office file (Word .doc, Excel .xls and PowerPoint .ppt are read)".into()),
     }
 }
 
@@ -70,19 +91,34 @@ fn u32_at(d: &[u8], o: usize) -> Option<u32> {
 
 // ---------------------------------------------------------------------------------------------------- Word
 
+fn word_header(doc: &[u8]) -> u8 {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_word_header(doc: *const u8, len: usize) -> u8;
+        }
+        raptor_blood::checked(unsafe { raptor_word_header(doc.as_ptr(), doc.len()) })
+    }
+    #[cfg(not(feature = "blood"))]
+    match (u16_at(doc, 0), u16_at(doc, 10)) {
+        (Some(0xa5dc), _) => 1,
+        (Some(0xa5ec), Some(flags)) if flags & 0x100 != 0 => 2,
+        (Some(0xa5ec), Some(flags)) => 3 + u8::from(flags & 0x200 != 0),
+        _ => 0,
+    }
+}
+
 fn word(ole: &mut Ole) -> Result<String, String> {
     let doc = ole.read("WordDocument")?.ok_or("no WordDocument stream")?;
     let bad = || "damaged Word file".to_string();
-    match u16_at(&doc, 0) {
-        Some(0xA5EC) => {}
-        Some(0xA5DC) => return Err(format!("Word 6 / 95 document: {SAVE_AS}")),
+    let table_name = match word_header(&doc) {
+        1 => return Err(format!("Word 6 / 95 document: {SAVE_AS}")),
+        2 => return Err("the document is password-protected".into()),
+        3 => "0Table",
+        4 => "1Table",
         _ => return Err(bad()),
-    }
-    let flags = u16_at(&doc, 0x0A).ok_or_else(bad)?;
-    if flags & 0x0100 != 0 {
-        return Err("the document is password-protected".into());
-    }
-    let table = ole.read(if flags & 0x0200 != 0 { "1Table" } else { "0Table" })?.ok_or_else(bad)?;
+    };
+    let table = ole.read(table_name)?.ok_or_else(bad)?;
     // FIB: base (32 bytes), csw + FibRgW97, cslw + FibRgLw97 (ccpText is its fourth value), cbRgFcLcb + the
     // (offset, length) pairs, of which the 34th is the piece table (Clx).
     let csw = u16_at(&doc, 0x20).ok_or_else(bad)? as usize;
@@ -140,54 +176,57 @@ fn word(ole: &mut Ole) -> Result<String, String> {
             units.extend(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
         }
     }
-    Ok(word_text(&units))
+    Ok(word_text(units))
 }
 
-/// Word's control characters: paragraph / line / page ends become line breaks, cell ends tabs (the end of a row, a
-/// second cell mark, a line break), field codes (`HYPERLINK "..."`, `PAGEREF`, ...) are dropped and their results kept.
-fn word_text(units: &[u16]) -> String {
-    let mut out: Vec<u16> = Vec::with_capacity(units.len());
-    // One entry per open field: true once its result part (after 0x14) has started.
-    let mut fields: Vec<bool> = Vec::new();
-    // How many open fields are still in their code part: text is dropped while there is one (a count, not a scan of
-    // `fields` per character, which is quadratic on deeply nested fields).
-    let mut in_code = 0usize;
-    let mut prev = 0u16;
-    for &u in units {
-        match u {
-            0x13 => {
-                fields.push(false);
-                in_code += 1;
-            }
-            0x14 => {
-                if let Some(r) = fields.last_mut() {
-                    if !*r {
-                        in_code -= 1;
-                    }
-                    *r = true;
-                }
-            }
-            0x15 => {
-                if fields.pop() == Some(false) {
-                    in_code -= 1;
-                }
-            }
-            _ if in_code > 0 => {}
-            0x0B..=0x0D => out.push(b'\n' as u16),
-            0x07 if prev == 0x07 => {
-                if out.last() == Some(&(b'\t' as u16)) {
-                    out.pop();
-                }
-                out.push(b'\n' as u16);
-            }
-            0x07 | 0x09 => out.push(b'\t' as u16),
-            0x1E => out.push(b'-' as u16),
-            0..=0x1F => {}
-            _ => out.push(u),
+fn word_text(mut units: Vec<u16>) -> String {
+    #[cfg(feature = "blood")]
+    let length = {
+        unsafe extern "C" {
+            fn raptor_word_visible(units: *mut u16, length: usize) -> u64;
         }
-        prev = u;
+        raptor_blood::checked(unsafe { raptor_word_visible(units.as_mut_ptr(), units.len()) }) as usize
+    };
+    #[cfg(not(feature = "blood"))]
+    let length = visible_text(&mut units);
+    String::from_utf16_lossy(&units[..length])
+}
+
+// While reading an instruction, ignore inner results until the matching
+// separator or closing mark. No per-field storage is required.
+#[cfg(not(feature = "blood"))]
+fn visible_text(units: &mut [u16]) -> usize {
+    let mut hidden = 0usize;
+    let mut len = 0;
+    let mut prev = 0;
+    for i in 0..units.len() {
+        let c = units[i];
+        let last = std::mem::replace(&mut prev, c);
+        match c {
+            19 => hidden += 1,
+            20 if hidden == 1 => hidden = 0,
+            21 => hidden = hidden.saturating_sub(1),
+            _ if hidden != 0 => {}
+            _ => {
+                let mapped = match c {
+                    7 if last == 7 => {
+                        if len > 0 && units[len - 1] == 9 {
+                            len -= 1;
+                        }
+                        10
+                    }
+                    7 | 9 => 9,
+                    11..=13 => 10,
+                    30 => 45,
+                    0..=31 => continue,
+                    _ => c,
+                };
+                units[len] = mapped;
+                len += 1;
+            }
+        }
     }
-    String::from_utf16_lossy(&out)
+    len
 }
 
 // ---------------------------------------------------------------------------------------------------- Excel
@@ -852,6 +891,16 @@ mod tests {
     }
 
     #[test]
+    fn directory_precedence_and_nested_word_fields() {
+        for (flags, expected) in [(0, 0), (63, 1), (62, 1), (60, 2), (56, 3), (48, 4), (32, 5)] {
+            assert_eq!(ole_kind(flags), expected);
+        }
+        let codes = "\u{13}outer\u{13}inner\u{14}hidden\u{15}\u{14}🙂\u{13}code\u{14}ok\u{15}\u{15}\x07\x07end";
+        assert_eq!(word_text(codes.encode_utf16().collect()), "🙂ok\nend");
+        assert_eq!(word_text(vec![21, 20, 11, 12, 13, 9, 30, 0xd800]), "\n\n\n\t-\u{fffd}");
+    }
+
+    #[test]
     fn deeply_nested_fields_are_linear_and_keep_their_results() {
         // field(code) result -> "code" dropped, "result" kept
         let u: Vec<u16> = [0x13u16]
@@ -862,12 +911,12 @@ mod tests {
             .chain("shown".encode_utf16())
             .chain([0x15])
             .collect();
-        assert_eq!(word_text(&u), "shown");
+        assert_eq!(word_text(u), "shown");
         // 2M unclosed nested fields followed by text: dropped, in time
         let mut v = vec![0x13u16; 2_000_000];
         v.extend("x".repeat(500_000).encode_utf16());
         let start = std::time::Instant::now();
-        assert_eq!(word_text(&v), "");
+        assert_eq!(word_text(v), "");
         assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     }
 }

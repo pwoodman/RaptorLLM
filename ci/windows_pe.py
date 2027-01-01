@@ -5,7 +5,7 @@ import struct
 
 
 VC_RUNTIME = re.compile(r"^(?:vcruntime|msvcp|msvcr|concrt|vcomp)\d+[^/\\]*\.dll$", re.IGNORECASE)
-MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
+X64_MACHINE = 0x8664
 
 
 def imports(data, platform):
@@ -21,7 +21,7 @@ def imports(data, platform):
     if data[pe:pe + 4] != b"PE\0\0":
         raise ValueError("Missing PE signature")
     machine, sections = unpack("<HH", pe + 4)
-    if machine != MACHINES[platform]:
+    if platform != "x64" or machine != X64_MACHINE:
         raise ValueError("Wrong Windows executable architecture")
     optional_size, = unpack("<H", pe + 20)
     optional = pe + 24

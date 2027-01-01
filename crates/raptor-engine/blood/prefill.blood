@@ -1,0 +1,79 @@
+namespace raptor
+
+@repr(C) @derive(Copy)
+pub struct Prefill {
+    pub cached: u64,
+    pub length: u64,
+    pub linear: u64,
+    pub edit: u64,
+    pub native_chunk: u64,
+    pub interruptible: bool,
+    pub mtp: bool,
+}
+
+@repr(C) @derive(Copy)
+pub struct Segment {
+    pub start: u64,
+    pub end: u64,
+    pub tail: u64,
+    pub last: bool,
+    pub collect: bool,
+    pub recurrent: bool,
+    pub linear: bool,
+    pub edit: bool,
+}
+
+priv extern service PrefillExecutor {
+    @indirect fn submit(fp: u64, ctx: u64, mut segment: Segment) -> bool
+}
+
+priv fn valid_checkpoint(point: u64, request: Prefill) -> bool {
+    point == 0 || (point > request.cached && point < request.length)
+}
+
+// Merge sorted recurrent checkpoints and the two optional linear snapshots.
+// Interruptible kernels may tile the entire segment themselves. Only split
+// other devices' submissions for cancellation, restarting at each boundary.
+@export("raptor_prefill")
+pub fn prefill(fp: u64, ctx: u64, request: Prefill, snapshots: [u64]) -> bool {
+    if request.cached >= request.length || !valid_checkpoint(request.linear,request)
+        || !valid_checkpoint(request.edit,request) { return false }
+    let prev = request.cached
+    for point in snapshots {
+        if point <= prev || point >= request.length { return false }
+        prev = point
+    }
+    let tail = std.num.max(request.cached,request.length.saturating_sub(256))
+    let collect = request.mtp && request.length - request.cached >= 2
+    let chunk = if request.interruptible { request.length } else { std.num.clamp(request.native_chunk,1,64) }
+    let start = request.cached
+    let index: u64 = 0
+    provide { std.Unsafe } {
+        provide { PrefillExecutor } {
+            while start < request.length {
+                let end = start + std.num.min(chunk,request.length - start)
+                if request.linear > start { end = std.num.min(end,request.linear) }
+                if request.edit > start { end = std.num.min(end,request.edit) }
+                if index < snapshots.len() { end = std.num.min(end,snapshots[index]) }
+                let recurrent = index < snapshots.len() && end == snapshots[index]
+                let segment = Segment {
+                    start: start, end: end, tail: tail, last: end == request.length,
+                    collect: collect && end > tail, recurrent: recurrent,
+                    linear: end == request.linear, edit: end == request.edit
+                }
+                if !PrefillExecutor.submit(fp,ctx,mut segment) { return true }
+                if recurrent { index += 1 }
+                start = end
+            }
+        }
+    }
+    true
+}
+
+test "prefill rejects stale and unordered snapshots before submitting work" {
+    let request = Prefill { cached: 10, length: 100, linear: 73, edit: 14, native_chunk: 16, interruptible: false, mtp: true }
+    assert !prefill(0,0,request,[10])
+    assert !prefill(0,0,request,[15,13])
+    request.edit = 100
+    assert !prefill(0,0,request,[])
+}

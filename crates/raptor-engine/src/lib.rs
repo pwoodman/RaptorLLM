@@ -1,6 +1,10 @@
 //! Native transformer engine: llama/qwen2/qwen3/gemma3 dense and Qwen3-MoE GGUF models on Vulkan or CPU.
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("RaptorLLM requires an x86-64 target");
 pub mod arch;
 pub mod audio;
+#[cfg(feature = "blood")]
+mod blood;
 pub mod canvas;
 pub mod config;
 pub mod cpu_exec;
@@ -40,14 +44,19 @@ pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
 pub mod raptor;
+pub mod request;
 mod safetensors;
 pub mod sampler;
 #[cfg(feature = "vulkan")]
 mod seq_store;
 pub mod stop;
+pub mod stream;
 #[cfg(feature = "vulkan")]
 mod submit_pace;
 pub mod swa_pool;
+#[cfg(test)]
+#[path = "../../../ci/model_fixtures.rs"]
+mod test_fixtures;
 pub mod vision;
 pub mod vision_gemma;
 #[cfg(feature = "vulkan")]
@@ -311,15 +320,26 @@ pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 /// 1024 on <=12 GiB GPUs (avoids spending +416 MiB scratch at the expense of expert caches / max_ctx).
 /// `RAPTOR_QWEN4_PB` (clamped to 256..=3072) overrides it.
 pub(crate) fn qwen4_vk_batch_for(vram_bytes: u64) -> usize {
-    if let Ok(v) = std::env::var("RAPTOR_QWEN4_PB") {
-        if let Ok(n) = v.parse::<usize>() {
-            return n.clamp(256, 3072);
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_prefill_rows(memory: u64, requested: usize, explicit: bool) -> usize;
         }
+        let n = std::env::var("RAPTOR_QWEN4_PB").ok().and_then(|s| s.parse::<usize>().ok());
+        blood::checked(unsafe { raptor_prefill_rows(vram_bytes, n.unwrap_or(0), n.is_some()) })
     }
-    if vram_bytes >= (14u64 << 30) {
-        2048
-    } else {
-        1024
+    #[cfg(not(feature = "blood"))]
+    {
+        if let Ok(v) = std::env::var("RAPTOR_QWEN4_PB") {
+            if let Ok(n) = v.parse::<usize>() {
+                return n.clamp(256, 3072);
+            }
+        }
+        if vram_bytes >= (14u64 << 30) {
+            2048
+        } else {
+            1024
+        }
     }
 }
 
@@ -334,4 +354,32 @@ pub(crate) fn qwen4_vk_batch() -> usize {
     #[cfg(not(feature = "vulkan"))]
     let vram: Option<u64> = None;
     qwen4_vk_batch_for(vram.unwrap_or(0))
+}
+
+/// Shared admission policy for desktop and API requests.
+pub fn batch_prefill_chunk(native: usize, cap: Option<usize>) -> usize {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_batch_chunk(native: usize, cap: usize) -> usize;
+        }
+        blood::checked(unsafe { raptor_batch_chunk(native, cap.unwrap_or(native)) })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        cap.map_or(native, |c| c.clamp(1, native)).min(64)
+    }
+}
+pub fn batch_admit(remaining: usize, budget: usize, elapsed: std::time::Duration) -> bool {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_admit(remaining: usize, budget: usize, elapsed_ms: u64) -> bool;
+        }
+        blood::checked(unsafe { raptor_admit(remaining, budget, elapsed.as_millis().try_into().unwrap_or(u64::MAX)) })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        remaining > 0 && remaining <= budget && elapsed < std::time::Duration::from_millis(50)
+    }
 }

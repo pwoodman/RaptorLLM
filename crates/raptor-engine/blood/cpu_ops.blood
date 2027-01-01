@@ -1,0 +1,137 @@
+namespace raptor
+
+// Full-width residual rows accumulate squared values in eight lanes. The four
+// pair sums are added left to right and any final scalars come last.
+@export("raptor_cpu_rms")
+pub fn cpu_rms(input: [f32], gain: [f32], eps: f32, mut out: [f32]) -> bool {
+    if out.len() > input.len() || out.len() > gain.len() { return false }
+    if out.len() == 0 { return true }
+    let squares = std.simd.f32x8.splat(0.0f32)
+    let at: u64 = 0
+    while input.len() - at >= 8 {
+        let x = std.simd.f32x8.load_slice(input,at)
+        squares = std.simd.f32x8.add(squares,std.simd.f32x8.mul(x,x))
+        at += 8
+    }
+    let lane = std.simd.f32x8.to_array(squares)
+    let energy = (lane[0]+lane[1]) + (lane[2]+lane[3]) + (lane[4]+lane[5]) + (lane[6]+lane[7])
+    for i in at..input.len() { energy += input[i] * input[i] }
+    let scale = 1.0f32 / (energy / input.len().to_f32() + eps).sqrt()
+    let factor = std.simd.f32x8.splat(scale)
+    at = 0
+    while out.len() - at >= 8 {
+        let x = std.simd.f32x8.load_slice(input,at)
+        let w = std.simd.f32x8.load_slice(gain,at)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.mul(x,factor),w),mut out,at)
+        at += 8
+    }
+    for i in at..out.len() { out[i] = input[i] * scale * gain[i] }
+    true
+}
+
+// Per-head reductions have a different rounding contract, in column order.
+@export("raptor_cpu_head_rms")
+pub fn cpu_head_rms(mut data: [f32], gain: [f32], eps: f32) -> bool {
+    let width = gain.len()
+    if width == 0 || data.len() % width != 0 { return false }
+    for h in 0..data.len()/width {
+        let start = h * width
+        let energy = 0.0f32
+        for i in start..start+width {
+            let x = data[i]
+            energy += x * x
+        }
+        let inv = 1.0f32 / (energy / width.to_f32() + eps).sqrt()
+        for i in 0..width { data[start+i] = data[start+i] * inv * gain[i] }
+    }
+    true
+}
+
+// Fuse the first two stages. Distance four uses one vector per half,
+// then all remaining distances are multiples of eight.
+@export("raptor_cpu_hadamard")
+pub fn cpu_hadamard(mut data: [f32], signs: [f32], width: u64, inverse: bool) -> bool {
+    if width == 0 || (width & (width-1)) != 0 || data.len() % width != 0 { return false }
+    let mask = std.num.min(signs.len(),data.len())
+    if !inverse {
+        for i in 0..mask { data[i] *= signs[i] }
+    }
+    let at: u64 = 0
+    if width >= 4 {
+        while at < data.len() {
+            let a = data[at] + data[at+1]
+            let b = data[at] - data[at+1]
+            let c = data[at+2] + data[at+3]
+            let d = data[at+2] - data[at+3]
+            data[at] = a + c
+            data[at+1] = b + d
+            data[at+2] = a - c
+            data[at+3] = b - d
+            at += 4
+        }
+    } else if width == 2 {
+        while at < data.len() {
+            let a = data[at]
+            let b = data[at+1]
+            data[at] = a + b
+            data[at+1] = a - b
+            at += 2
+        }
+    }
+    if width >= 8 {
+        let i: u64 = 0
+        while i < data.len() {
+            let a = std.simd.f32x4.load_slice(data,i)
+            let b = std.simd.f32x4.load_slice(data,i+4)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(a,b),mut data,i)
+            std.simd.f32x4.store_slice(std.simd.f32x4.sub(a,b),mut data,i+4)
+            i += 8
+        }
+    }
+    let distance: u64 = 8
+    while distance < width {
+        let start: u64 = 0
+        while start < data.len() {
+            let i = start
+            while i < start + distance {
+                let a = std.simd.f32x8.load_slice(data,i)
+                let b = std.simd.f32x8.load_slice(data,i+distance)
+                std.simd.f32x8.store_slice(std.simd.f32x8.add(a,b),mut data,i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sub(a,b),mut data,i+distance)
+                i += 8
+            }
+            start += distance * 2
+        }
+        distance *= 2
+    }
+    let factor = 1.0f32 / width.to_f32().sqrt()
+    for i in 0..data.len() { data[i] *= factor }
+    if inverse {
+        for i in 0..mask { data[i] *= signs[i] }
+    }
+    true
+}
+
+test "CPU RMS uses all input lanes even when the destination is short" {
+    let values = [3.0f32,4.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,12.0f32]
+    let result = [0.0f32; 2]
+    assert cpu_rms(values,[1.0f32,2.0f32],0.0f32,mut result)
+    assert (result[0] - 9.0f32/13.0f32).abs() < 0.000001f32
+    assert (result[1] - 24.0f32/13.0f32).abs() < 0.000001f32
+    assert !cpu_rms(values,[1.0f32],0.0f32,mut result)
+    assert !cpu_head_rms(mut result,values,0.0f32)
+    let heads = [1.0f32,1.0f32,-2.0f32,2.0f32]
+    assert cpu_head_rms(mut heads,[2.0f32,3.0f32],0.0f32)
+    assert heads[0] == 2.0f32 && heads[1] == 3.0f32 && heads[2] == -2.0f32 && heads[3] == 3.0f32
+}
+
+test "CPU signed Walsh rotation validates before mutating any lane" {
+    let x = [1.0f32; 16]
+    let signs = [-1.0f32; 8]
+    assert !cpu_hadamard(mut x,signs,3,false)
+    assert !cpu_hadamard(mut x,signs,32,false)
+    assert cpu_hadamard(mut x,signs,16,false)
+    assert x[0] == 0.0f32 && x[8] == -4.0f32
+    assert cpu_hadamard(mut x,signs,16,true)
+    for v in x { assert v == 1.0f32 }
+}

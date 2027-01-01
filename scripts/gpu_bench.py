@@ -20,10 +20,6 @@ else:
     import bench_control as control
 
 
-# Compatibility: legacy CLI settings must not leak into benchmark subprocesses.
-LEGACY_ENV_PREFIX = "O" + "CAK_"
-
-
 EDIT_SOURCE = '''import csv
 import json
 from collections import defaultdict
@@ -140,7 +136,7 @@ def prompt(workload):
         "and give a table with the totals for each line."])
 
 
-def parse_run(log):
+def parse_run(log, expected="vk"):
     loaded = re.search(r"Loaded .* on (.+?) in (\d+) ms", log)
     timing = re.search(
         r"prompt: (\d+) tok \(cache=(\d+)\) ([\d.]+) tok/s \| decode: (\d+) tok ([\d.]+) tok/s"
@@ -148,8 +144,11 @@ def parse_run(log):
     if not loaded or not timing:
         raise ValueError("CLI did not report a complete run")
     backend, load = loaded.groups()
-    if not re.search(r"vk|vulkan", backend, re.I):
-        raise ValueError(f"Expected Vulkan, got {backend}")
+    if expected == "vk":
+        if not re.search(r"vk|vulkan", backend, re.I) or backend.startswith("llama-"):
+            raise ValueError(f"Expected Vulkan, got {backend}")
+    elif not backend.startswith(expected + " ("):
+        raise ValueError(f"Expected {expected}, got {backend}")
     tokens, cached, pp, output, tg, accepted, drafted = timing.groups()
     result = dict(backend=backend, load_ms=int(load), input_tokens=int(tokens),
                   cached=int(cached), prefill=float(pp), output_tokens=int(output),
@@ -176,7 +175,11 @@ def parse_run(log):
     placement = re.search(
         r"qwen4exp experts: (\d+) layers in VRAM \((\d+) MiB\), (\d+) in host memory "
         r"\((\d+) MiB, (\d+) with a VRAM cache of (\d+) experts\), (\d+) on the CPU", log)
-    if placement:
+    official = re.fullmatch(r"vulkan \(llama\.cpp (b\d+), (.+), (\d+) host expert layers\)", backend, re.I)
+    if official:
+        result.update(official_build=official[1], official_device=official[2], cpu_layers=int(official[3]),
+                      mtp_attached=bool(re.search(r"^raptor: official llama\.cpp MTP head attached \(", log, re.M)))
+    elif placement:
         result.update(zip(("vram_layers", "vram_mib", "host_layers", "host_mib",
                            "cached_layers", "slots", "cpu_layers"), map(int, placement.groups())))
         allocation = re.search(r"qwen4exp layer cache slots: (\[[0-9, ]+\])", log)
@@ -186,6 +189,7 @@ def parse_run(log):
         if budgets:
             result["vram_budget_mib"], result["host_budget_mib"] = map(int, budgets.groups())
         result["mtp_attached"] = "qwen4exp MTP head attached" in log
+    if official or placement:
         result["mtp_warnings"] = [line for line in log.splitlines() if any(
             warning in line for warning in ("MTP head not usable", "verify state not allocated",
                                              "verification allocation failed", "MTP disabled"))]
@@ -332,6 +336,38 @@ def experiment(args, header):
         save("missed" if summary["failures"] else "passed", **summary)
 
 
+def capture_resources(cmd, env):
+    if __package__:
+        from .win_resources import capture
+    else:
+        from win_resources import capture
+    return capture(cmd, env=env, timeout=600)
+
+
+def verify_dflash_limits(log, stats, requested, cutoff, trace=None):
+    found = re.search(r"DFlash2 proposal limit (\d+), minimum likelihood ([^\s]+)", log)
+    if found:
+        limit = int(found[1])
+        applied = float(found[2])
+    else:
+        # No override is logged when the requested limit is already
+        # the full checkpoint block minus the anchor.
+        attached = re.search(r"DFlash-2 drafter attached .*?block=(\d+)", log)
+        if not attached or cutoff is not None or requested != int(attached[1]) - 1:
+            raise ValueError("No active DFlash2 proposal controls")
+        limit, applied = requested, 0.0
+    if requested is not None and requested != limit:
+        raise ValueError("DFlash2 proposal limit differs from request")
+    if not math.isfinite(applied) or abs(applied - (cutoff or 0.0)) > 1e-7:
+        raise ValueError("DFlash2 likelihood differs from request")
+    # The solo trace groups DFlash under "other". DFlash runs in this
+    # harness exclude separate external draft models and native MTP.
+    if trace and any(s["source"] in ("other", "dflash") and s["proposed"] > limit for s in trace["steps"]):
+        raise ValueError("DFlash2 proposal count outside active bounds in trace")
+    if not 0 < stats["proposed"] <= limit * stats["steps"]:
+        raise ValueError("DFlash2 proposal count outside active bounds")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, default=Path("target/release/raptor-cli" +
@@ -349,6 +385,8 @@ def main():
     parser.add_argument("--host-mib", type=int, help="Qwen4 host-visible expert budget shared by both variants")
     parser.add_argument("--drafts", type=int, choices=[1, 2, 3], help="Maximum MTP draft count for both variants")
     parser.add_argument("--idle-timeout", type=int, help="Wait for idle Windows hardware before each run")
+    parser.add_argument("--sample-resources", action="store_true",
+                        help="Sample Windows process CPU, GPU and memory through loading and generation")
     parser.add_argument("--measure", action="store_true", help="Collect post-generation cache and draft counters")
     parser.add_argument("--step-trace", action="store_true", help="Bounded per-position diagnostics for both arms")
     parser.add_argument("--cache-ceiling", type=int, choices=range(12, 129), metavar="12..128",
@@ -367,6 +405,16 @@ def main():
     variant.add_argument("--lookup-block", type=int, choices=[64, 128, 256], help="Long greedy verification rows for B")
     parser.add_argument("--require-mtp", action="store_true", help="Fail if a Qwen4 run loses its MTP verifier")
     parser.add_argument("--blocks", type=int, default=1, help="ABBA repetitions per workload")
+    parser.add_argument("--dflash-max-proposals", type=int, help="Bound the candidate Vulkan DFlash2 proposal count")
+    parser.add_argument("--dflash-min-likely", type=float, help="Stop the candidate DFlash2 selector at this cumulative probability")
+    parser.add_argument("--candidate-dflash", type=Path,
+                        help="Require this DFlash GGUF and verified proposals on B, disable DFlash on A")
+    parser.add_argument("--paired-dflash", action="store_true",
+                        help="Compare two builds with the same Vulkan backend and greedy DFlash draft on both")
+    parser.add_argument("--isolate-dflash", action="store_true",
+                        help="Same binary and GPU backend on A and B. Plain A, verified DFlash2 B.")
+    parser.add_argument("--candidate-runtime", type=Path,
+                        help="Use a prepared official Vulkan runtime for B only, recording DLL hashes")
     parser.add_argument("--candidate-cli", type=Path, help="Release binary for B, compared with --cli for A")
     parser.add_argument("--plain", action="store_true", help="Disable drafting and lookup on both binaries")
     parser.add_argument("--raw", action="store_true", help="Send the same prompt text without a chat template")
@@ -377,6 +425,38 @@ def main():
     parser.add_argument("--require-recovery", action="store_true",
                         help="Require at least 95%% of baseline fresh input and output speed in every AB and BA pair")
     args = parser.parse_args()
+    if args.sample_resources and sys.platform != "win32":
+        parser.error("--sample-resources needs Windows process counters")
+    if args.candidate_runtime:
+        if (not args.candidate_cli or args.trial or args.drive_pack
+                or args.candidate_dflash or args.q8_kv or args.gtt is not None or args.host_mib is not None
+                or args.cache_priorities or args.no_coop or args.no_row_tiles or args.drafts or args.lookup_block):
+            parser.error("--candidate-runtime needs --candidate-cli without incompatible executor settings")
+        args.candidate_runtime = args.candidate_runtime.resolve(strict=True)
+        args.measure = True
+    limited_dflash = args.dflash_max_proposals is not None or args.dflash_min_likely is not None
+    if limited_dflash:
+        if not args.candidate_dflash:
+            parser.error("DFlash2 controls require --candidate-dflash")
+        if args.dflash_max_proposals is not None and args.dflash_max_proposals < 1:
+            parser.error("--dflash-max-proposals must be positive")
+        if args.dflash_min_likely is not None and not 0 < args.dflash_min_likely <= 1:
+            parser.error("--dflash-min-likely must be in (0, 1]")
+    if args.paired_dflash and (args.isolate_dflash or not args.candidate_cli or not args.candidate_dflash):
+        parser.error("--paired-dflash needs --candidate-cli and --candidate-dflash without --isolate-dflash")
+    if args.isolate_dflash:
+        if not args.candidate_dflash:
+            parser.error("--isolate-dflash needs --candidate-dflash")
+        if args.candidate_cli and args.candidate_cli.resolve() != args.cli.resolve():
+            parser.error("--isolate-dflash needs the same executable for both arms")
+        args.candidate_cli = args.cli
+    if args.candidate_dflash:
+        # These trials only change target verification kernels. Keep all
+        # other draft sources and precision changes out of the comparison.
+        verifier = args.trial in ("vk-verify", "vk-verify-q4k")
+        if args.require_mtp or args.plain or args.drive_pack or (args.trial and not verifier) or args.drafts is not None:
+            parser.error("--candidate-dflash conflicts with other draft trials")
+        args.measure = True
     if args.repeat_reason is not None and (not args.history or not args.repeat_reason):
         parser.error("A nonempty --repeat-reason requires --history")
     if args.history and args.history.resolve() == args.out.resolve():
@@ -423,13 +503,13 @@ def main():
         parser.error("The context32k workload requires a context of at least 32,768 tokens")
     if args.require_mtp and args.no_mtp:
         parser.error("--require-mtp conflicts with --no-mtp")
-    if gain is not None and not (args.candidate_cli or args.drive_pack or args.gtt is not None
+    if gain is not None and not (args.candidate_cli or args.candidate_dflash or args.drive_pack or args.gtt is not None
                                  or args.trial or args.cache_priorities or args.no_mtp or args.no_row_tiles or args.no_coop or args.lookup_block):
         parser.error("--min-decode-gain needs a candidate binary or B settings")
     if (args.tokens <= 0 or args.blocks <= 0 or args.ctx <= args.tokens
             or any(n is not None and n < 0 for n in (args.gtt, args.host_mib))):
         parser.error("Invalid context, generation limit, block count or memory budget")
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RAPTOR_", LEGACY_ENV_PREFIX))}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RAPTOR_")}
     common = {}
     if args.step_trace:
         common["RAPTOR_STEP_TRACE"] = "1"
@@ -452,20 +532,51 @@ def main():
         env["RAPTOR_GPU_PROFILE"] = "1"
     env.update(common)
     cli = [str(args.cli.resolve(strict=True)), "--gpu", args.gpu]
-    hardware = subprocess.run(cli + ["hw"], capture_output=True, env=env, check=True, timeout=60)
-    hw = hardware.stdout.decode(errors="replace")
-    print(hw, flush=True)
-    device = selected_gpu(hw)
-    candidate = cli
-    candidate_hash = None
-    if args.candidate_cli:
-        candidate = [str(args.candidate_cli.resolve(strict=True)), *cli[1:]]
-        candidate_hash = hashlib.sha256(args.candidate_cli.read_bytes()).hexdigest()
-        probe = subprocess.run(candidate + ["hw"], capture_output=True, env=env, check=True, timeout=60)
-        if selected_gpu(probe.stdout.decode(errors="replace")) != device:
-            raise ValueError("Benchmark binaries selected different GPUs")
+    # Both hardware probes start the CLI and enumerate devices. Keep them
+    # out of another run's timing and post-request contention sample.
+    with control.reservation(args.idle_timeout or 0):
+        hardware = subprocess.run(cli + ["hw"], capture_output=True, env=env, check=True, timeout=60)
+        hw = hardware.stdout.decode(errors="replace")
+        print(hw, flush=True)
+        device = selected_gpu(hw)
+        candidate = cli
+        candidate_hash = None
+        if args.candidate_cli:
+            candidate = [str(args.candidate_cli.resolve(strict=True)), *cli[1:]]
+            candidate_hash = hashlib.sha256(args.candidate_cli.read_bytes()).hexdigest()
+            probe = subprocess.run(candidate + ["hw"], capture_output=True, env=env, check=True, timeout=60)
+            if selected_gpu(probe.stdout.decode(errors="replace")) != device:
+                raise ValueError("Benchmark binaries selected different GPUs")
     overrides = {}
     metadata = {}
+    if args.sample_resources:
+        metadata["sample_resources"] = "windows-process"
+    for arm, executable in [("control", args.cli), ("candidate", args.candidate_cli)]:
+        if executable:
+            library = executable.resolve().with_name("raptor_blood.dll")
+            if library.is_file():
+                metadata[f"{arm}_blood_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
+    if args.candidate_runtime:
+        libraries = ("ggml-base", "ggml-cpu-haswell", "ggml-vulkan", "ggml", "libomp", "llama", "raptor-stock")
+        metadata["official_sha256"] = {
+            file.name: hashlib.sha256(file.read_bytes()).hexdigest()
+            for file in (args.candidate_runtime / (name + ".dll") for name in libraries)
+        }
+    if args.candidate_dflash:
+        draft = args.candidate_dflash.resolve(strict=True)
+        with draft.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        metadata.update(dflash=dict(file=draft.name, bytes=draft.stat().st_size, sha256=digest),
+                        variant_a={"RAPTOR_DFLASH": "0"})
+        overrides.update(RAPTOR_DFLASH="1", RAPTOR_DFLASH_SAMPLING="greedy")
+        if args.paired_dflash:
+            metadata["paired_dflash"] = True
+            metadata["variant_a"] = overrides.copy()
+        if args.dflash_max_proposals is not None:
+            overrides["RAPTOR_DFLASH_MAX_PROPOSALS"] = str(args.dflash_max_proposals)
+        if args.dflash_min_likely is not None:
+            overrides["RAPTOR_DFLASH_MIN_LIKELY"] = str(args.dflash_min_likely)
+        env.update(metadata["variant_a"])
     if args.trial:
         overrides.update(trials[args.trial])
         metadata["trial"] = args.trial
@@ -513,9 +624,13 @@ def main():
     if args.require_double and not paired:
         parser.error("--require-double needs a candidate binary or B settings")
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    control_backend = "vk"
+    if args.isolate_dflash:
+        metadata["isolate_dflash"] = True
+        metadata["control_plain"] = True
     header = dict(model=model.name, shards=model_files(model), gpu=device, measure=args.measure,
-                  split="regression", require_mtp=args.require_mtp, hardware=hw.split("Strata:")[0],
-                  context=args.ctx, flags={"backend": "vk", "temperature": 0, "thinking": False},
+                  split="regression", require_mtp=args.require_mtp, hardware="\n".join(line for line in hw.splitlines() if "binary_present=" not in line),
+                  context=args.ctx, flags={"backend": control_backend, "temperature": 0, "thinking": False},
                   tokens=args.tokens, common=common, variant_b=overrides, seed=42,
                   cli_sha256=hashlib.sha256(args.cli.read_bytes()).hexdigest(),
                   candidate_sha256=candidate_hash, require_double=args.require_double, **metadata)
@@ -542,16 +657,28 @@ def main():
                 prompt_args = ["--prompt-file", str(prompt_file)]
             for variant in ("ABBA" if paired else "AA") * args.blocks:
                 binary = candidate if variant == "B" else cli
-                cmd = binary + ["run", "--model", str(model), "--backend", "vk", "--raw" if args.raw else "--no-think",
+                backend = control_backend
+                cmd = binary + ["run", "--model", str(model), "--backend", backend, "--raw" if args.raw else "--no-think",
                              "--temp", "0", "--seed", "42", "--max-ctx", str(args.ctx),
                              "--max-tokens", str(args.tokens)] + prompt_args
+                if args.isolate_dflash and variant == "A":
+                    cmd.append("--plain")
+                if args.candidate_dflash and (args.paired_dflash or variant == "B"):
+                    cmd.extend(["--dflash-model", str(draft)])
                 if args.drive_pack and variant == "B":
                     cmd.extend(["--drive-pack", str(args.drive_pack)])
                 sensors = control.idle(args.idle_timeout) if args.idle_timeout is not None else None
+                started_utc = datetime.now(timezone.utc).isoformat()
                 start = time.monotonic()
-                proc = subprocess.run(cmd, capture_output=True, timeout=600,
-                                      env=env | (overrides if variant == "B" else {}))
+                run_env = env | (overrides if variant == "B" else {})
+                if variant == "B" and args.candidate_runtime:
+                    run_env["RAPTOR_STOCK_DIR"] = str(args.candidate_runtime)
+                if args.sample_resources:
+                    proc, resources = capture_resources(cmd, run_env)
+                else:
+                    proc = subprocess.run(cmd, capture_output=True, timeout=600, env=run_env)
                 wall_s = round(time.monotonic() - start, 3)
+                finished_utc = datetime.now(timezone.utc).isoformat()
                 if args.capture_dir:
                     stem = f"{request_id + 1:03d}-{workload}-{variant}"
                     (args.capture_dir / f"{stem}.out").write_bytes(proc.stdout)
@@ -559,7 +686,11 @@ def main():
                 log = proc.stderr.decode(errors="replace")
                 try:
                     proc.check_returncode()
-                    row = parse_run(log)
+                    row = parse_run(log, backend)
+                    if args.sample_resources:
+                        row["resources"] = resources
+                    if args.candidate_runtime and variant == "B" and row.get("official_device", "").casefold() != device.casefold():
+                        raise ValueError("Official runtime missing or selected a different accelerator")
                     if args.trial == "vk-sparse-bt4":
                         enabled = "sparse attention trial uses four keys per wave tile" in log
                         if "qwen4exp" not in row["backend"] or enabled != (variant == "B"):
@@ -576,7 +707,7 @@ def main():
                            overlap="high" if workload in ("copy", "edit", "header") else "fresh",
                            variant=variant, request_id=request_id, order=len(rows), limit=args.tokens,
                            prompt_sha256=prompt_hash,
-                           wall_s=wall_s,
+                           started_utc=started_utc, finished_utc=finished_utc, wall_s=wall_s,
                            stdout_sha256=hashlib.sha256(proc.stdout).hexdigest())
                 if sensors:
                     row["before"] = sensors
@@ -591,6 +722,18 @@ def main():
                     if not measured:
                         raise ValueError("Missing requested runtime measurements")
                     row["runtime"] = json.loads(measured[1])
+                    if args.isolate_dflash and variant == "A" and row["drafted"]:
+                        raise ValueError("Control unexpectedly drafted tokens")
+                    if args.candidate_dflash:
+                        attached = bool(re.search(r"DFlash(?:-2)? drafter attached", log))
+                        proposals = row["runtime"].get("drafting", {}).get("dflash", {}).get("proposed", 0)
+                        expected = args.paired_dflash or variant == "B"
+                        if (attached != expected or (proposals > 0) != expected
+                                or re.search(r"dflash (?:draft|inject) failed", log, re.I)):
+                            raise ValueError("Unexpected DFlash attachment, failure or missing verified proposals")
+                        if limited_dflash and variant == "B":
+                            verify_dflash_limits(log, row["runtime"]["drafting"]["dflash"],
+                                                 args.dflash_max_proposals, args.dflash_min_likely, row["runtime"].get("trace"))
                     if row["runtime"]["dropped"]:
                         raise ValueError("Unexpected prompt trimming")
                     if args.step_trace or (args.trial == "step-trace" and variant == "B"):
@@ -662,6 +805,10 @@ def main():
                            for k in ("load_ms", "prefill", "decode", "wall_s")}
                 print(workload, v, "medians", medians)
                 summary["medians"].append(dict(workload=workload, variant=v, **medians))
+            # The hash covers the user's text. A chat template can also
+            # interpolate the UTC date before the first token is evaluated.
+            if not args.raw and len({r[k][:10] for r in rows for k in ("started_utc", "finished_utc")}) > 1:
+                print(f"{workload}: UTC date changed during comparison. Check date-dependent chat templates.", file=sys.stderr)
             if len({(r["input_tokens"], r["output_tokens"], r["stdout_sha256"]) for r in rows}) != 1:
                 print(f"{workload}: greedy output or token counts differed", file=sys.stderr)
                 failures.append(f"{workload} output or token count mismatch")

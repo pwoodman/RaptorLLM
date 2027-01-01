@@ -1,0 +1,56 @@
+namespace raptor
+
+// Layout state crosses bounded runs of decoded text and structural breaks.
+// Pending whitespace is emitted only when the next text arrives. This
+// prevents indentation between adjacent table cells creating empty cells.
+@repr(C) @derive(Copy)
+pub struct ReadingOrder {
+    pub pending: u8,
+    pub started: bool,
+    pub literal: bool,
+}
+
+// A line break replaces a pending space or tab. Paragraphs outrank lines.
+@export("raptor_markup")
+pub fn markup(mut state: ReadingOrder, input: [u8], mut output: [u8]) -> u64 {
+    if output.len() < input.len() + 2 { return std.u64.MAX }
+    let written = 0u64
+    for byte in input {
+        // Low control bytes are reserved by the lexer. Raw document
+        // controls are filtered before insertions into this stream.
+        if byte == 1 || byte == 2 {
+            state.literal = byte == 1
+            continue
+        }
+        if byte >= 3 && byte <= 5 {
+            state.pending = std.num.max(state.pending, byte)
+            continue
+        }
+        if !state.literal && (byte <= 32) {
+            state.pending = std.num.max(state.pending, 1u8)
+            continue
+        }
+        if state.pending != 0 && state.started {
+            output[written] = if state.pending == 3 { 9u8 } else if state.pending >= 4 { 10u8 } else { 32u8 }
+            written += 1
+            if state.pending == 5 {
+                output[written] = 10
+                written += 1
+            }
+        }
+        state.pending = 0
+        state.started = true
+        output[written] = byte
+        written += 1
+    }
+    written
+}
+
+test "markup holds paragraph breaks and verbatim whitespace across fragments" {
+    let state = ReadingOrder { pending:0, started:false, literal:false }
+    let out = [0u8; 20]
+    assert markup(mut state,[5u8,65,32,32,66,3,32,5],mut out) == 3
+    assert (std.text.from_utf8_slice(out[0..3]) ?? "") == "A B"
+    assert markup(mut state,[1u8,67,32,32,68,2,3,69],mut out) == 8
+    assert (std.text.from_utf8_slice(out[0..8]) ?? "") == "\n\nC  D\tE"
+}

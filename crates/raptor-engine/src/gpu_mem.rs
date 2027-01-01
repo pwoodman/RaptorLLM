@@ -23,11 +23,28 @@ pub(crate) fn selected_placement_estimate(device: &crate::GpuDeviceInfo, telemet
 }
 
 fn selected_placement_estimate_with_host(device: &crate::GpuDeviceInfo, host_available: u64) -> u64 {
-    let free = device.vram_free.unwrap_or_else(|| device.vram_bytes.saturating_sub(768 << 20));
-    if !device.discrete && host_available > 0 {
-        free.min(host_available)
-    } else {
-        free
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_placement_budget(total: u64, free: u64, known: bool, host: u64) -> u64;
+        }
+        crate::blood::checked(unsafe {
+            raptor_placement_budget(
+                device.vram_bytes,
+                device.vram_free.unwrap_or(0),
+                device.vram_free.is_some(),
+                if device.discrete { 0 } else { host_available },
+            )
+        })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let free = device.vram_free.unwrap_or_else(|| device.vram_bytes.saturating_sub(768 << 20));
+        if !device.discrete && host_available > 0 {
+            free.min(host_available)
+        } else {
+            free
+        }
     }
 }
 

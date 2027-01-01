@@ -1,6 +1,8 @@
 # RaptorLLM Engine
 
-RaptorLLM is a native Rust desktop app for finding GGUF models and running them locally. The app opens its own window, with no browser, WebView, JavaScript runtime or local HTTP port required. See [credits](CREDITS.md) and the [MIT license](LICENSE).
+RaptorLLM is a native Rust desktop app for finding GGUF models and running them locally. The app opens its own window, with no browser, WebView, JavaScript runtime or local HTTP port required. The engine still includes implementation by Mechres under the [MIT license](LICENSE).
+
+On Windows x64, the desktop, CLI and API can also run text generation with [official llama.cpp Vulkan libraries](docs/OFFICIAL-RUNTIME.md). The default package uses Raptor kernels and needs no additional downloads.
 
 ## Choose a package
 
@@ -9,11 +11,19 @@ Use the matching architecture when building or downloading a native desktop rele
 | System | Package | Launch |
 | --- | --- | --- |
 | Windows 11 on AMD or Intel | `x86_64-windows-setup.exe` or portable ZIP | Start menu or `RaptorLLM.exe` |
-| Windows 11 on Snapdragon | `aarch64-windows-setup.exe` or portable ZIP | Start menu or `RaptorLLM.exe` |
 | Ubuntu x86-64 | `sudo apt install ./raptorllm_*_amd64.deb` | Applications → RaptorLLM |
 | Arch Linux x86-64 | `sudo pacman -U ./raptorllm-*-x86_64.pkg.tar.gz` | Applications → RaptorLLM |
 
-Use graphics drivers with OpenGL support for the window and Vulkan support for native GPU inference. GPU compatibility and available memory depend on the device. A Windows ARM64 build does not imply Snapdragon NPU acceleration. See [desktop installation, build and testing](docs/DESKTOP.md).
+Use graphics drivers with OpenGL support for the window and Vulkan support for native GPU inference. GPU compatibility and available memory depend on the device. See [desktop installation, build and testing](docs/DESKTOP.md).
+
+## Optional Vulkan settings in 2.1.0
+
+Start a new process with the settings for your model. The default settings remain unchanged. Model files and draft checkpoints are separate downloads.
+
+- **Muse Glimmer 1.5** with a compatible DFlash2 draft and greedy decoding can use `RAPTOR_DFLASH_MAX_PROPOSALS=3`, `RAPTOR_VK_VERIFY=1` and `RAPTOR_DFLASH_SAMPLING=greedy`. Select the draft when loading the model. In the measured runs this improved generation but increased prompt processing time and memory use.
+- **Qwen4 35B A3B** with native MTP and host-backed experts can use `RAPTOR_QWEN4_KEEP_STAGED=1`, `RAPTOR_QWEN4_DOWN_BATCH=1` and `RAPTOR_QWEN4_SPLIT=5`.
+
+See the [Windows Radeon measurements and limitations](docs/DECODE-EXPERIMENTS.md) before applying these settings to other devices.
 
 ## First conversation
 

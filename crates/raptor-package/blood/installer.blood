@@ -1,0 +1,154 @@
+namespace distribution
+
+// The updater accepts exactly three unsigned decimal components, shared
+// with the package writer. No pre-release tags or path components.
+priv fn parse_release(v: [u8], mut numbers: [u64]) -> bool {
+    let at: u64 = 0
+    for i in 0..3 {
+        if at >= v.len() || v[at] < 48 || v[at] > 57 { return false }
+        let mark = at
+        let value = std.bytes.parse_u64(v,10,mut at) ?? 0
+        if at == mark || (value == 0 && (at - mark > 1 || v[mark] != 48)) { return false }
+        numbers[i] = value
+        if i < 2 {
+            if at >= v.len() || v[at] != 46 { return false }
+            at += 1
+        }
+    }
+    at == v.len()
+}
+
+pub fn release(v: [u8]) -> bool {
+    let numbers = [0u64; 3]
+    parse_release(v,mut numbers)
+}
+
+@export("raptor_upgrade")
+pub fn upgrade(current: [u8], next: [u8]) -> u32 {
+    let a = [0u64; 3]
+    let b = [0u64; 3]
+    if !parse_release(current,mut a) || !parse_release(next,mut b) { return 0 }
+    for i in 0..3 {
+        if b[i] > a[i] { return 2 }
+        if b[i] < a[i] { return 1 }
+    }
+    1
+}
+
+@export("raptor_footer")
+pub fn footer(size: u64, mut bytes: [u8]) -> bool {
+    if size == 0 || bytes.len() != 16 { return false }
+    let rest = size
+    let magic = std.bytes.of_str("RAPTOR01")
+    for i in 0..8 {
+        bytes[i] = (rest % 256).to_u8()
+        rest /= 256
+        bytes[i + 8] = magic[i]
+    }
+    true
+}
+
+@export("raptor_payload")
+pub fn payload(exe: [u8]) -> u64 {
+    if exe.len() <= 16 { return 0 }
+    let end = exe.len() - 16
+    let size: u64 = 0
+    let magic = std.bytes.of_str("RAPTOR01")
+    for i in 0..8 {
+        if exe[end + 8 + i] != magic[i] { return 0 }
+        size = size * 256 + exe[end + 7 - i].to_u64()
+    }
+    if size < end { size } else { 0 }
+}
+
+// The host performs a single filesystem operation at a time. Blood owns
+// the order and rolls back every completed backup in reverse order.
+priv extern service Storage {
+    @indirect fn file(fp: u64, state: u64, action: u32, index: u64) -> bool
+}
+
+@export("raptor_install")
+pub fn install(fp: u64, state: u64, files: u64) -> u32 {
+    provide { std.Unsafe } { provide { Storage } { transaction(fp,state,files,false) } }
+}
+
+// Remove only an exact match for a particular release. The caller lends
+// the verified archive and an empty backup directory on the same volume.
+@export("raptor_uninstall")
+pub fn uninstall(fp: u64, state: u64, files: u64) -> u32 {
+    provide { std.Unsafe } { provide { Storage } { transaction(fp,state,files,true) } }
+}
+
+priv fn transaction(fp: u64, state: u64, files: u64, remove: bool) -> u32 needs { Storage } {
+    if fp == 0 || state == 0 || files == 0 { return 0 }
+    let manifest = plan("",1,0)
+    if remove && files != manifest.entries.len() { return 0 }
+    let changed: u64 = 0
+    for i in 0..files {
+        // 4 requires a matching application file. 5 leaves edited or
+        // missing documentation and launchers alone. 6 checks the
+        // backup again before commit. 7 restores only moved files.
+        let action = if remove {
+            match manifest.entries[i].source {
+                "program" | "setup" | "version" | "library" => 4u32,
+                _ => 5u32,
+            }
+        } else { 1u32 }
+        if !Storage.file(fp,state,action,i) { break }
+        changed += 1
+        if !Storage.file(fp,state,if remove { 6u32 } else { 2u32 },i) { break }
+        if changed == files { return 1 }
+    }
+    let result = 2u32
+    while changed > 0 {
+        changed -= 1
+        if !Storage.file(fp,state,if remove { 7u32 } else { 3u32 },changed) { result = 3 }
+    }
+    result
+}
+
+test "uninstall rejects a missing filesystem callback" {
+    assert uninstall(0,1,plan("",1,0).entries.len()) == 0
+}
+
+test "setup rejects truncated payloads and damaged magic" {
+    let bytes = [0u8; 21]
+    assert footer(4,mut bytes[5..])
+    assert payload(bytes) == 4
+    bytes[19] = 0
+    assert payload(bytes) == 0 && payload(bytes[..8]) == 0
+    assert footer(5,mut bytes[5..]) && payload(bytes) == 0
+}
+
+test "only a newer stable release may replace an installation" {
+    let v = std.bytes.of_str("2.9.8")
+    assert upgrade(v,std.bytes.of_str("2.10.0")) == 2
+    assert upgrade(v,v) == 1
+    assert upgrade(v,std.bytes.of_str("1.15.0")) == 1
+    assert upgrade(v,std.bytes.of_str("3.0.0/evil")) == 0
+    assert upgrade(v,std.bytes.of_str("3.0.18446744073709551616")) == 0
+}
+
+// Advance only after the previous shell operation succeeded.
+// 1 confirm, 2 install, 3 app shortcut, 4 updater shortcut, 5 offer launch, 6 open.
+@export("raptor_setup_next")
+pub fn setup_next(previous: u32, flags: u32) -> u32 {
+    let quiet = flags & 1 != 0
+    let accepted = flags & 2 != 0
+    match previous {
+        0 => if quiet { 2u32 } else { 1u32 },
+        1 => if accepted { 2u32 } else { 0u32 },
+        2 => if quiet { 0u32 } else { 3u32 },
+        3 => 4u32,
+        4 => 5u32,
+        5 => if accepted { 6u32 } else { 0u32 },
+        _ => 0u32,
+    }
+}
+
+test "quiet setup never asks or opens a window and cancellation stops setup" {
+    assert setup_next(0,1) == 2 && setup_next(2,1) == 0
+    assert setup_next(0,0) == 1 && setup_next(1,0) == 0
+    for i in 1..6 { assert setup_next(i.to_u32(),2) == i.to_u32()+1 }
+    assert setup_next(5,0) == 0 && setup_next(6,2) == 0
+}

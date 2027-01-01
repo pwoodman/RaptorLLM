@@ -23,6 +23,115 @@ prompt: 47 tok (cache=0) 50.4 tok/s | decode: 96 tok 73.1 tok/s"""
 
 
 class BenchTest(unittest.TestCase):
+    def test_dflash_verification_trial_is_candidate_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "comparison.jsonl"
+            argv = ["bench", "--cli", __file__, "--model", __file__, "--gpu", "RTX",
+                    "--candidate-cli", __file__, "--candidate-dflash", __file__, "--trial", "vk-verify",
+                    "--dflash-max-proposals", "3", "--blocks", "1", "--out", str(out)]
+            arms = []
+
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                draft = "--dflash-model" in cmd
+                arms.append(draft)
+                self.assertEqual(env["RAPTOR_DFLASH"], "1" if draft else "0")
+                self.assertEqual(env.get("RAPTOR_DFLASH_MAX_PROPOSALS"), "3" if draft else None)
+                self.assertEqual(env.get("RAPTOR_VK_VERIFY"), "1" if draft else None)
+                log = LOG + "\n"
+                runtime = dict(dropped=0, drafting={})
+                if draft:
+                    log += "DFlash-2 drafter attached (test, block=16)\nDFlash2 proposal limit 3, minimum likelihood 0\n"
+                    runtime["drafting"]["dflash"] = dict(steps=2, proposed=5)
+                log += "[runtime-measure] " + json.dumps(runtime)
+                return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+            with patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake), patch("sys.stdout"):
+                self.assertEqual(bench.main(), 0)
+            self.assertEqual(arms, [False, True, True, False])
+
+    def test_dflash_rejects_unrelated_trials(self):
+        args = ["bench", "--model", __file__, "--gpu", "GPU", "--out", "unused",
+                "--candidate-dflash", __file__, "--trial", "fixed-1"]
+        with patch.object(sys, "argv", args), patch("sys.stderr"), self.assertRaises(SystemExit) as rejection:
+            bench.main()
+        self.assertEqual(rejection.exception.code, 2)
+
+    def test_dflash_limits_require_a_candidate_and_valid_bounds(self):
+        for flags in (["--dflash-max-proposals", "4"], ["--candidate-dflash", __file__, "--dflash-max-proposals", "0"],
+                      ["--candidate-dflash", __file__, "--dflash-min-likely", "nan"]):
+            args = ["bench", "--model", __file__, "--gpu", "GPU", "--out", "unused", *flags]
+            with patch.object(sys, "argv", args), patch("sys.stderr"), self.assertRaises(SystemExit) as rejection:
+                bench.main()
+            self.assertEqual(rejection.exception.code, 2)
+
+    def test_dflash_checks_applied_limits_and_counts(self):
+        log = "raptor: DFlash2 proposal limit 7, minimum likelihood 0.25"
+        stats = dict(proposed=12, steps=2)
+        bench.verify_dflash_limits(log, stats, 7, 0.25)
+        bench.verify_dflash_limits("DFlash-2 drafter attached (example, block=16, taps=[])", stats, 15, None)
+        trace = dict(steps=[dict(source="other", proposed=n) for n in [3, 9]])
+        with self.assertRaisesRegex(ValueError, "trace"):
+            bench.verify_dflash_limits(log, stats, 7, 0.25, trace)
+        for line, cap, cutoff in [("", 7, 0.25), (log, 3, 0.25), (log, 7, 0.5)]:
+            with self.assertRaises(ValueError):
+                bench.verify_dflash_limits(line, stats, cap, cutoff)
+        with self.assertRaises(ValueError):
+            bench.verify_dflash_limits(log, dict(proposed=15, steps=2), 7, 0.25)
+
+    def test_official_native_placement_is_cpu_work(self):
+        log = "raptor: official llama.cpp MTP head attached (8192 state values)\n" + LOG.split("\n", 1)[1].replace(
+            "Vulkan (qwen4exp)", "vulkan (llama.cpp b13865, AMD Radeon RX 9060 XT, 22 host expert layers)")
+        row = bench.parse_run(log)
+        self.assertTrue(row["mtp_attached"])
+        self.assertEqual(row["cpu_layers"], 22)
+        self.assertNotIn("host_layers", row)
+        self.assertNotIn("native_drafted", row)
+        self.assertEqual(row["official_device"], "AMD Radeon RX 9060 XT")
+        self.assertTrue(bench.parse_run(log + "\nMTP disabled")["mtp_warnings"])
+
+    def test_process_sampling_covers_both_arms_and_keeps_missing_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "paired.jsonl"
+            argv = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__,
+                    "--gpu", "RTX", "--workloads", "audit", "--sample-resources", "--out", str(out)]
+            def capture(cmd, env):
+                return (subprocess.CompletedProcess(cmd, 0, b"reply", LOG.encode()),
+                        {"samples": 2, "missing": {"shared_bytes": "no counter"}})
+            with (patch.object(sys, "argv", argv), patch.object(sys, "platform", "win32"),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, HW.encode(), b"")),
+                  patch.object(bench, "capture_resources", side_effect=capture) as run,
+                  patch("sys.stdout"), patch("sys.stderr")):
+                bench.main()
+            header, *rows = map(json.loads, out.read_text().splitlines())
+            self.assertEqual(header["sample_resources"], "windows-process")
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual("".join(row["variant"] for row in rows), "ABBA")
+            self.assertTrue(all(row["resources"]["missing"]["shared_bytes"] == "no counter" for row in rows))
+
+    def test_official_runtime_cannot_silently_fall_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for lib in ("ggml-base", "ggml-cpu-haswell", "ggml-vulkan", "ggml", "libomp", "llama", "raptor-stock"):
+                (root / (lib + ".dll")).write_bytes(b"fixture")
+            argv = ["bench", "--cli", __file__, "--candidate-cli", __file__, "--model", __file__, "--gpu", "RTX",
+                    "--candidate-runtime", d, "--out", str(root / "output")]
+            arms = []
+            def fake(cmd, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                arms.append(kwargs["env"].get("RAPTOR_STOCK_DIR"))
+                log = LOG + '\n[runtime-measure] {"dropped":0}'
+                return subprocess.CompletedProcess(cmd, 0, b"reply", log.encode())
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake),
+                  patch("sys.stdout"), patch("sys.stderr"), self.assertRaisesRegex(ValueError, "Official runtime")):
+                bench.main()
+            self.assertEqual(arms, [None, str(root.resolve())])
+            header = json.loads((root / "output").read_text().splitlines()[0])
+            self.assertEqual(len(header["official_sha256"]), 7)
+            self.assertNotIn(d, str(header))
+
     def setUp(self):
         # Synthetic commands must never contend with a real hardware run.
         folder = tempfile.TemporaryDirectory()
@@ -57,6 +166,11 @@ class BenchTest(unittest.TestCase):
                 argv[-1] = str(Path(d) / "new.jsonl")
                 self.assertEqual(bench.main(), 1)
             log = history.read_text(encoding="utf-8")
+            rows = list(map(json.loads, (Path(d) / "first.jsonl").read_text(encoding="utf-8").splitlines()))[1:]
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                for key in ("started_utc", "finished_utc"):
+                    self.assertEqual(bench.datetime.fromisoformat(row[key]).tzinfo, bench.timezone.utc)
             self.assertNotIn("thread-safe queue", log)
             self.assertNotIn(json.dumps(d)[1:-1], log)
             events = list(map(json.loads, log.splitlines()))
@@ -67,6 +181,29 @@ class BenchTest(unittest.TestCase):
             self.assertEqual(events[1]["medians"][1]["decode"], 73.1)
             self.assertEqual(len(events[1]["failures"]), 4)
             self.assertIn("code pair 2 decode below 2x", events[1]["failures"])
+
+    def test_gpu_reservation_covers_both_hardware_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            first.write_bytes(b"control")
+            second.write_bytes(b"candidate")
+            argv = ["bench", "--cli", str(first), "--candidate-cli", str(second),
+                    "--model", __file__, "--gpu", "RTX 5070", "--workloads", "code",
+                    "--out", str(Path(tmp) / "probe.jsonl")]
+            probes = []
+
+            def run(cmd, **kwargs):
+                if cmd[-1] == "hw":
+                    probes.append(Path(cmd[0]))
+                    with self.assertRaises(OSError), bench.control.reservation():
+                        self.fail("hardware probe ran outside GPU reservation")
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                return subprocess.CompletedProcess(cmd, 0, b"answer", LOG.encode())
+
+            with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", run),
+                  patch.object(tempfile, "gettempdir", return_value=tmp), patch("sys.stdout")):
+                self.assertEqual(bench.main(), 0)
+            self.assertEqual(probes, [first.resolve(), second.resolve()])
 
     def test_lock_excludes_other_runners_and_releases(self):
         with bench.control.reservation():
@@ -270,6 +407,106 @@ class BenchTest(unittest.TestCase):
         self.assertEqual(bench.WORKLOADS["prose"], "prose")
         with self.assertRaises(ValueError):
             bench.prompt("misspelled")
+
+    def test_isolate_dflash_keeps_backend_and_binary_fixed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cli = root / "cli.exe"
+            cli.write_bytes(b"fixture")
+            seen = []
+
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                self.assertEqual(Path(cmd[0]), cli.resolve())
+                self.assertEqual(cmd[cmd.index("--backend") + 1], "vk")
+                on = "--dflash-model" in cmd
+                self.assertNotEqual("--plain" in cmd, on)
+                seen.append(on)
+                stats = {"dropped": 0, "drafting": {"dflash": {"proposed": 5 if on else 0}}}
+                log = LOG
+                if on:
+                    log = "DFlash-2 drafter attached\n" + log + " | drafts: 4/5"
+                return subprocess.CompletedProcess(cmd, 0, b"same", (log + "\n[runtime-measure] " + json.dumps(stats)).encode())
+
+            out = root / "check.jsonl"
+            argv = ["bench", "--cli", str(cli), "--model", __file__, "--candidate-dflash", __file__,
+                    "--isolate-dflash", "--gpu", "RTX", "--out", str(out)]
+            with patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake), patch("sys.stdout"):
+                self.assertEqual(bench.main(), 0)
+            self.assertEqual(seen, [False, True, True, False])
+            self.assertEqual(json.loads(out.read_text().splitlines()[0])["flags"]["backend"], "vk")
+
+    def test_paired_vulkan_builds_require_proposals(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            binaries = []
+            for name in ("base", "new"):
+                (root / name).mkdir()
+                cli = root / name / "cli.exe"
+                cli.write_bytes(name.encode())
+                cli.with_name("raptor_blood.dll").write_bytes(name.encode())
+                binaries.append(cli)
+            seen = []
+
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                self.assertIn("--dflash-model", cmd)
+                self.assertEqual(cmd[cmd.index("--backend") + 1], "vk")
+                self.assertEqual(env["RAPTOR_DFLASH"], "1")
+                self.assertEqual(env["RAPTOR_DFLASH_SAMPLING"], "greedy")
+                seen.append(Path(cmd[0]))
+                stats = {"dropped": 0, "drafting": {"dflash": {"proposed": proposals}}}
+                log = "DFlash-2 drafter attached\n" + LOG
+                log += " | drafts: 4/5\n[runtime-measure] " + json.dumps(stats)
+                return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+            out = root / "check.jsonl"
+            argv = ["bench", "--cli", str(binaries[0]), "--candidate-cli", str(binaries[1]), "--model", __file__,
+                    "--candidate-dflash", __file__, "--paired-dflash",
+                    "--gpu", "RTX", "--out", str(out)]
+            with patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake), patch("sys.stdout"):
+                proposals = 5
+                self.assertEqual(bench.main(), 0)
+                self.assertEqual(seen, binaries + binaries[::-1])
+                meta = json.loads(out.read_text().splitlines()[0])
+                self.assertNotEqual(meta["control_blood_sha256"], meta["candidate_blood_sha256"])
+                argv[-1] = str(root / "failed.jsonl")
+                proposals = 0
+                with self.assertRaisesRegex(ValueError, "missing verified proposals"):
+                    bench.main()
+
+    def test_dflash_b_only_requires_verified_proposals(self):
+        with tempfile.TemporaryDirectory() as d:
+            draft = Path(d) / "dflash-fixture.gguf"
+            draft.write_bytes(b"fixture")
+            seen = []
+            def fake(cmd, env, **kwargs):
+                if cmd[-1] == "hw":
+                    return subprocess.CompletedProcess(cmd, 0, HW.encode(), b"")
+                on = "--dflash-model" in cmd
+                self.assertEqual(env["RAPTOR_DFLASH"], "1" if on else "0")
+                self.assertEqual(env["RAPTOR_MEASURE"], "1")
+                seen.append(on)
+                runtime = {"dropped": 0, "drafting": {"dflash": {"proposed": count if on else 0}}}
+                log = ("DFlash-2 drafter attached\n" if on else "") + LOG + "\n[runtime-measure] " + json.dumps(runtime)
+                return subprocess.CompletedProcess(cmd, 0, b"same", log.encode())
+
+            for count in (3, 0):
+                out = Path(d) / f"{count}.jsonl"
+                argv = ["bench", "--cli", __file__, "--candidate-dflash", str(draft), "--model", __file__,
+                        "--out", str(out), "--gpu", "RTX", "--workloads", "code"]
+                with (patch.object(sys, "argv", argv), patch.object(subprocess, "run", fake), patch("sys.stdout")):
+                    if count:
+                        self.assertEqual(bench.main(), 0)
+                        self.assertEqual(seen, [False, True, True, False])
+                        header = json.loads(out.read_text().splitlines()[0])
+                        self.assertEqual(header["dflash"]["file"], draft.name)
+                        self.assertNotIn(d, str(header))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "missing verified proposals"):
+                            bench.main()
 
     def test_plain_compares_both_orders_and_rejects_drafts(self):
         with tempfile.TemporaryDirectory() as d:
@@ -488,12 +725,11 @@ class BenchTest(unittest.TestCase):
 
     def test_comparison_flags_greedy_difference(self):
         invocations = []
-        self.assertEqual(bench.LEGACY_ENV_PREFIX.encode("ascii"), bytes([79, 67, 65, 75, 95]))
 
         def fake_run(cmd, env, **kwargs):
             invocations.append(cmd[-1])
-            self.assertFalse(any(k.upper().startswith(bench.LEGACY_ENV_PREFIX) for k in env))
             self.assertNotIn("RAPTOR_GPU", env)
+            self.assertFalse(any(k.upper() in ("RAPTOR_MTP_FROM", "RAPTOR_DRAFT_MODEL") for k in env))
             self.assertFalse(any(k.upper() == "RAPTOR_TEST_INHERITED" for k in env))
             self.assertEqual(env["RAPTOR_QWEN4_GTT_EXPERTS_MB"], "10240")
             self.assertEqual(env["RAPTOR_MTP_DRAFTS"], "3")
@@ -510,8 +746,8 @@ class BenchTest(unittest.TestCase):
                     "--gpu", "RTX 5070", "--no-mtp", "--host-mib", "10240", "--drafts", "3"]
             with (patch.object(sys, "argv", argv),
                   patch.dict(bench.os.environ, {"RAPTOR_GPU": "0", "rApToR_TEST_INHERITED": "1",
-                                                bench.LEGACY_ENV_PREFIX + "MTP_FROM": "/unapproved",
-                                                bench.LEGACY_ENV_PREFIX.lower() + "DRAFT_MODEL": "/unapproved-mixed"}),
+                                                "RAPTOR_MTP_FROM": "/unapproved",
+                                                "raptor_DRAFT_MODEL": "/unapproved-mixed"}),
                   patch.object(subprocess, "run", fake_run), patch("sys.stdout"), patch("sys.stderr")):
                 self.assertEqual(bench.main(), 1)
             self.assertEqual(len(invocations), 5)

@@ -86,6 +86,9 @@ pub(super) fn apply_target_masks(rows: &mut [Vec<f32>], masks: &[Vec<u64>]) -> b
         return false;
     }
     for (row, mask) in rows.iter_mut().zip(masks) {
+        #[cfg(feature = "blood")]
+        crate::blood::mask(row, mask);
+        #[cfg(not(feature = "blood"))]
         for (id, logit) in row.iter_mut().enumerate() {
             if mask[id / 64] & (1u64 << (id % 64)) == 0 {
                 *logit = f32::NEG_INFINITY;

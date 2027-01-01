@@ -85,7 +85,7 @@ pub(crate) async fn anthropic_messages(
     if st.engine_kind(&entry) != "native-vulkan" {
         return (
             StatusCode::NOT_IMPLEMENTED,
-            Json(json!({ "type": "error", "error": { "type": "api_error", "message": "this endpoint needs the native engine; the model is served by a llama-server bridge" } })),
+            Json(json!({ "type": "error", "error": { "type": "api_error", "message": "This model is unsupported by the native engine" } })),
         )
             .into_response();
     }

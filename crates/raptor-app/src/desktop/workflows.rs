@@ -374,7 +374,10 @@ impl Workflows {
                     }
                 });
                 if ui.button("Export this run…").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().set_file_name("raptor-run.json").save_file() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(&super::interface::layout().dialogs[1])
+                        .save_file()
+                    {
                         match serde_json::to_vec_pretty(run).map_err(|e| e.to_string()).and_then(|data| {
                             use std::io::Write;
                             let mut file = std::fs::OpenOptions::new()

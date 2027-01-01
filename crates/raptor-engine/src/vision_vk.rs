@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn gpu_encoder_matches_cpu_encoder() {
         let _g = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         // 2B/4B have 64-wide vision heads, 8B has 72-wide heads and a 4304-wide FFN.
         for rel in [
             "models/qwen3-vl-2b/mmproj-Qwen3VL-2B-Instruct-F16.gguf",

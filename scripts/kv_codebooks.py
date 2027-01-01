@@ -1,7 +1,14 @@
-"""Rebuild the checked-in TurboQuant and FibQuant centroids. Requires NumPy only for regeneration."""
-from pathlib import Path
+"""Rebuild the checked-in TurboQuant and FibQuant centroids. Uses NumPy for seeded random draws and float32 formatting."""
+import argparse
 import math
+from pathlib import Path
+
 import numpy as np
+
+if __package__:
+    from .kv_blood import calculate
+else:
+    from kv_blood import calculate
 
 
 def lloyd_normal():
@@ -47,10 +54,41 @@ def fibquant():
     return result
 
 
+def blood_tables(executable):
+    # Preserve the reference PCG64 stream, including the order of the draws.
+    rng = np.random.default_rng(20261226)
+    draws = dict(samples=rng.standard_normal((1920, 32)).tolist(),
+                 rotations=rng.uniform(0, 2*np.pi, 4).tolist())
+    data = calculate(executable, draws)
+    return data["fib"], data["tq4"]
+
+
+def literals(table, count):
+    values = np.asarray(table, dtype=np.float32).reshape(count)
+    if not np.isfinite(values).all():
+        raise ValueError("non-finite KV centroid")
+    rows = values.reshape(-1, 8)
+    text = ",\n".join(", ".join(str(v) for v in row) for row in rows)
+    return (text + "\n").encode("ascii")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--blood", type=Path, help="Compiled Blood codebook generator")
+    parser.add_argument("--check", action="store_true", help="Compare both tables without writing shader files")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1] / "crates/raptor-vk/shaders"
+    fib, tq4 = blood_tables(args.blood) if args.blood else (fibquant(), lloyd_normal())
+    # Format and validate both tables before opening either output for writing.
+    outputs = {root / "fib.inc": literals(fib, 128), root / "tq4.inc": literals(tq4, 8)}
+    if args.check:
+        changed = [p.name for p, content in outputs.items() if p.read_bytes() != content]
+        if changed:
+            parser.error("KV codebooks differ: " + ", ".join(changed))
+    else:
+        for path, content in outputs.items():
+            path.write_bytes(content)
+
+
 if __name__ == "__main__":
-    root = Path(__file__).resolve().parents[1] / "crates/raptor-vk"
-    for name, table in (("FIB", fibquant()), ("TQ4", lloyd_normal())):
-        # Comma-separated literals shared by GLSL and Rust via build.rs.
-        rows = np.asarray(table, dtype=np.float32).reshape(-1, 8)
-        text = ",\n".join(", ".join(str(v) for v in row) for row in rows)
-        (root / "shaders" / (name.lower() + ".inc")).write_text(text + "\n", encoding="ascii", newline="\n")
+    main()

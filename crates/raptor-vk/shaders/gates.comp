@@ -1,0 +1,110 @@
+#version 460
+layout(local_size_x=256) in;
+
+float bounded(float x) {
+    return tanh(clamp(x, -20., 20.));
+}
+float logisticDenominator(float x) {
+    return 1. + exp(-x);
+}
+
+#if defined(OP_MUL_SIGMOID) || defined(OP_MUL_HEAD_SIGMOID)
+layout(binding=0) buffer Activations { float values[]; };
+layout(binding=1) readonly buffer Logits { float logits[]; };
+layout(push_constant) uniform Shape {
+    uint groups;
+#ifdef OP_MUL_HEAD_SIGMOID
+    uint width;
+#endif
+};
+#ifndef OP_MUL_HEAD_SIGMOID
+const uint width = 1;
+#endif
+void main() {
+    uint channel = gl_GlobalInvocationID.x;
+    if (channel >= groups * width) return;
+    uint group = gl_WorkGroupID.y * groups;
+    float gain = 1. / logisticDenominator(logits[group + channel / width]);
+    values[group * width + channel] *= gain;
+}
+#elif defined(OP_RELU2_CLAMP)
+layout(binding=0) readonly buffer Activation { float incoming[]; };
+layout(binding=1) writeonly buffer Squared { float result[]; };
+layout(push_constant) uniform Relu { uint source, target, count; float clip; };
+void main() {
+    uint at = gl_GlobalInvocationID.x;
+    if (at >= count) return;
+    float a = incoming[source + at];
+    float positive = max(0., clip > 0. ? clip * bounded(a / clip) : a);
+    result[target + at] = positive * positive;
+}
+#else
+layout(binding=0) readonly buffer GateInput { float left[]; };
+#if defined(OP_SWIGLU_SPLIT) || defined(OP_GEGLU_SPLIT)
+#define PACKED_INPUT
+layout(binding=1) writeonly buffer Product { float result[]; };
+layout(push_constant) uniform RowShape { uint height, width; };
+#else
+layout(binding=1) readonly buffer LinearInput { float right[]; };
+layout(binding=2) writeonly buffer Product { float result[]; };
+#ifdef OP_GLU_LIMITED
+layout(push_constant) uniform Limits { uint count; float gateCap, linearCap; };
+const uint gateStart = 0, linearStart = 0, target = 0;
+#else
+layout(push_constant) uniform Segments {
+    uint gateStart, linearStart, target, count;
+#ifdef OP_SWIGLU_OAI
+    float slope, cap;
+#endif
+};
+#endif
+#endif
+
+float product(float a, float b) {
+#if defined(OP_GEGLU) || defined(OP_GEGLU_SPLIT)
+    float cubeTerm = 0.044715 * a * a * a;
+    float cdf = 1. + bounded(0.7978845608028654 * (a + cubeTerm));
+    return (.5 * a * cdf) * b;
+#elif defined(OP_GEGLU_ERF)
+    // Abramowitz and Stegun 7.1.26, Horner evaluation.
+    float z = abs(a) * 0.70710678;
+    float r = 1. / (1. + 0.3275911 * z);
+    float poly = 1.0614054;
+    poly = poly * r - 1.4531521;
+    poly = poly * r + 1.4214138;
+    poly = poly * r - 0.28449672;
+    poly = poly * r + 0.2548296;
+    float tail = (poly * r) * exp(-z * z);
+    return (.5 * a * (1. + sign(a) * (1. - tail))) * b;
+#elif defined(OP_SWIGLU_OAI)
+    float x = min(a, cap);
+    return (x / logisticDenominator(slope * x)) * (1. + clamp(b, -cap, cap));
+#elif defined(OP_GLU_LIMITED)
+    if (linearCap > 0.) {
+        float ab = bounded(a / gateCap) * bounded(b / linearCap);
+        return (gateCap * linearCap * ab) / logisticDenominator(a);
+    }
+    float x = min(gateCap, a);
+    return (x / logisticDenominator(x)) * clamp(b, -gateCap, gateCap);
+#elif defined(OP_SWIGLU) || defined(OP_SWIGLU_SPLIT)
+    return (a / logisticDenominator(a)) * b;
+#else
+#error Unknown gate
+#endif
+}
+
+void main() {
+    uint at = gl_GlobalInvocationID.x;
+#ifdef PACKED_INPUT
+    if (at >= height * width) return;
+    uint pair = at + width * (at / width);
+    result[at] = product(left[pair], left[pair + width]);
+#else
+#ifdef OP_GLU_LIMITED
+    at += gl_WorkGroupID.y * (65535u * gl_WorkGroupSize.x);
+#endif
+    if (at >= count) return;
+    result[target + at] = product(left[gateStart + at], right[linearStart + at]);
+#endif
+}
+#endif

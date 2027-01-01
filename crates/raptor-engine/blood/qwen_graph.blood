@@ -1,0 +1,188 @@
+namespace raptor
+
+// Batch the layer decisions for a whole chunk. No device pointers are needed.
+// Layer facts change when the planner lends expert buffers to prefill.
+@repr(C) @derive(Copy)
+pub struct QwenLayer {
+    pub slots: u64,
+    pub linear: bool,
+    pub gpu: bool,
+    pub host: bool,
+    pub tiled: bool,
+    pub stage: bool,
+}
+
+@repr(C) @derive(Copy)
+pub struct QwenChunk {
+    pub rows: u64,
+    pub used: u64,
+    pub ids: u64,
+    pub wide_ids: u64,
+    pub split: u64,
+    pub every: u64,
+    pub multi: bool,
+    pub verify: bool,
+    pub replay: bool,
+    pub logits: bool,
+    pub collect: bool,
+    pub overlap: bool,
+    pub async_copy: bool,
+    pub seed: bool,
+}
+
+@repr(C) @derive(Copy)
+pub struct QwenPass {
+    pub state: u64,
+    pub mixer: u32,
+    pub split: bool,
+    pub ffn: bool,
+    pub grouped: bool,
+    pub stage: bool,
+    pub cached: bool,
+    pub fused: bool,
+    pub overlap: bool,
+    pub seed: bool,
+}
+
+priv const LINEAR_SINGLE: u32 = 0
+priv const LINEAR_ROWS: u32 = 1
+priv const LINEAR_SNAPSHOT: u32 = 2
+priv const LINEAR_REPLAY: u32 = 3
+priv const FULL_SINGLE: u32 = 4
+priv const FULL_ROWS: u32 = 5
+
+// Return a dense, ordered copy queue. The recorder reserves timeline points
+// for exactly these layers, including when the final FFN is dead.
+@export("raptor_qwen_graph")
+pub fn qwen_graph(c: QwenChunk, layers: [QwenLayer], mut passes: [QwenPass], mut copies: [u64]) -> u64 {
+    if c.rows == 0 || c.every == 0 || (c.multi && c.verify) || (c.replay && !c.verify)
+        || passes.len() != layers.len() || copies.len() < layers.len() { return std.u64.MAX }
+    let short = c.rows <= 4
+    let limit = if c.multi || c.verify { c.wide_ids } else { c.ids }
+    let linear: u64 = 0
+    let full: u64 = 0
+    let count: u64 = 0
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        let split = if short { i > 0 && i == c.split } else { i > 0 && i % c.every == 0 }
+        let state = if layer.linear { linear } else { full }
+        let mixer = if layer.linear {
+            linear += 1
+            if c.multi { LINEAR_ROWS } else if c.replay { LINEAR_REPLAY }
+            else if c.verify { LINEAR_SNAPSHOT } else { LINEAR_SINGLE }
+        } else {
+            full += 1
+            if c.multi { FULL_ROWS } else { FULL_SINGLE }
+        }
+        let ffn = i + 1 < layers.len() || c.logits || c.collect
+        let routed = ffn && layer.gpu
+        let minimum = if layer.host { 32u64 } else { 8u64 }
+        let grouped = routed && !c.multi && layer.tiled && c.rows >= minimum
+        let stage = grouped && layer.host && layer.stage
+        if stage && c.async_copy {
+            copies[count] = i
+            count += 1
+        }
+        // The shared expert can overlap a short lookup only if all routed
+        // IDs fit in one pass and the recorder can retain every Q8 row.
+        let cached = routed && !grouped && layer.slots > 0 && c.used <= std.num.min(limit,layer.slots) / c.rows
+        let fused = routed && (c.rows == 1 || (short && c.overlap && c.used > 0 && c.used <= std.num.min(c.ids,layer.slots) / c.rows))
+        passes[i] = QwenPass {
+            state, mixer, split, ffn, grouped, stage, cached, fused,
+            overlap: cached && fused && c.overlap,
+            seed: stage && c.seed && c.logits && layer.slots > 0,
+        }
+    }
+    count
+}
+
+// Zero declines the verify, one saves the recurrent state at every row,
+// two checkpoints once and replays the accepted prefix on rejection.
+@export("raptor_qwen_verify")
+pub fn qwen_verify(rows: u64, capacity: u64, block: u64, logits: bool) -> u32 {
+    if capacity == 0 || rows < 2 { return 0 }
+    if rows - 1 <= capacity { return 1 }
+    if !logits && rows <= block { 2 } else { 0 }
+}
+
+test "Qwen verification includes the anchor and only replays greedy blocks" {
+    assert qwen_verify(1,3,16,false) == 0
+    assert qwen_verify(2,0,16,false) == 0
+    assert qwen_verify(4,3,16,true) == 1
+    assert qwen_verify(5,3,16,true) == 0
+    assert qwen_verify(16,3,16,false) == 2
+    assert qwen_verify(17,3,16,false) == 0
+}
+
+// Full attention shares a single position range across a consecutive chunk.
+// Only completed pools are materialized. Keep indexing keys even when a
+// dense override suppresses sparse score selection.
+@repr(C) @derive(Copy)
+pub struct QwenAttention {
+    pub pool_first: u64,
+    pub pool_count: u64,
+    pub top_pool: u64,
+    pub stride: u64,
+    pub sparse: bool,
+    pub prefill: bool,
+}
+
+@export("raptor_qwen_attention")
+pub fn qwen_attention(pos: u64, rows: u64, cap: u64, pool: u64, top: u64, dense: bool, mut plan: QwenAttention) {
+    let width = std.num.max(pool,1)
+    let first = pos / width
+    let end = pos.saturating_add(rows) / width
+    let limit = top / width
+    plan = QwenAttention {
+        pool_first: first, pool_count: end - first,
+        top_pool: limit, stride: (cap / width).saturating_add(8),
+        sparse: pool > 0 && !dense && end > limit,
+        prefill: rows >= 16,
+    }
+}
+
+// The PLE window consists of preserved snapshot rows followed by the
+// accepted suffix of this chunk. Wide verification owns only one snapshot.
+@repr(C) @derive(Copy)
+pub struct QwenRollback {
+    pub slot: u64,
+    pub drop: u64,
+    pub replay: u64,
+    pub old_start: u64,
+    pub old_rows: u64,
+    pub new_start: u64,
+    pub new_rows: u64,
+}
+
+@export("raptor_qwen_rollback")
+pub fn qwen_rollback(rows: u64, index: u64, history: u64, wide: bool, mut plan: QwenRollback) -> bool {
+    if index >= rows.saturating_sub(1) { return false }
+    let kept = index + 1
+    let recent = std.num.min(kept,history)
+    plan = QwenRollback {
+        slot: if wide { 0 } else { index },
+        drop: if wide { rows } else { rows - kept },
+        replay: if wide { kept } else { 0 },
+        old_start: kept,
+        old_rows: history - recent,
+        new_start: kept - recent,
+        new_rows: recent,
+    }
+    true
+}
+
+test "Qwen first sparse pool and partial history restoration" {
+    let a = QwenAttention { pool_first: 0, pool_count: 0, top_pool: 0, stride: 0, sparse: false, prefill: false }
+    qwen_attention(2047,4,4096,4,2048,false,mut a)
+    assert a.pool_count == 1 && !a.sparse
+    qwen_attention(2048,4,4096,4,2048,false,mut a)
+    assert a.pool_first == 512 && a.pool_count == 1 && a.sparse
+    qwen_attention(2048,16,4096,4,2048,true,mut a)
+    assert a.prefill && !a.sparse && a.pool_count == 4
+    let r = QwenRollback { slot: 0, drop: 0, replay: 0, old_start: 0, old_rows: 0, new_start: 0, new_rows: 0 }
+    assert qwen_rollback(4,1,3,false,mut r)
+    assert r.slot == 1 && r.drop == 2 && r.old_rows == 1 && r.new_rows == 2
+    assert qwen_rollback(16,6,3,true,mut r)
+    assert r.slot == 0 && r.drop == 16 && r.replay == 7
+    assert !qwen_rollback(4,3,3,false,mut r)
+}

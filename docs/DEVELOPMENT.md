@@ -14,9 +14,7 @@ Before a release, follow the [release checklist](RELEASE.md) to review every dev
 - *Optional* — HIP backend: the ROCm runtime and HIPRTC (`libamdhip64.so`, `libhiprtc.so` in the
   library path or `/opt/rocm/lib`; on Arch `hip-runtime-amd`). Nothing from ROCm is needed to
   build; it is loaded at run time. Tested on `gfx1031` (RX 6700 XT).
-- *Optional* — parity oracle and llama.cpp bridge: a llama.cpp build in `$LLAMA_CPP_DIR`
-  (default `~/llama.cpp`, needs `include/llama.h` and `build/bin/libllama.so`). Without it,
-  `raptor parity-test` reports the oracle as unavailable and nothing else changes.
+- Use `raptor-cli parity-test` to compare the native CPU and Vulkan executors.
 
 ```bash
 cargo build --locked --release -p raptor-app -p raptor-package
@@ -175,10 +173,12 @@ Add a line to PERFORMANCE.md for every experiment, including the ones that did n
 
 ## Comparing tokenization with llama.cpp
 
+Use only an isolated approved GGUF after checking its filename and byte count against the [project guide](../AGENTS.md). Set `MODEL` to that absolute path. For a split model, select the first shard and verify both pieces together. Optional synthetic test suites use `RAPTOR_TEST_FIXTURES` only when set to a dedicated absolute directory. Leave it unset for routine unit tests.
+
 ```bash
-RAPTOR_TOK_MODEL=~/models/Qwen3.5-4B-Q4_K_M.gguf RAPTOR_TOK_TEXT="नमस्ते दुनिया" \
+RAPTOR_TOK_MODEL="$MODEL" RAPTOR_TOK_TEXT="नमस्ते दुनिया" \
   cargo test --release -p raptor-tok print_ids -- --ignored --nocapture
-~/llama.cpp/build/bin/llama-tokenize -m ~/models/Qwen3.5-4B-Q4_K_M.gguf -p "नमस्ते दुनिया" --ids --no-bos --log-disable
+~/llama.cpp/build/bin/llama-tokenize -m "$MODEL" -p "नमस्ते दुनिया" --ids --no-bos --log-disable
 ```
 
 - **`RAPTOR_HIP_PROFILE=1`**: per-kernel wall time on the HIP backend (synchronizes after every launch, so it slows the run; the top kernels are printed at exit). The Vulkan equivalent is `RAPTOR_GPU_PROFILE=1`.

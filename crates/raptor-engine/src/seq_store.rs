@@ -149,7 +149,17 @@ impl SeqStore {
     }
 
     fn cap_for(&self, need: usize) -> usize {
-        need.next_power_of_two().max(SLOT_CAP0).min(self.shape.max_ctx)
+        #[cfg(feature = "blood")]
+        {
+            unsafe extern "C" {
+                fn raptor_slot_capacity(need: usize, initial: usize, limit: usize) -> usize;
+            }
+            crate::blood::checked(unsafe { raptor_slot_capacity(need, SLOT_CAP0, self.shape.max_ctx) })
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            need.next_power_of_two().max(SLOT_CAP0).min(self.shape.max_ctx)
+        }
     }
 
     /// Room for `need` tokens in the working caches.

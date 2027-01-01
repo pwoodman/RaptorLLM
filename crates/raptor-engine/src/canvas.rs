@@ -9,6 +9,7 @@
 use raptor_gguf::{GgufFile, TensorInfo};
 
 use crate::exec::EngineError;
+#[cfg(not(feature = "blood"))]
 use crate::sampler::splitmix64;
 
 /// Tokens below this probability are left out of the expected embedding that self-conditioning reads, so at most
@@ -117,125 +118,210 @@ pub struct CanvasGuess {
     pub entropy: Vec<f32>,
 }
 
-/// The tokens of a canvas from its first random ones to the text.
-pub(crate) struct Denoiser<'a> {
-    c: &'a CanvasConfig,
-    n_vocab: u32,
-    rng: &'a mut u64,
-    tokens: Vec<u32>,
-    best: Vec<u32>,
-    held: usize,
-    pub steps: usize,
-    seed: u32,
+/// Per-request diffusion state. Native and portable builds consume exactly
+/// one random word per position and one key per call, including initialization.
+#[repr(C)]
+struct Schedule {
+    rng: u64,
+    vocabulary: u32,
+    key: u32,
+    done: usize,
+    stable: usize,
+    steps: usize,
+    required: usize,
+    budget: f32,
+    confidence: f32,
 }
 
-fn next_u32(state: &mut u64) -> u32 {
-    (splitmix64(state) >> 32) as u32
+impl Schedule {
+    fn advance(&mut self, tokens: &mut [u32], sampled: &[u32], entropy: &[f32], identical: bool) -> bool {
+        assert_eq!(entropy.len(), sampled.len());
+        assert!(entropy.is_empty() || tokens.len() == entropy.len());
+        #[cfg(feature = "blood")]
+        {
+            unsafe extern "C" {
+                fn raptor_diffuse(
+                    state: &mut Schedule,
+                    tokens: *mut u32,
+                    n: usize,
+                    sampled: *const u32,
+                    k: usize,
+                    entropy: *const f32,
+                    h: usize,
+                    same: bool,
+                ) -> u32;
+            }
+            // SAFETY: All borrows end at return. Schedule matches the 64-bit Diffusion ABI.
+            match raptor_blood::checked(unsafe {
+                raptor_diffuse(
+                    self,
+                    tokens.as_mut_ptr(),
+                    tokens.len(),
+                    sampled.as_ptr(),
+                    sampled.len(),
+                    entropy.as_ptr(),
+                    entropy.len(),
+                    identical,
+                )
+            }) {
+                1 => false,
+                2 => true,
+                _ => panic!("invalid diffusion dimensions"),
+            }
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            let mut word = || splitmix64(&mut self.rng) >> 32;
+            for t in tokens.iter_mut() {
+                *t = ((word() * u64::from(self.vocabulary)) >> 32) as u32;
+            }
+            self.key = word() as u32;
+            if entropy.is_empty() {
+                return false;
+            }
+            let mut ranks: Vec<_> = entropy.iter().copied().enumerate().collect();
+            ranks.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let mut spent = 0.;
+            for (i, uncertainty) in ranks {
+                if spent > f64::from(self.budget) {
+                    break;
+                }
+                tokens[i] = sampled[i];
+                spent += f64::from(uncertainty);
+            }
+            self.done += 1;
+            self.stable = if identical { self.stable + 1 } else { 0 };
+            self.done >= self.steps
+                || (self.stable >= self.required && entropy.iter().sum::<f32>() / (entropy.len() as f32) < self.confidence)
+        }
+    }
+}
+
+pub(crate) struct Denoiser<'a> {
+    config: &'a CanvasConfig,
+    stream: &'a mut u64,
+    schedule: Schedule,
+    next: Vec<u32>,
+    previous: Vec<u32>,
+    pub steps: usize,
 }
 
 impl<'a> Denoiser<'a> {
-    pub fn new(c: &'a CanvasConfig, n_vocab: usize, rng: &'a mut u64) -> Self {
-        let mut d = Self {
-            c,
-            n_vocab: n_vocab as u32,
-            rng,
-            tokens: Vec::new(),
-            best: Vec::new(),
-            held: 0,
-            steps: 0,
-            seed: 0,
+    pub fn new(config: &'a CanvasConfig, n_vocab: usize, stream: &'a mut u64) -> Self {
+        let mut schedule = Schedule {
+            rng: *stream,
+            vocabulary: n_vocab as u32,
+            key: 0,
+            done: 0,
+            stable: 0,
+            steps: config.max_steps,
+            required: config.stability,
+            budget: config.entropy_bound,
+            confidence: config.confidence,
         };
-        d.tokens = (0..c.len).map(|_| d.any_token()).collect();
-        d.seed = next_u32(d.rng);
-        d
-    }
-
-    fn any_token(&mut self) -> u32 {
-        ((next_u32(self.rng) as u64 * self.n_vocab as u64) >> 32) as u32
+        let mut next = vec![0; config.len];
+        schedule.advance(&mut next, &[], &[], false);
+        *stream = schedule.rng;
+        Self {
+            config,
+            stream,
+            schedule,
+            next,
+            previous: Vec::new(),
+            steps: 0,
+        }
     }
 
     pub fn step(&self, pos: usize) -> CanvasStep<'_> {
-        let left = (self.c.max_steps - self.steps) as f32 / self.c.max_steps as f32;
+        let cfg = self.config;
+        let cooling = (cfg.max_steps - self.steps) as f32 / cfg.max_steps as f32;
         CanvasStep {
-            tokens: &self.tokens,
+            tokens: &self.next,
             pos,
-            temp: self.c.t_min + (self.c.t_max - self.c.t_min) * left,
             first: self.steps == 0,
-            seed: self.seed,
+            seed: self.schedule.key,
+            temp: cfg.t_min + (cfg.t_max - cfg.t_min) * cooling,
         }
     }
 
-    /// Takes the result of `step`; the text once it is there.
-    pub fn update(&mut self, g: CanvasGuess) -> Option<Vec<u32>> {
-        let n = self.c.len;
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| g.entropy[a].total_cmp(&g.entropy[b]));
-        let mut keep = vec![false; n];
-        let mut sum = 0f64;
-        for i in order {
-            if sum > self.c.entropy_bound as f64 {
-                break;
-            }
-            keep[i] = true;
-            sum += g.entropy[i] as f64;
+    pub fn update(&mut self, guess: CanvasGuess) -> Option<Vec<u32>> {
+        assert_eq!(guess.drawn.len(), self.next.len());
+        let finished = self
+            .schedule
+            .advance(&mut self.next, &guess.drawn, &guess.entropy, guess.best == self.previous);
+        *self.stream = self.schedule.rng;
+        self.steps = self.schedule.done;
+        if finished {
+            Some(guess.best)
+        } else {
+            self.previous = guess.best;
+            None
         }
-        for i in 0..n {
-            let other = self.any_token();
-            self.tokens[i] = if keep[i] { g.drawn[i] } else { other };
-        }
-        self.seed = next_u32(self.rng);
-        self.steps += 1;
-        self.held = if self.best == g.best { self.held + 1 } else { 0 };
-        self.best = g.best;
-        let mean = g.entropy.iter().sum::<f32>() / n as f32;
-        let sure = self.held >= self.c.stability && mean < self.c.confidence;
-        (sure || self.steps == self.c.max_steps).then(|| std::mem::take(&mut self.best))
     }
 }
 
-fn hash(x: u32) -> u32 {
-    let s = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-    let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277_803_737);
-    (w >> 22) ^ w
-}
-
-/// Gumbel noise of token `v` in the row whose key is `hash(seed + row)`; canvas_sample.comp computes the same.
-fn gumbel(key: u32, v: u32) -> f32 {
-    let u = ((hash(key ^ v) >> 9) as f32 + 0.5) / (1u32 << 23) as f32;
-    -(-u.ln()).ln()
-}
-
-/// The largest value `gumbel` gives.
-const GUMBEL_MAX: f32 = 16.7;
-
-/// Best token, drawn token and entropy of one position, which leaves its probabilities in `logits`.
+/// Produces one self-conditioning row and its sampled and modal IDs.
 pub(crate) fn sample_row(logits: &mut [f32], step: &CanvasStep, row: usize) -> (u32, u32, f32) {
-    let inv = 1.0 / step.temp;
-    let (mut top, mut best) = (f32::NEG_INFINITY, 0);
-    for (v, x) in logits.iter_mut().enumerate() {
-        *x *= inv;
-        if *x > top {
-            (top, best) = (*x, v);
+    let counter = step.seed.wrapping_add(row as u32);
+    let inverse = step.temp.recip();
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_diffusion_row(scores: *mut f32, n: usize, inverse: f32, counter: u32, ids: *mut u32, count: usize) -> f32;
+        }
+        let mut ids = [0u32; 2];
+        // SAFETY: Both exclusive slices live for this call and do not overlap.
+        let entropy = raptor_blood::checked(unsafe {
+            raptor_diffusion_row(logits.as_mut_ptr(), logits.len(), inverse, counter, ids.as_mut_ptr(), ids.len())
+        });
+        (ids[0], ids[1], entropy)
+    }
+    #[cfg(not(feature = "blood"))]
+    portable_row(logits, inverse, counter)
+}
+
+#[cfg(not(feature = "blood"))]
+fn portable_row(values: &mut [f32], inverse: f32, counter: u32) -> (u32, u32, f32) {
+    // PCG RXS-M-XS as specified by the canvas shader random stream.
+    fn word(v: u32) -> u32 {
+        let lcg = v.wrapping_mul(747796405).wrapping_add(2891336453);
+        let product = (lcg ^ (lcg >> (4 + (lcg >> 28)))).wrapping_mul(277803737);
+        product ^ (product >> 22)
+    }
+    let salt = word(counter);
+    let mut modal = (0, f32::NEG_INFINITY);
+    for (i, value) in values.iter_mut().enumerate() {
+        *value *= inverse;
+        if *value > modal.1 {
+            modal = (i as u32, *value);
         }
     }
-    let key = hash(step.seed.wrapping_add(row as u32));
-    let (mut z, mut s) = (0f64, 0f64);
-    let (mut drawn, mut high) = (best, f32::NEG_INFINITY);
-    for (v, x) in logits.iter_mut().enumerate() {
-        let d = *x - top;
-        if d + GUMBEL_MAX >= high {
-            let y = d + gumbel(key, v as u32);
-            if y > high {
-                (high, drawn) = (y, v);
+    let mut race = (modal.0, f32::NEG_INFINITY);
+    let mut sum = 0.0f64;
+    let mut moment = 0.0f64;
+    for (i, value) in values.iter_mut().enumerate() {
+        let delta = *value - modal.1;
+        *value = delta.exp();
+        if *value > 0.0 {
+            sum += f64::from(*value);
+            moment += f64::from(delta * *value);
+        }
+        if delta + 16.7 >= race.1 {
+            let u = ((word(salt ^ i as u32) >> 9) as f32 + 0.5) / 8388608.0;
+            let score = delta - (-u.ln()).ln();
+            if score > race.1 {
+                race = (i as u32, score);
             }
         }
-        *x = d.exp();
-        z += *x as f64;
-        s += (*x * d) as f64;
     }
-    let inv = (1.0 / z) as f32;
-    logits.iter_mut().for_each(|x| *x *= inv);
-    (best as u32, drawn as u32, (z.ln() - s / z).max(0.0) as f32)
+    if sum == 0.0 {
+        return (modal.0, race.0, 0.0);
+    }
+    let factor = sum.recip() as f32;
+    for x in values {
+        *x *= factor;
+    }
+    (modal.0, race.0, (sum.ln() - moment / sum).max(0.0) as f32)
 }
 
 #[cfg(test)]

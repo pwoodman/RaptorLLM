@@ -1,5 +1,13 @@
 # Configuration
 
+**Upgrade warning** — Server and client settings now use only the `RAPTOR_`
+prefix. Set `RAPTOR_API_KEY` or `--api-key` explicitly if the service requires
+authentication. A key configured under the previous prefix is ignored.
+Keep the same `RAPTOR_MODELS_DIR` to access the existing library.
+See the [client and profile upgrade guide](NAMING.md#upgrading-clients-and-profiles).
+
+On Windows x64, set `RAPTOR_STOCK_DIR` to an absolute, trusted [official runtime directory](OFFICIAL-RUNTIME.md) to select llama.cpp for Vulkan text generation. Leave it unset for the built-in executors. Restart after changing it.
+
 The development-only `RAPTOR_EXPERIMENTAL_DEVICE_SAMPLER=1` creates an experimental
 Vulkan sampling pipeline or selects the HIP sampling kernel at startup. Eligible single-request plain steps compare its
 result with the normal CPU sampler and return the CPU result even on disagreement.
@@ -29,7 +37,7 @@ Set **Thinking → On** to reveal the effort slider (Low, Medium or High). Effor
 | `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
 | `--sleep-idle-seconds N` | `900` | A positive value overrides the idle timeout at startup. Omit the flag or pass `0` to use the saved Settings value, then `sleep-idle-seconds` in the preset file's `[*]` section, then 15 minutes. A saved or preset value of `0` disables idle unloading. |
 | `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and, when a memory budget is available, by the load-time memory plan. Some paths use an estimate rather than measured free VRAM. |
-| `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `RAPTOR_NATIVE_VISION`. |
+| `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` disables native image input. See SERVER.md. Also `RAPTOR_NATIVE_VISION`. |
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `RAPTOR_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1Ã— + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `raptor-server` defaults to one context window plus 16 pages instead of two. Also `RAPTOR_KV_PAGES`. |
 | `--backend vk\|hip\|cpu` | `vk` | Vulkan is the shared GPU path for eligible AMD and NVIDIA devices; HIP is a separate AMD-specific path needing the ROCm runtime. CPU is the reference/fallback backend. A backend label alone does not prove GPU dispatch. |
@@ -80,7 +88,7 @@ Parity and performance for these limits have not yet been measured.
 | `raptor-cli run --model M --prompt P` | Answer one prompt without a server (`--prompt-file FILE`, `-` for stdin, `--no-think`, `--raw`, `--max-tokens`, `--temp`, `--max-ctx`, `--backend`) |
 | `raptor-cli bench` | Prefill / decode throughput of every local model as a Markdown table (`--filter`, `--prompt-tokens`, `--decode-tokens`, `--backend`) |
 | `raptor-cli count-test` | Long-context correctness check: continue "Counting: 1, 2, â€¦, N," on every native model |
-| `raptor-cli parity-test` | Compare logits against the CPU path and llama.cpp (needs the parity oracle, see [DEVELOPMENT.md](DEVELOPMENT.md)) |
+| `raptor-cli parity-test` | Compare Vulkan and CPU logits |
 | `raptor-cli mtp-test` | Check that a model's MTP draft head agrees with the main model |
 | `raptor-cli asr FILE` | Write down the speech in an audio file with Whisper, Parakeet, Cohere Transcribe or Qwen3-ASR: `--model` (default: Qwen3-ASR in the models directory), `--language tr` (Whisper, Cohere Transcribe), `--timestamps` (all but Qwen3-ASR), `--backend cpu` |
 | `raptor-cli top` | Live terminal dashboard of a running `raptor-server` (`--addr`, `--api-key`) |
@@ -130,9 +138,7 @@ is counted when the server plans VRAM, and it loads before the target so it gets
 
 Keys RaptorLLM's native engine uses for sampling defaults (requests override them): `temp`, `top-p`,
 `top-k`, `min-p`, `repeat-penalty`, `presence-penalty`, `frequency-penalty`. Built-in defaults:
-temperature 0.7, top-p 0.95, top-k 40, the rest off. Models served through the llama.cpp bridge
-additionally get `c`, `cache-type-k`, `cache-type-v`, `fa`, `n-gpu-layers`, `n-cpu-moe` and `ub`
-passed to `llama-server`.
+temperature 0.7, top-p 0.95, top-k 40, the rest off.
 
 ## Automatic drafting and expert caches
 
@@ -200,13 +206,13 @@ and cache overrides still apply.
 | `RAPTOR_DRIVE_DRAFT_MODEL=1` | Experimental Drive coexistence with an external draft model on unconstrained solo requests with no MTP, DFlash or self-drafter. The selected proposal uses the existing target verifier. Off by default; parity, cancellation and performance remain unverified. Testing must use only approved weights or synthetic fixtures, never an external draft checkpoint. |
 | `RAPTOR_DRIVE_PRIOR_WARM_START=1` | Experimental acceptance-only solo Drive warm start. A valid stored prior below 25% acceptance skips three of every four eligible proposals, at most 16 opportunities and only until a new verification completes. The measured time gate is unchanged, and no timing is inferred. Reset affects new requests; in-flight requests retain their starting snapshot but cannot write observations from before reset. Off by default; behavior and performance are unverified. |
 | `RAPTOR_SLOTS_DRAFT=1` | Experimentally verify lookup or Drive drafts separately for eligible greedy pure-attention slots. Off by default; parity, cancellation, KV isolation and performance are unverified. |
-| `RAPTOR_SAMPLER_NEON=1` | Opt into experimental ARM64 NEON argmax, candidate collection and small top-k scans. Off by default; correctness and speed still need native ARM64 verification. Read once per process. |
 | `RAPTOR_DRAFT_MODEL` | Path of a small GGUF to use as a speculative-decoding draft model for dense (non-hybrid) models. The draft proposes tokens that the target verifies in one batched pass, so output is identical to normal decoding (greedy and seeded-sampled). The draft's vocabulary must be a prefix of the target's (same family, e.g. `gemma-3-1b-it` for `gemma-3-27b-it`); otherwise it is ignored with a message. It loads before the target so it gets its VRAM first. Worth it for models that do not fit in VRAM (PCIe-bound decode): Gemma 3 27B on a 12 GB card went from 2.9 to 4.5 tok/s (+53%) with the 1B draft; for models that fit in VRAM the draft costs about as much as it saves, and MoE models gain nothing when their experts live in host memory (a verify pass touches the experts of every drafted token: Qwen3-30B-A3B with a 1.7B draft accepted 100% of drafts and still ran at 30 tok/s, the same as without). A lone request runs on the single-request path and moves to a batched slot when another one arrives (see `RAPTOR_HYBRID_SOLO`). |
 | `RAPTOR_DRAFT_TOKENS` | Tokens drafted per verify step with a draft model (default 5, 1-12). Longer passes stop being free: on the Gemma 3 27B setup 4 and 6 were best and 8 was slower. |
 | `RAPTOR_DFLASH` | Set to `0` to disable automatic DFlash / DFlash-2 block-diffusion speculative decoding (on by default, Vulkan, when a matching drafter sits next to the model: `dflash-*.gguf`, e.g. `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, or `<model>-DFlash2-*.gguf`, e.g. `LFM3-1.7B-DFlash2-Q4_0.gguf`; the smallest file if there are several). Steps with and without drafts are timed, and the faster way is used: drafts for code and other predictable text, none where few are accepted. The server uses the drafter for a lone request; when another one arrives, the running answer continues in a batched slot, without the drafter, and nobody waits. Supports lossless greedy verification, exact rejection sampling at `temperature > 0`, and multi-turn prefix reuse. |
 | `RAPTOR_CPU_FFN` | Auto by default. A dense model larger than free VRAM (Vulkan, discrete GPU): the CPU computes a part of every layer's FFN from system RAM while the GPU does the rest, instead of the GPU reading whole layers over PCIe. At load RaptorLLM times the CPU and the bus (about 0.1 s) and splits accordingly, or not at all when the CPU is too slow to help. `0` never, `1` whenever the model allows it. Prompts and batches (drafts, several chats at once) are computed by the GPU alone. |
 | `RAPTOR_DFLASH_MODEL` | Explicit path to a DFlash / DFlash-2 `.gguf` drafter file (overrides sibling auto-discovery). |
-| `RAPTOR_DFLASH_GTT` | Set to `1` to force DFlash weights into host-visible GTT instead of VRAM (automatic when free VRAM is tight, so target layers stay resident). |
+| `RAPTOR_DFLASH_SAMPLING` | On Vulkan, `probabilistic` (default) samples DFlash2 proposals at the target temperature. `greedy` uses the highest scoring proposal while keeping target sampling enabled. The CLI accepts `--dflash-sampling` with `--dflash-model`. |
+| `RAPTOR_DFLASH_GTT` | Set to `1` to force all DFlash matrices into host-visible GTT. By default the loader admits whole matrices from the live VRAM budget after loading the target and reserving 768 MiB for other allocations. Matrices that do not fit are read by the GPU from system RAM. |
 | `HF_TOKEN` | unset | Hugging Face token for the Download page (gated or private repositories); `HUGGING_FACE_HUB_TOKEN` or `~/.cache/huggingface/token` work too. |
 | `RAPTOR_HYBRID_SOLO` | Hybrid models (Qwen3.5, Qwen4, LFM) and dense ones with prompt lookup, a draft model or DFlash run a lone request on a single-request path, where drafts (MTP, prompt lookup, a draft model, DFlash) work. When another request arrives, the running answer moves to a batched slot between two tokens, so nobody waits; nothing is evaluated again. Once it is alone again it goes back to the single-request path if its drafts exist only there (not DFlash; Qwen4 slots draft themselves, `RAPTOR_SLOTS_MTP`). Three chats at once on an RX 6700 XT, against waiting for the first one: 1.1-1.6x the throughput, and the last one starts after 0.1-0.9 s instead of 0.9-3.5 (Qwen4: 2.2 instead of 3.7). `1` or `always`: never switch, others wait (best speed for the first request). `0`: always use slots. Nemotron and NemoChonk have slots on Vulkan since Dec 2026. Xing and Inkling have none: their requests run one after the other. |
 | `RAPTOR_EXPERT_TRACE` | Diagnostic for Xing and Inkling on Vulkan: file that receives, for every decoded token, the routed expert ids of each layer slot (one byte per id, `n_used` per slot; the server prints the layout on the first token). For measuring routing skew and cache hit rates; slows decoding a little. Prefill is not traced. |
@@ -219,12 +225,11 @@ and cache overrides still apply.
 | `RAPTOR_QWEN4_SNAPSHOT_DIR` | Prototype restartable text prefixes on the Qwen4 Vulkan solo path. Set it to a dedicated private directory. It retains one snapshot of at most 512 MiB and may use an additional staging file during replacement. It requires the same loaded GGUF revision, KV format and prefix tokens. The snapshot contains prompt token IDs and model state. |
 | `RAPTOR_VK_SPARSE_BT4=1` | Trial a four-key sparse-attention tile for Qwen4's Vulkan Q4 KV path. The default tile processes eight keys. The runtime tuner can evaluate the explicit `vk-sparse-bt4` trial with native MTP, `--objective prefill` and `--ctx 32768` or larger. A saved profile can run a long prompt via `--run-prompt-file`. |
 | `RAPTOR_BENCH_TOKEN_SHA256=1` | Include the exact generated-token SHA-256 for single-result requests in the trace journal. With `RAPTOR_STEP_TRACE=1`, also record the number of numbered-source verifications. Use an isolated state directory for controlled benchmarks. |
-| `RAPTOR_ADAPTIVE=0` | Use the previous acceptance heuristics and the previous default head cache target of 48 slots. Leave unset for automatic selection. |
+| `RAPTOR_ADAPTIVE=0` | Use the previous acceptance heuristics and the previous default head cache target of 48 slots. Also suppress the 8/16-position probes on the Blood vendor path. Leave unset for automatic selection. |
 | `RAPTOR_RECYCLE_MISS=0` | Disable single-token recycling. Enabled by default or with `1`. During eligible solo greedy lookup a miss may propose one successor after three matching committed observations. The existing cost gate and target verifier still apply. Native MTP, dedicated drafters and ranked lookup take precedence. See [recycling measurements](DECODE-EXPERIMENTS.md#single-token-recycling). |
 | `RAPTOR_FIXED_DEPTH=1..3` | Diagnostic override for greedy solo native text generation, bounded by the reserved verifier and remaining tokens. Bypasses the adaptive cache limit. Leave unset for normal use. |
 | `RAPTOR_MTP_FROM=PATH` | Borrow the NextN MTP head from another GGUF of the same model when the loaded file has none (e.g. a Qwen3.8 IQ2_S quant). |
 | `RAPTOR_SEED=N` | Fixed sampling seed (default: random per request). |
-| `LLAMA_CPP_DIR` | llama.cpp checkout used for the `llama-server` bridge and, at build time, the parity oracle (default `~/llama.cpp`). |
 | `MERGEN_SERVER_URL` | Fleet server for `fleet:` models (default `127.0.0.1:8088`). |
 
 ### Performance tuning (Vulkan)
@@ -304,7 +309,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `RAPTOR_DORY_KV` | Dory 2.0: `per_loop` (default from the file) keeps a KV cache for every loop, `last_loop` one that each loop overwrites: less than half the KV memory with 4 loops, slightly different results. |
 | `RAPTOR_DORY_PB=N` | Dory 2.0 on Vulkan: prefill chunk in tokens (16-2048, default 512). |
 | `RAPTOR_ZAYA_PB=N` | ZAYA1 on Vulkan: prefill chunk in tokens (32-2048, default 1024). |
-| `RAPTOR_SELF_DRAFT` | Nemotron-Labs-Diffusion on Vulkan: `0` turns off drafting with its masked-diffusion mode, `always` drafts even while plain steps are faster. |
+| `RAPTOR_SELF_DRAFT` | On Vulkan, `0` disables masked diffusion for Nemotron-Labs-Diffusion. On that path and the HIP/CUDA llama.cpp DFlash2 path, `always` bypasses draft backoff for diagnostic comparisons. |
 | `RAPTOR_SELF_DRAFTS=N` | Drafts per step (1-14) for it. By default the number follows how many were accepted lately. |
 | `RAPTOR_SELF_DRAFT_LORA=DIR` | Folder with `adapter_model.safetensors` and `adapter_config.json`, NVIDIA's adapter for the drafting pass. Default: `linear_spec_lora` beside the model, if there. `0`: do not use it. |
 | `RAPTOR_ZAYA_DRAFT` | ZAYA1.5-8B-Diffusion: `1` lets the model draft for itself with its diffusion heads, from the GGUF or from `draft-heads.safetensors` beside it (`RAPTOR_ZAYA_HEADS=PATH` for another place; 0.7 GiB of VRAM). Steps are timed, and it goes back to plain decoding while that is faster; `always` drafts regardless. Off by default. |

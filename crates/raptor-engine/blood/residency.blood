@@ -1,0 +1,164 @@
+namespace raptor
+
+// Rows arrive in model ID order. The timestamp is relative to a common
+// monotonic origin. Split seconds and nanoseconds so long sessions never wrap.
+// Phase tags mirror the public ModelResidencyState wire states in the host.
+@repr(C) @derive(Copy)
+pub struct Residency {
+    pub index: u64,
+    pub bytes: u64,
+    pub seconds: u64,
+    pub nanos: u32,
+    pub phase: u8,
+    pub leased: bool,
+}
+
+priv fn resident(r: Residency) -> bool {
+    r.phase == 2 || r.phase == 3
+}
+
+@export("raptor_resident_bytes")
+pub fn resident_bytes(rows: [Residency]) -> u64 {
+    let total: u64 = 0
+    for row in rows {
+        if row.phase == 1 || resident(row) { total = total.saturating_add(row.bytes) }
+    }
+    total
+}
+
+// Return an ID-ordered prefix of rows eligible for unloading.
+@export("raptor_idle_models")
+pub fn idle_models(mut rows: [Residency], timeout: u64) -> u64 {
+    if timeout == 0 { return 0 }
+    let count: u64 = 0
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if resident(row) && !row.leased && row.seconds >= timeout {
+            rows[count] = row
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn older(a: Residency, b: Residency) -> Ordering {
+    if a.seconds != b.seconds { return b.seconds.cmp(a.seconds) }
+    if a.nanos != b.nanos { return b.nanos.cmp(a.nanos) }
+    a.index.cmp(b.index)
+}
+
+// Reserve the incoming allocation and all non-reclaimable work first.
+// Keep the longest most-recent suffix that fits. This avoids adding an
+// unbounded sum of estimates before deciding what can stay. Output is a
+// prefix in eviction order. MAX means even releasing that prefix won't help.
+@export("raptor_admit_model")
+pub fn admit_model(mut rows: [Residency], budget: u64, demand: u64) -> u64 {
+    if demand > budget { return std.u64.MAX }
+    let space = budget - demand
+    let count: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.phase == 1 || (resident(r) && r.leased) {
+            if r.bytes > space { return std.u64.MAX }
+            space -= r.bytes
+        } else if resident(r) && r.bytes > 0 {
+            rows[count] = r
+            count += 1
+        }
+    }
+    std.slice.sort_by(mut rows[0..count]) { a,b => older(a,b) }
+    while count > 0 && rows[count - 1].bytes <= space {
+        count -= 1
+        space -= rows[count].bytes
+    }
+    count
+}
+
+// Both estimates must independently cover a second complete model.
+// Live free bytes already exclude committed allocations.
+@export("raptor_share_budget")
+pub fn share_budget(total: u64, free: u64, committed: u64) -> u64 {
+    let mib: u64 = 1048576
+    let future = total.saturating_sub(committed).saturating_sub(900 * mib)
+    std.num.min(future,free.saturating_sub(512 * mib))
+}
+
+// The host owns the load lock and provides fresh catalogue information.
+// A confirmation authorizes exactly the resident list the user saw.
+// Choice 0 = none, 1 = replace, 2 = keep both.
+@repr(C) @derive(Copy)
+pub struct SwitchFacts {
+    pub select_only: bool,
+    pub occupied: bool,
+    pub target_present: bool,
+    pub revision_matches: bool,
+    pub confirmed_set: bool,
+}
+
+@export("raptor_model_switch")
+pub fn model_switch(facts: SwitchFacts, choice: u8, fit: u8) -> u8 {
+    if !facts.occupied { return if facts.select_only { 0 } else { 1 } }
+    if facts.target_present && facts.revision_matches { return 2 }
+    if facts.confirmed_set && choice == 1 { return 3 }
+    if fit == 0 { return 4 }
+    if !facts.target_present && facts.confirmed_set && choice == 2 && fit == 2 { return 5 }
+    6
+}
+
+test "switch confirmation is invalidated by a new resident or a changed revision" {
+    let f = SwitchFacts { select_only: true, occupied: false, target_present: false, revision_matches: false, confirmed_set: false }
+    assert model_switch(f,0,0) == 0
+    f.select_only = false
+    assert model_switch(f,0,0) == 1
+    f.occupied = true
+    assert model_switch(f,1,0) == 4
+    assert model_switch(f,2,2) == 6
+    f.confirmed_set = true
+    assert model_switch(f,1,0) == 3
+    assert model_switch(f,2,1) == 6
+    assert model_switch(f,2,2) == 5
+    f.target_present = true
+    assert model_switch(f,2,2) == 6
+    f.revision_matches = true
+    assert model_switch(f,1,0) == 2
+}
+
+test "residency preserves leases and loading allocations before recent models" {
+    let r = Residency { index: 0, bytes: 30, seconds: 10, nanos: 0, phase: 2, leased: false }
+    let parked = r
+    parked.index = 1
+    parked.phase = 3
+    parked.nanos = 1
+    let busy = r
+    busy.index = 2
+    busy.leased = true
+    busy.seconds = 300
+    let loading = r
+    loading.index = 3
+    loading.phase = 1
+    let asleep = r
+    asleep.index = 4
+    asleep.phase = 4
+    let rows = [r,parked,busy,loading,asleep]
+    assert resident_bytes(rows) == 120
+    assert admit_model(mut rows,130,10) == 0
+    rows = [r,parked,busy,loading,asleep]
+    assert admit_model(mut rows,130,11) == 1 && rows[0].index == 1
+    rows = [r,parked,busy,loading,asleep]
+    assert admit_model(mut rows,130,71) == std.u64.MAX
+    rows = [r,parked,busy,loading,asleep]
+    assert idle_models(mut rows,0) == 0
+    assert idle_models(mut rows,10) == 2 && rows[0].index == 0 && rows[1].index == 1
+}
+
+test "admission is exact at maximum capacity and small headroom" {
+    let huge = Residency { index: 0, bytes: std.u64.MAX, seconds: 0, nanos: 0, phase: 2, leased: false }
+    let other = huge
+    other.index = 1
+    let rows = [huge,other]
+    assert resident_bytes(rows) == std.u64.MAX
+    assert admit_model(mut rows,std.u64.MAX,0) == 1 && rows[0].index == 0
+    assert admit_model(mut rows,std.u64.MAX,1) == 2
+    assert share_budget(1000,std.u64.MAX,1000) == 0
+    assert share_budget(std.u64.MAX,512 * 1048576 + 1,0) == 1
+}

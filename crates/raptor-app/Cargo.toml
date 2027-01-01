@@ -17,7 +17,11 @@ path = "src/bin/raptor_server.rs"
 name = "raptor-cli"
 path = "src/bin/raptor_cli.rs"
 
+[features]
+blood = ["raptor-engine/blood", "raptor-server/blood", "dep:raptor-blood"]
+
 [dependencies]
+raptor-blood = { workspace = true, optional = true }
 if-addrs = "0.15"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }

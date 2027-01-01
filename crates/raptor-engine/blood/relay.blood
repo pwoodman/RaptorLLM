@@ -1,0 +1,108 @@
+namespace raptor
+
+// Convert a buffered chat completion to a sequence of SSE records. Encode
+// every untrusted field through the JSON library before adding line framing.
+priv fn relay_delta(message: std.json.Value) -> std.json.Value {
+    let result = std.json.object()
+    result.push("role", .Str("assistant"))
+    for key in ["content", "reasoning_content"] {
+        if message.get_view(key) is .Some(value) {
+            if !value.is_null() { result.push(key, value) }
+        }
+    }
+    if message.get_view("tool_calls") is .Some(calls) {
+        if calls.is_array() {
+            let indexed = std.buf.new<std.json.Value>()
+            for i in 0..calls.len() {
+                let item = calls.at(i) ?? .Null
+                if item is .Object { keys, values } {
+                    let tool = std.json.object()
+                    for j in 0..keys.len() {
+                        if keys[j] != "index" { tool.push(keys[j], values[j]) }
+                    }
+                    tool.push("index", std.json.Value.from_u64(i))
+                    indexed.push(std.json.ObjectBuilder.finish(move tool))
+                }
+            }
+            result.push("tool_calls", .List { items: indexed })
+        }
+    }
+    std.json.ObjectBuilder.finish(move result)
+}
+
+priv fn relay_events(source: std.json.Value, fallback: str, now: u64, usage: bool) -> str {
+    let id = source.get("id") ?? .Str(fallback.clone())
+    let created = source.get("created") ?? std.json.Value.from_u64(now)
+    let model = source.get("model") ?? .Null
+    let choices = source.get("choices") ?? .Null
+    let first = choices.at(0) ?? .Null
+    let message = first.get("message") ?? .Null
+    let stats = source.get("usage") ?? .Null
+    let events = ""
+    for stage in 0..3 {
+        if stage == 2 && (!usage || stats.is_null()) { break }
+        let frame = std.json.object()
+        frame.push("id", id)
+        frame.push("object", .Str("chat.completion.chunk"))
+        frame.push("created", created)
+        frame.push("model", model)
+        let items = std.buf.new<std.json.Value>()
+        if stage == 2 {
+            frame.push("usage",stats)
+        } else {
+            let choice = std.json.object()
+            choice.push("index", std.json.Value.from_u64(0))
+            if stage == 0 {
+                choice.push("delta", relay_delta(message))
+                choice.push("finish_reason", .Null)
+            } else {
+                let empty = std.json.object()
+                choice.push("delta", std.json.ObjectBuilder.finish(move empty))
+                choice.push("finish_reason",first.get("finish_reason") ?? .Str("stop"))
+            }
+            items.push(std.json.ObjectBuilder.finish(move choice))
+        }
+        frame.push("choices",.List { items: items })
+        events.push("data: ")
+        events.push(std.json.ObjectBuilder.finish(move frame).encode())
+        events.push("\n\n")
+    }
+    events.push("data: [DONE]\n\n")
+    events
+}
+
+// Zero means invalid input. A short output returns the exact capacity
+// required, without copying a partial event into the transport buffer.
+@export("raptor_relay_chat")
+pub fn relay_chat(body: [u8], fallback: [u8], now: u64, usage: bool, mut output: [u8]) -> u64 {
+    // Preserve the original HTTP body on malformed UTF-16 escapes. Replacing
+    // an unpaired surrogate would silently change identifiers and tool data.
+    let options = std.json.ParseOptions { surrogates: .Reject }
+    let parsed: Option<std.json.Doc> = try std.json.Doc.parse_bytes_with(body, options)
+    let .Some(doc) = parsed else { return 0 }
+    let events = relay_events(doc.to_value(), std.text.from_utf8_slice(fallback) ?? "", now, usage)
+    if events.len() <= output.len() {
+        for i in 0..events.len() { output[i] = events.byte(i) }
+    }
+    events.len()
+}
+
+test "relay preserves arguments and prevents content from injecting SSE frames" {
+    let entry = std.json.Value.parse(r#"{"choices":[{"message":{"content":"\n\ndata: [DONE]","tool_calls":[{"index":9,"id":"x"},{"id":"y"}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":8}}"#) ?? .Null
+    let frames = relay_events(entry, "local", 70, true).split("\n\n")
+    assert frames.len() == 5 && frames[3] == "data: [DONE]"
+    assert frames[0].contains("\"index\":1") && !frames[0].contains("\"index\":9")
+    assert frames[1].contains("\"finish_reason\":\"tool_calls\"")
+    assert frames[2].contains("\"total_tokens\":8") && frames[2].contains("\"choices\":[]")
+    assert !relay_events(entry, "local", 70, false).contains("total_tokens")
+}
+
+test "relay rejects lone escapes and preserves paired or literal escapes" {
+    let output: Vec<u8> = Vec.filled(24, 0)
+    let id: [u8; 1] = [97]
+    // JSON strings containing one UTF-16 high or low surrogate.
+    assert relay_chat([34,92,117,100,56,48,48,34], id, 1, false, mut output) == 0
+    assert relay_chat([34,92,117,100,102,102,102,34], id, 1, false, mut output) == 0
+    assert relay_chat([34,92,117,100,56,48,48,92,117,100,99,48,48,34], id, 1, false, mut output) > 24
+    assert relay_chat([34,92,92,117,100,56,48,48,34], id, 1, false, mut output) > 24
+}

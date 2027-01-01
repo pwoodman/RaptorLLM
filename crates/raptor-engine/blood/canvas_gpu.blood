@@ -1,0 +1,74 @@
+namespace raptor
+
+// Vulkan dispatch dimensions are u32. Buffer byte counts stay u64.
+// A whole canvas retains only embeddings and one four-word result per row.
+@repr(C) @derive(Copy)
+pub struct CanvasGrid {
+    pub rows: u32,
+    pub width: u32,
+    pub vocab: u32,
+    pub tile: u32,
+    pub soft: u64,
+    pub logits: u64,
+    pub candidates: u64,
+    pub result: u64,
+}
+
+@export("raptor_canvas_grid")
+pub fn canvas_grid(mut plan: CanvasGrid, rows: u64, width: u64, vocab: u64, hidden: u64, scratch: u64, list: u64) -> bool {
+    if rows < 16 || rows > 256 || hidden == 0 || hidden > scratch { return false }
+    let tile = std.num.min(rows,64)
+    let limit = std.u32.MAX.to_u64()
+    // add and softcap use flat element counts, embed_soft launches one
+    // X workgroup per 256 columns. Reject overflow before multiplying.
+    if width == 0 || width > limit / rows || hidden > limit / rows { return false }
+    if width > 65535 * 256 || vocab == 0 || vocab > limit / tile { return false }
+    if list == 0 || list > limit / (tile * 2) { return false }
+    plan.rows = rows.to_u32()
+    plan.width = width.to_u32()
+    plan.vocab = vocab.to_u32()
+    plan.tile = tile.to_u32()
+    plan.soft = rows * width * 4
+    plan.logits = tile * vocab * 4
+    plan.candidates = tile * list * 8
+    plan.result = rows * 16
+    true
+}
+
+// Zero is an invalid end position for a nonempty canvas. Validate the
+// complete input before any embedding lookup or command buffer submission.
+@export("raptor_canvas_end")
+pub fn canvas_end(plan: CanvasGrid, tokens: [u32], pos: u64, temp: f32, capacity: u64) -> u32 {
+    let rows = plan.rows.to_u64()
+    if rows == 0 || tokens.len() != rows || rows > capacity { return 0 }
+    if pos > std.u32.MAX.to_u64() - rows || !temp.is_finite() || temp <= 0.0 { return 0 }
+    if !(1.0f32 / temp).is_finite() { return 0 }
+    for token in tokens {
+        if token >= plan.vocab { return 0 }
+    }
+    (pos + rows).to_u32()
+}
+
+test "canvas layout rejects truncated buffers before writing a plan" {
+    let grid = CanvasGrid { rows:0,width:0,vocab:0,tile:0,soft:0,logits:0,candidates:0,result:0 }
+    assert canvas_grid(mut grid,129,4096,262144,8192,8192,2048)
+    assert grid.rows == 129 && grid.tile == 64 && grid.logits == 67108864
+    assert grid.soft == 2113536 && grid.candidates == 1048576 && grid.result == 2064
+    assert !canvas_grid(mut grid,129,std.u64.MAX,1,1,1,2048)
+    assert !canvas_grid(mut grid,16,1,1,2,1,2048)
+    assert !canvas_grid(mut grid,256,1,std.u64.MAX,1,1,2048)
+    assert !canvas_grid(mut grid,16,1,1,1,1,std.u64.MAX)
+    assert grid.rows == 129 && grid.tile == 64
+}
+
+test "canvas input checks include the exclusive position and activation capacity" {
+    let grid = CanvasGrid { rows:0,width:0,vocab:0,tile:0,soft:0,logits:0,candidates:0,result:0 }
+    assert canvas_grid(mut grid,16,1024,20,1024,1024,2048)
+    let tokens = [19u32;16]
+    assert canvas_end(grid,tokens,12,0.5,16) == 28
+    assert canvas_end(grid,tokens,std.u64.MAX,0.5,16) == 0
+    assert canvas_end(grid,tokens,0,0.5,15) == 0
+    assert canvas_end(grid,tokens,0,0.0,16) == 0
+    tokens[15] = 20
+    assert canvas_end(grid,tokens,0,0.5,16) == 0
+}

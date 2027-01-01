@@ -1,6 +1,7 @@
 """Offline coverage for timing gates and calibration. No model access."""
 
 import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -274,6 +275,47 @@ class Calibration(unittest.TestCase):
 
 
 class IsolatedLibrary(unittest.TestCase):
+    def test_soak_cannot_count_an_absent_counter_as_memory_recovery(self):
+        self.assertEqual(verify.memory_delta({"shared": 100, "gpu": None, "host": 6, "zero": 3},
+                                             {"shared": None, "gpu": 0, "host": 8, "zero": 0}),
+                         {"shared": None, "gpu": None, "host": 2, "zero": -3})
+
+    def test_memory_probe_requires_a_single_owned_pid(self):
+        with patch.object(verify.subprocess, "check_output", return_value=b'{"shared_bytes":1344}') as sample:
+            for pid in [0, -1, "7", True, None]:
+                with self.assertRaises(ValueError):
+                    verify.memory_probe(pid)
+            sample.assert_not_called()
+            self.assertEqual(verify.memory_probe(7), {"shared_bytes": 1344})
+            self.assertIn("Get-Process -Id 7", sample.call_args.args[0][-1])
+
+    def test_switch_validation_accepts_a_pinned_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "raptor-stock.dll").write_bytes(b"synthetic")
+            args = ["validate_windows", "--folder", tmp, "--out", str(root / "report"),
+                    "--gpu", "fixture", "--switch", "--official-runtime", tmp]
+            for invocation in [args, args[:-2] + ["--native-window"]]:
+                with patch("sys.argv", invocation), patch.object(c, "reservation", side_effect=PermissionError("busy")):
+                    with self.assertRaises(PermissionError):
+                        verify.main()
+                self.assertFalse((root / "report").exists())
+
+    def test_busy_validation_preserves_the_output_path_for_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "report"
+            args = ["validate_windows", "--folder", tmp, "--out", str(out), "--gpu", "fixture"]
+            for extra, timeout in [([], 0), (["--reservation-timeout", "90"], 90)]:
+                with (
+                    self.subTest(timeout=timeout),
+                    patch("sys.argv", args + extra),
+                    patch.object(c, "reservation", side_effect=PermissionError("busy")) as reserve,
+                ):
+                    with self.assertRaises(PermissionError):
+                        verify.main()
+                    reserve.assert_called_once_with(timeout)
+                    self.assertFalse(out.exists())
+
     def test_requires_complete_pair_and_only_links_approved_files(self):
         fixture = ("test-snapshot", [("first.gguf", 4), ("second.gguf", 3)])
         with (
@@ -304,6 +346,25 @@ class IsolatedLibrary(unittest.TestCase):
                 self.assertEqual(Path(env["USERPROFILE"]), model.parent.parent)
             self.assertFalse(model.exists())
             self.assertEqual((folder / "first.gguf").read_bytes(), b"test")
+
+    def test_dflash_is_opt_in_verified_and_muse_only(self):
+        fixture = (None, [("target.gguf", 4)])
+        spec = ("dflash-test.gguf", 5, hashlib.sha256(b"draft").hexdigest())
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(verify, "MUSE_DFLASH", spec),
+              patch.dict(verify.MODELS, {"Muse": fixture, "Qwen": fixture})):
+            root = Path(tmp)
+            (root / "target.gguf").write_bytes(b"test")
+            draft = root / spec[0]
+            draft.write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, "revision"), verify.library("Muse", root, dflash=draft):
+                self.fail("accepted wrong content")
+            draft.write_bytes(b"draft")
+            with self.assertRaisesRegex(ValueError, "Muse"), verify.library("Qwen", root, dflash=draft):
+                self.fail("accepted wrong target")
+            with verify.library("Muse", root) as (model, _):
+                self.assertFalse(model.with_name(draft.name).exists())
+            with verify.library("Muse", root, dflash=draft) as (model, _):
+                self.assertTrue(model.with_name(draft.name).samefile(draft))
 
     def test_messages_tool_requires_one_correct_call(self):
         part = {"type": "tool_use", "name": "lookup", "input": {"city": "Paris"}}

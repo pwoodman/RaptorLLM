@@ -1,0 +1,92 @@
+namespace raptor
+
+// Use the same measured cost model on discrete boards and APUs. The caller
+// supplies the device-specific latency limits and the native timer reading.
+@export("raptor_submit_layers")
+pub fn submit_layers(ns: f64, measured: bool, rows: u64, keys: u64, maximum: u64, target: f64, base: u64, minimum: u64) -> u64 {
+    if !measured && rows >= minimum { return 1 }
+    let time = ns * rows.to_f64() * (keys + base).to_f64()
+    let cap = std.num.max(1,maximum)
+    if time <= 0.0 || target / time >= cap.to_f64() { return cap }
+    std.num.max(1,(target / time).to_u64())
+}
+
+@export("raptor_submit_rows")
+pub fn submit_rows(ns: f64, maximum: u64, pos: u64, target: f64, base: u64, minimum: u64) -> u64 {
+    let rows = maximum
+    while rows >= 2 * minimum && ns * rows.to_f64() * (pos + rows + base).to_f64() > target {
+        rows /= 2
+    }
+    rows
+}
+
+@export("raptor_record_time")
+pub fn record_time(old: f64, mut measured: bool, layers: u64, rows: u64, keys: u64, elapsed: f64, base: u64, minimum: u64) -> f64 {
+    if rows < minimum || layers == 0 { return old }
+    let ns = elapsed / (layers * rows * (keys + base)).to_f64()
+    let previous = if measured { old } else { ns }
+    measured = true
+    std.f64.max(ns,(ns + previous) / 2.0)
+}
+
+@export("raptor_host_kv")
+pub fn host_kv(total: u64, available: u64) -> u64 {
+    let gib = 1u64 << 30
+    available.saturating_sub(std.num.clamp(total / 5,gib,6 * gib))
+}
+
+@export("raptor_kv_pages")
+pub fn kv_pages(requested: u64, mut context: u64, bytes: u64, fixed: u64, limit: u64, width: u64) -> u64 {
+    let cap = limit.saturating_sub(fixed) / std.num.max(bytes,1)
+    if cap < (context + width - 1) / width + 16 {
+        let fit = cap.saturating_sub(16) * width / 256 * 256
+        context = std.num.min(context,std.num.max(fit,2048))
+    }
+    std.num.max(std.num.min(requested,cap),(context + width - 1) / width + 16)
+}
+
+@export("raptor_keep_head")
+pub fn keep_head(head: u64, evaluated: u64, pages: u64, compatible: bool, width: u64) -> u64 {
+    if !compatible { 0 } else { std.num.min(std.num.min(head,evaluated) / width,pages) * width }
+}
+
+@export("raptor_checkpoint")
+pub fn checkpoint(turn: u64, cached: u64, chunk: u64) -> u64 {
+    let span = turn.saturating_sub(cached)
+    if span < 2048 || chunk == 0 { return 0 }
+    let offset = (span - 256) / chunk * chunk
+    if offset >= 1024 { cached + offset } else { 0 }
+}
+
+priv fn extends_prompt(prompt: [u32], history: [u32], limit: u64) -> bool {
+    if history.len() == 0 || history.len() > limit || history.len() > prompt.len() { return false }
+    for i in 0..history.len() {
+        if history[i] != prompt[i] { return false }
+    }
+    true
+}
+
+@export("raptor_resume")
+pub fn resume_prefix(live: [u32], snap: [u32], prompt: [u32], limit: u64) -> u64 {
+    if extends_prompt(prompt,live,limit) { live.len() }
+    else if extends_prompt(prompt,snap,limit) { snap.len() }
+    else { 0 }
+}
+
+@export("raptor_batch_chunk")
+pub fn batch_chunk(native: u64, cap: u64) -> u64 {
+    std.num.min(64,std.num.min(native,std.num.max(cap,1)))
+}
+
+@export("raptor_admit")
+pub fn admit(remaining: u64, budget: u64, elapsed_ms: u64) -> bool {
+    remaining > 0 && remaining <= budget && elapsed_ms < 50
+}
+
+test "batch deadlines and checkpoint rounding" {
+    assert admit(64,64,49)
+    assert !admit(64,64,50)
+    assert !admit(65,64,1)
+    assert checkpoint(4096,15,512) == 3599
+    assert keep_head(39,17,4,true,16) == 16
+}

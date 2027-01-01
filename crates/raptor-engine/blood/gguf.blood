@@ -1,0 +1,327 @@
+namespace raptor
+
+// Parse either a complete memory mapping or the leading bytes of a remote
+// header. Code 1 requests more bytes. Other errors must stop the reader.
+// Keep the application limits and all vendor-specific GGML block layouts.
+@repr(C) @derive(Copy)
+pub struct Header {
+    pub version: u64,
+    pub tensors: u64,
+    pub entries: u64,
+    pub cursor: u64,
+    pub data: u64,
+    pub detail: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct Attribute {
+    pub begin: u64,
+    pub end: u64,
+    pub kind: u64,
+    pub value: u64,
+    pub limit: u64,
+    // For array entries, the element tag and the checked element count.
+    // Scalar entries keep the exact payload bits including float NaNs.
+    pub element: u64,
+    pub payload: u64,
+}
+
+@repr(C)
+pub struct Tensor {
+    pub begin: u64,
+    pub end: u64,
+    pub dims: u64,
+    pub x: u64,
+    pub y: u64,
+    pub z: u64,
+    pub w: u64,
+    pub kind: u64,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+@export("raptor_header")
+pub fn header(bytes: [u8], size: u64, mut h: Header) -> u32 {
+    if bytes.len() < 4 { return 1 }
+    if std.bytes.load_u32_le(bytes,0) != 0x46554747 { return 2 }
+    if bytes.len() < 8 { return 1 }
+    h.version = std.bytes.load_u32_le(bytes,4).to_u64()
+    if h.version != 2 && h.version != 3 { return 3 }
+    if bytes.len() < 24 { return 1 }
+    h.tensors = std.bytes.load_u64_le(bytes,8)
+    h.entries = std.bytes.load_u64_le(bytes,16)
+    h.cursor = 24
+    let cap = std.num.min(1000000,size.saturating_sub(24))
+    if h.tensors > cap || h.entries > cap { return 4 }
+    0
+}
+
+priv fn skip_text(bytes: [u8], mut cursor: u64) -> u32 {
+    if bytes.len() - cursor < 8 { return 1 }
+    let size = std.bytes.load_u64_le(bytes,cursor)
+    if size > (256u64 << 20) { return 5 }
+    cursor += 8
+    if size > bytes.len() - cursor { return 1 }
+    cursor += size
+    0
+}
+
+@export("raptor_attributes")
+pub fn attributes(bytes: [u8],mut h: Header,mut attrs: [Attribute]) -> u32 {
+    let pos = h.cursor
+    let total: u64 = 0
+    for i in 0..h.entries {
+        let start = pos
+        let code = skip_text(bytes,mut pos)
+        if code != 0 { return code }
+        if bytes.len() - pos < 4 || i >= attrs.len() { return 1 }
+        let tag = std.bytes.load_u32_le(bytes,pos).to_u64()
+        attrs[i] = Attribute { begin:start + 8,end:pos,kind:tag,value:pos + 4,limit:0,element:0,payload:0 }
+        pos += 4
+        let kind = tag
+        let n: u64 = 1
+        if tag == 9 {
+            if bytes.len() - pos < 12 { return 1 }
+            kind = std.bytes.load_u32_le(bytes,pos).to_u64()
+            n = std.bytes.load_u64_le(bytes,pos + 4)
+            pos += 12
+            if n > 64000000 { return 6 }
+            if n > bytes.len() - pos { return 1 }
+            if kind == 9 { return 7 }
+            total += n
+            if total > 64000000 { return 8 }
+        }
+        if kind == 8 {
+            for _ in 0..n {
+                let status = skip_text(bytes,mut pos)
+                if status != 0 { return status }
+            }
+        } else if n > 0 {
+            let width = match (kind) {
+                0 | 1 | 7 => 1u64
+                2 | 3 => 2u64
+                4 | 5 | 6 => 4u64
+                10 | 11 | 12 => 8u64
+                _ => { h.detail = kind
+                    return 9 }
+            }
+            if n * width > bytes.len() - pos { return 1 }
+            pos += n * width
+        }
+        attrs[i].limit = pos
+        attrs[i].element = kind
+        if tag == 9 {
+            attrs[i].payload = n
+        } else if tag != 8 {
+            let at = attrs[i].value
+            attrs[i].payload = match (kind) {
+                0 | 1 => bytes[at].to_u64()
+                7 => if bytes[at] == 0 { 0u64 } else { 1u64 }
+                2 | 3 => std.bytes.load_u16_le(bytes,at).to_u64()
+                4 | 5 | 6 => std.bytes.load_u32_le(bytes,at).to_u64()
+                _ => std.bytes.load_u64_le(bytes,at)
+            }
+        }
+    }
+    h.cursor = pos
+    0
+}
+
+// Return (elements, stored bytes) for one row block. These are the
+// formats supported by Raptor's tensor reader. In particular, PTQ1_0 is
+// code 143. Other codes, even formats newer GGML versions recognize,
+// retain an unknown type with a zero-byte descriptor.
+priv fn tensor_block(kind: u64) -> (u64,u64) {
+    match (kind) {
+        0 | 26 => (1,4)       // F32, I32
+        1 | 25 | 30 => (1,2)  // F16, I16, BF16
+        24 => (1,1)           // I8
+        27 | 28 => (1,8)      // I64, F64
+        2 | 20 => (32,18)     // Q4_0, IQ4_NL
+        3 => (32,20)          // Q4_1
+        6 => (32,22)          // Q5_0
+        7 => (32,24)          // Q5_1
+        8 => (32,34)          // Q8_0
+        9 => (32,36)          // Q8_1
+        10 => (256,84)        // Q2_K
+        11 | 21 => (256,110)  // Q3_K, IQ3_S
+        12 => (256,144)       // Q4_K
+        13 => (256,176)       // Q5_K
+        14 => (256,210)       // Q6_K
+        15 => (256,292)       // Q8_K
+        16 => (256,66)        // IQ2_XXS
+        17 => (256,74)        // IQ2_XS
+        18 => (256,98)        // IQ3_XXS
+        19 => (256,50)        // IQ1_S
+        22 => (256,82)        // IQ2_S
+        23 => (256,136)       // IQ4_XS
+        29 => (256,56)        // IQ1_M
+        39 => (32,17)         // MXFP4
+        40 => (64,36)         // NVFP4
+        143 => (128,28)       // PTQ1_0
+        _ => (0,0)
+    }
+}
+
+@export("raptor_tensor_descriptors")
+pub fn tensors(bytes: [u8],size: u64,alignment: u64,mut h: Header,mut table: [Tensor]) -> u32 {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 { return 10 }
+    let pos = h.cursor
+    for i in 0..h.tensors {
+        h.detail = i
+        let start = pos
+        let code = skip_text(bytes,mut pos)
+        if code != 0 { return code }
+        if bytes.len() - pos < 4 || i >= table.len() { return 1 }
+        let dims = std.bytes.load_u32_le(bytes,pos).to_u64()
+        table[i].begin = start + 8
+        table[i].end = pos
+        table[i].dims = dims
+        if dims == 0 || dims > 4 { return 11 }
+        pos += 4
+        if bytes.len() - pos < 8 * dims + 12 { return 1 }
+        let count: u64 = 1
+        for j in 0..4 {
+            let d = if j < dims { std.bytes.load_u64_le(bytes,pos + 8 * j) } else { 1u64 }
+            if d == 0 { return 12 }
+            if count > std.u64.MAX / d { return 13 }
+            count *= d
+            if j == 0 { table[i].x = d }
+            else if j == 1 { table[i].y = d }
+            else if j == 2 { table[i].z = d }
+            else { table[i].w = d }
+        }
+        pos += dims * 8
+        let kind = std.bytes.load_u32_le(bytes,pos).to_u64()
+        let offset = std.bytes.load_u64_le(bytes,pos + 4)
+        table[i].kind = kind
+        table[i].offset = offset
+        pos += 12
+        if offset % alignment != 0 { return 14 }
+        table[i].bytes = 0
+        let (elements,width) = tensor_block(kind)
+        if elements != 0 {
+            if table[i].x % elements != 0 { return 15 }
+            let blocks = count / elements
+            if blocks > std.u64.MAX / width { return 16 }
+            table[i].bytes = blocks * width
+        }
+    }
+    if pos > std.u64.MAX - (alignment - 1) { return 17 }
+    h.data = (pos + (alignment - 1)) / alignment * alignment
+    for i in 0..h.tensors {
+        h.detail = i
+        if table[i].offset > std.u64.MAX - h.data { return 18 }
+        let begin = h.data + table[i].offset
+        if table[i].bytes > std.u64.MAX - begin { return 18 }
+        if begin + table[i].bytes > size { return 19 }
+    }
+    h.cursor = pos
+    0
+}
+
+// Decode directly into the public reader's storage without intermediate
+// boxed scalars. Signed GGUF integers are little-endian two's complement.
+// UINT64 arrays deliberately retain the raw bits in an i64 as in the reader.
+@export("raptor_integer_array")
+pub fn integer_array(bytes: [u8], kind: u64, mut out: [i64]) -> bool {
+    let width = match (kind) {
+        0 | 1 | 7 => 1u64
+        2 | 3 => 2u64
+        4 | 5 => 4u64
+        10 | 11 => 8u64
+        _ => return out.len() == 0 && bytes.len() == 0
+    }
+    if out.len() > bytes.len() / width || out.len() * width != bytes.len() { return false }
+    for i in 0..out.len() {
+        let at = i * width
+        out[i] = match (kind) {
+            0 => bytes[at].to_i64()
+            1 => bytes[at].to_i8().to_i64()
+            2 => std.bytes.load_u16_le(bytes,at).to_i64()
+            3 => std.bytes.load_i16_le(bytes,at).to_i64()
+            4 => std.bytes.load_u32_le(bytes,at).to_i64()
+            5 => std.bytes.load_i32_le(bytes,at).to_i64()
+            7 => if bytes[at] == 0 { 0i64 } else { 1i64 }
+            _ => std.bytes.load_i64_le(bytes,at)
+        }
+    }
+    true
+}
+
+@export("raptor_float_array")
+pub fn float_array(bytes: [u8], kind: u64, mut out: [f64]) -> bool {
+    if kind != 6 && kind != 12 { return false }
+    let width = if kind == 6 { 4u64 } else { 8u64 }
+    if out.len() > bytes.len() / width || out.len() * width != bytes.len() { return false }
+    for i in 0..out.len() {
+        out[i] = if kind == 6 {
+            std.f32.from_bits(std.bytes.load_u32_le(bytes,4*i)).to_f64()
+        } else {
+            std.f64.from_bits(std.bytes.load_u64_le(bytes,8*i))
+        }
+    }
+    true
+}
+
+// Bounded batches keep scratch independent of the size of a tokenizer.
+@export("raptor_string_ends")
+pub fn string_ends(bytes: [u8], mut ends: [u64]) -> bool {
+    let pos: u64 = 0
+    for i in 0..ends.len() {
+        if skip_text(bytes, mut pos) != 0 { return false }
+        ends[i] = pos
+    }
+    true
+}
+
+// GGUF shards are numbered from one in filenames and from zero in metadata.
+@export("raptor_shard")
+pub fn shard(name: [u8], mut part: u32, mut count: u32) -> u64 {
+    if name.len() <= 20 { return 0 }
+    let at = name.len() - 20
+    if name[at] != 45 || !std.bytes.starts_with(name[at+6..name.len()], "-of-") || !std.bytes.ends_with(name, ".gguf") { return 0 }
+    part = 0
+    count = 0
+    for i in 0..5 {
+        let a = name[at+1+i]
+        let b = name[at+10+i]
+        if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) { return 0 }
+        part = 10 * part + (a - 48).to_u32()
+        count = 10 * count + (b - 48).to_u32()
+    }
+    if part == 0 || part > count { return 0 }
+    at
+}
+
+test "GGUF widens signed arrays and checks bounded output" {
+    let ints: Vec<i64> = [0,0]
+    assert integer_array([255,128],1,mut ints)
+    assert ints[0] == -1 && ints[1] == -128
+    assert integer_array([255,0],7,mut ints)
+    assert ints[0] == 1 && ints[1] == 0
+    assert !integer_array([1,0],3,mut ints)
+    let floats: Vec<f64> = [0.0]
+    assert float_array([0,0,128,191],6,mut floats)
+    assert floats[0] == -1.0
+    assert !float_array([0,0,128,191],12,mut floats)
+}
+
+test "GGUF numbered shard suffix validates both part numbers" {
+    let n: u32 = 0
+    let count: u32 = 0
+    assert shard("q-00002-of-00003.gguf",mut n,mut count) == 1
+    assert n == 2 && count == 3
+    assert shard("q-00000-of-00003.gguf",mut n,mut count) == 0
+    assert shard("q-00004-of-00003.gguf",mut n,mut count) == 0
+    assert shard("q-00002-of-00003.gguf.part",mut n,mut count) == 0
+}
+
+test "tensor block dispatch distinguishes quantized and unknown storage" {
+    let (iq_elements,iq_bytes) = tensor_block(18)
+    assert iq_elements == 256 && iq_bytes == 98
+    let (ptq_elements,ptq_bytes) = tensor_block(143)
+    assert ptq_elements == 128 && ptq_bytes == 28
+    let (unknown_elements,unknown_bytes) = tensor_block(std.u32.MAX.to_u64())
+    assert unknown_elements == 0 && unknown_bytes == 0
+}

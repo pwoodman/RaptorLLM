@@ -1,0 +1,50 @@
+namespace raptor
+
+// The target GGML encoding is Q3_K (11). Return zero to preserve the
+// original bytes, including all embedding, KV, output-head and expert data.
+@export("raptor_shrink_tensor")
+pub fn shrink_tensor(name: [u8], rank: u32, cols: u64, rows: u64, source: u64, readable: bool) -> u64 {
+    if !readable || rank != 2 || cols == 0 || rows == 0 || !std.bytes.starts_with(name,"blk.") { return 0 }
+    let pos: u64 = 4
+    while pos < name.len() && std.text.is_ascii_digit(name[pos]) { pos += 1 }
+    if pos == 4 || pos >= name.len() || name[pos] != 46 { return 0 }
+    let key = std.text.from_utf8_slice(name[pos+1..name.len()]) ?? ""
+    match key {
+        "attn_q.weight" | "attn_gate.weight" | "attn_output.weight" | "attn_qkv.weight" |
+        "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight" => {
+            let (elements,width) = tensor_block(11)
+            if cols % elements != 0 { return 0 }
+            let size = (cols / elements).saturating_mul(width).saturating_mul(rows)
+            if size < source { size } else { 0 }
+        },
+        _ => 0,
+    }
+}
+
+// The fit advisor only recommends conversions saving more than five percent.
+@export("raptor_shrink_estimate")
+pub fn shrink_estimate(original: u64, savings: u64) -> u64 {
+    if savings <= original / 20 || savings >= original { return 0 }
+    original - savings
+}
+
+@export("raptor_shrink_suffix")
+pub fn shrink_suffix(raw: [u8]) -> bool {
+    let text = std.text.ascii_lower_str(std.text.from_utf8_slice(raw) ?? "")
+    if text == "f16" || text == "bf16" || text == "f32" { return true }
+    let part = std.bytes.of_str(text)
+    if part.len() < 3 { return false }
+    if text.starts_with("iq") { return std.text.is_ascii_digit(part[2]) }
+    text.starts_with("q") && std.text.is_ascii_digit(part[1]) && text.contains("_")
+}
+
+test "Q3_K projection selection, byte savings and block boundaries" {
+    let key = std.bytes.of_str("blk.13.ffn_down.weight")
+    assert shrink_tensor(key,2,512,4,1024,true) == 880
+    assert shrink_tensor(key,2,512,4,880,true) == 0
+    assert shrink_tensor(key,2,511,4,1024,true) == 0
+    assert shrink_tensor(key,2,512,std.u64.MAX,std.u64.MAX,true) == 0
+    assert shrink_tensor("blk.3.attn_v.weight",2,512,4,1024,true) == 0
+    assert shrink_estimate(100,5) == 0 && shrink_estimate(100,6) == 94
+    assert shrink_suffix("iQ3_s") && !shrink_suffix("Qwen3")
+}

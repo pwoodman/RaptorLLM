@@ -1,6 +1,4 @@
-//! Chat attachments kept on the server for the web UI: the browser's storage is a few MB, a PDF or a recording is more.
-//! Content-addressed (`PUT` returns the SHA-256 of the body, which is the id), stored as plain files next to the
-//! models. The server never interprets them; the page stores a data URL.
+//! Content-addressed attachments shared by the native desktop and server.
 use crate::*;
 use axum::body::Bytes;
 use axum::extract::{Path as AxPath, State};
@@ -19,10 +17,7 @@ const STORE_CAP_BYTES: u64 = 4 << 30;
 static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn store_dir(st: &AppState) -> Option<PathBuf> {
-    st.cfg
-        .models_dirs
-        .first()
-        .map(|d| crate::legacy::profile_path(d, ".raptor-attachments"))
+    st.cfg.models_dirs.first().map(|root| root.join(".raptor-attachments"))
 }
 
 fn valid_id(id: &str) -> bool {

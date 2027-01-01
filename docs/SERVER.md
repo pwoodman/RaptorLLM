@@ -13,10 +13,11 @@ parts as one file. Opening a later part, or a model with a part missing, is refu
 ```
 
 All options and environment variables are listed in [CONFIGURATION.md](CONFIGURATION.md).
-The 2.0 server retains temporary aliases for prior administrative routes,
-environment variables, model-list metadata and the fleet header. Canonical
-settings and headers take precedence when both are supplied. See the
-[naming policy](NAMING.md) and [profile migration](DESKTOP.md#files-and-compatibility).
+Use `/v1/raptor/` for administration, `x-raptor-tier` for fleet selection and
+the `raptor` field in model listings. The server reads `RAPTOR_` variables only
+for these product settings. Before upgrading, migrate any authentication keys
+and model directory overrides using the [upgrade guide](NAMING.md#upgrading-clients-and-profiles).
+See also [profile backup and recovery](DESKTOP.md#files-and-compatibility).
 
 ## Endpoints
 
@@ -42,7 +43,7 @@ settings and headers take precedence when both are supplied. See the
 | `GET` | `/health` | Liveness check |
 | `GET` | `/v1/raptor/hf/search?q=&sort=` | Hugging Face GGUF repositories (`sort`: `downloads`, `likes`, `trendingScore`, `lastModified`) |
 | `GET` | `/v1/raptor/hf/files?repo=owner/name` | A repository's GGUF files: size, quantization, kind (`model`, `mmproj`, `split`), already downloaded |
-| `GET` | `/v1/raptor/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what the web page and `raptor-cli chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
+| `GET` | `/v1/raptor/starter` | Two or three tested models chosen for this PC (`best`, `middle`, `light`) with repository, files, size and fit report; what desktop setup and `raptor-cli chat` offer when there is no model. Counts the memory the PC normally has free, not what a game holds right now (`vram_busy_bytes`). Needs no network |
 | `GET` | `/v1/raptor/hf/fit?repo=owner/name` | How each model file would load here (VRAM/RAM split, KV cache, context; `&ctx=N`, default `--max-ctx`). Reads one file's header, not the weights; the other quantizations are estimated from it (`exact: false`) |
 | `POST` | `/v1/raptor/hf/download` | `{"repo", "files": [paths]}`: queue a download into the models folder |
 | `GET` | `/v1/raptor/hf/downloads` | Download jobs with progress; `POST .../downloads/{id}/cancel`, `POST .../downloads/{id}/resume` (a failed, cancelled or interrupted job again, from its partial files), `POST .../downloads/clear`. The list is kept in `.raptor-downloads.json` in the models folder: after a restart, jobs that were going show as `interrupted` and wait for Resume |
@@ -83,7 +84,7 @@ new key and, in OpenCode, its default selection; it leaves the older provider.
 timeout is returned as a typed `timeout` error; disconnecting a client requests cancellation. Checks are
 cooperative: model loading, input preparation, image encoding and already-submitted GPU work can remain
 uninterruptible until their current operation completes. In particular, the deadline is not a promise that the
-HTTP response or GPU work ends at that instant. For bridged and fleet chat, cancellation or a deadline stops
+HTTP response or GPU work ends at that instant. For fleet chat, cancellation or a deadline stops
 the local forwarding future or closes the local stream and returns a typed error; it cannot guarantee the
 upstream provider stops computing. Fleet chat is buffered and cannot preserve text it has not sent yet.
 Stop latency, cleanup and both approved models still need runtime verification.
@@ -123,17 +124,14 @@ empty `delta` and `logprobs.content`, sent as tokens are decoded (slightly ahead
 hold back; on single-slot models all of them come once decoding ends). Speculative decoding is off by default for such a
 request. The experimental solo opt-in is described in [configuration](CONFIGURATION.md).
 
-**Bridged models** (llama.cpp): `stream: true` is relayed live from llama-server's own SSE, token by token.
-
 **Seed, `n`, images.** `seed` (chat and completions) makes sampled replies reproducible. `n` (1-16,
 non-streaming only) returns several choices, run as concurrent requests with seeds `seed`, `seed + 1`,
 ...; `n > 1` with `stream` is rejected. Image parts in messages (`image_url`, `input_image`, Anthropic
-`image`) get a 400 on native models instead of being dropped silently, except vision models (below); bridged models
-still receive them.
+`image`) get a 400 on native models instead of being dropped silently, except vision models (below).
 
 **Images (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer; native).** A decoder that has its vision `mmproj-*.gguf` in the same
 directory is served by the native engine with image input (on by default; `--native-vision false` / `RAPTOR_NATIVE_VISION=0`
-keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
+disables native image input). The decoder runs on Vulkan, HIP or the CPU (`--backend`); the vision encoder runs
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
 1.9B-parameter encoder takes ~1.1 s for a 286-token image and ~2.6 s for 512, ~1.5 s / ~3.6 s when the decoder has filled
 VRAM and its weights stay in host memory, versus ~25 s / ~47 s on 12 CPU threads) and
@@ -175,7 +173,7 @@ have no audio encoder (400).
 **Documents (every model).** Chat messages can carry documents: OpenAI `file` parts
 (`{"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}}`), Responses-style
 `input_file` parts, and Anthropic `document` blocks (`base64` or `text` sources). The server extracts their text and puts
-it in the message as `<document name="...">...</document>`, so native and bridged models read it like typed text. PDF
+it in the message as `<document name="...">...</document>`, so native models read it like typed text. PDF
 (the text layer, with `[page N]` markers; a scanned PDF, which has none, is sent to a vision model as the image of each page, the first 8: JPEG scans pass through, Flate / LZW pixel data in gray, RGB, CMYK or indexed colour is re-encoded as PNG; CCITT fax, JBIG2 and JPEG 2000 scans are a 400 naming the format, and a model without image input is a 400 saying so); Word / Excel / PowerPoint (DOCX with
 tables, XLSX as `[sheet NAME]` blocks of tab-separated rows with stored values, PPTX as `[slide N]` blocks with speaker
 notes) and the OpenDocument equivalents (ODT, ODS, ODP); EPUB (chapters in reading order); RTF (code pages, Unicode);
@@ -310,14 +308,12 @@ overrides the saved value at startup.
 
 ## Other model sources
 
-- **llama.cpp bridge.** Models whose architecture RaptorLLM does not implement natively are served by
-  a `llama-server` child process started on demand (from `$LLAMA_CPP_DIR/build/bin`, default
-  `~/llama.cpp`), configured from the preset file. Requests are forwarded with all their fields.
+- Unsupported local architectures are listed in the catalog and rejected on load. No helper server is launched.
 - **Fleet.** Requests with the header `x-raptor-tier: fleet` or a model name starting with `fleet:`
   are forwarded to a mergen fleet server (`MERGEN_SERVER_URL`,
   default `127.0.0.1:8088`).
 
-Both bridges relay streaming requests live from the upstream server's own SSE stream, token by token.
+Fleet requests relay streaming responses from the upstream server.
 
 ## Running as a service
 

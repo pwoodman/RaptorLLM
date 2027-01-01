@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+blood = ["dep:raptor-blood", "raptor-engine/blood", "raptor-federation/blood", "raptor-sysfs/blood"]
+
 [dependencies]
-# Text from documents attached to chat messages (PDF; DOCX through flate2).
+raptor-blood = { workspace = true, optional = true }
+# Attachment decoding. Restrict Office and EPUB archives to stored and deflated parts.
+percent-encoding = "2.3"
+quick-xml = { version = "0.41", features = ["escape-html"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 pdf-extract = "0.12.1"
 # Page images of scanned PDFs (the parser pdf-extract is built on).
 lopdf = { version = "0.42", default-features = false }

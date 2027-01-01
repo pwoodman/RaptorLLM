@@ -1,365 +1,462 @@
-//! Log-mel spectrograms: Whisper's (also Qwen3-ASR's) and NeMo's (Parakeet, Cohere Transcribe).
-
+//! Speech feature extraction at 16 kHz. Rust parallelizes independent
+//! frames and supplies power spectra for the two model-specific plans.
 use rayon::prelude::*;
+#[cfg(test)]
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
-/// Samples from one frame to the next (10 ms).
 const HOP: usize = 160;
+const WIDTH: usize = 400;
+const QWEN_BANDS: usize = 128;
 
-fn hz_to_mel_slaney(hz: f64) -> f64 {
-    let f_min = 0.0;
-    let f_sp = 200.0 / 3.0;
-    let min_log_hz = 1000.0;
-    let min_log_mel = (min_log_hz - f_min) / f_sp;
-    let logstep = (6.4f64).ln() / 27.0;
-    if hz >= min_log_hz {
-        min_log_mel + (hz / min_log_hz).ln() / logstep
-    } else {
-        (hz - f_min) / f_sp
+type Complex = (f32, f32);
+
+fn rotation(index: usize, period: usize) -> Complex {
+    let angle = std::f64::consts::TAU * index as f64 / period as f64;
+    (angle.cos() as f32, -(angle.sin() as f32))
+}
+
+#[inline]
+fn rotate((x, y): Complex, (c, s): Complex) -> Complex {
+    (x * c - y * s, x * s + y * c)
+}
+
+#[inline]
+fn power((x, y): Complex) -> f32 {
+    x * x + y * y
+}
+
+// Both transforms finish with the same radix-two stages on bit-reversed input.
+fn butterflies(data: &mut [Complex], roots: &[Complex]) {
+    debug_assert_eq!(roots.len() * 2, data.len());
+    let mut distance = 1;
+    while distance < data.len() {
+        let stride = roots.len() / distance;
+        for group in data.chunks_exact_mut(2 * distance) {
+            let (upper, lower) = group.split_at_mut(distance);
+            for (i, (a, b)) in upper.iter_mut().zip(lower).enumerate() {
+                let (real, imag) = rotate(*b, roots[i * stride]);
+                *b = (a.0 - real, a.1 - imag);
+                *a = (a.0 + real, a.1 + imag);
+            }
+        }
+        distance *= 2;
     }
 }
 
-fn mel_to_hz_slaney(mel: f64) -> f64 {
-    let f_min = 0.0;
-    let f_sp = 200.0 / 3.0;
-    let min_log_hz = 1000.0;
-    let min_log_mel = (min_log_hz - f_min) / f_sp;
-    let logstep = (6.4f64).ln() / 27.0;
-    if mel >= min_log_mel {
-        min_log_hz * (logstep * (mel - min_log_mel)).exp()
-    } else {
-        f_min + f_sp * mel
-    }
-}
-
-/// Precomputed twiddle tables for a 400-point real FFT factorized as 25 x 16 (Cooley-Tukey).
 struct Fft400Tables {
-    /// cos/sin(2*pi*k1*n1/25) for k1 in 1..=12, n1 in 0..25
-    c25: [[f32; 25]; 12],
-    s25: [[f32; 25]; 12],
-    /// cos/sin(2*pi*q/400) for q in 0..400 (inter-stage twiddles W_400^{k1*n2})
-    c400: [f32; 400],
-    s400: [f32; 400],
-    /// cos/sin(2*pi*k/16) for k in 0..8 (16-pt radix-2 FFT twiddles)
-    c16: [f32; 8],
-    s16: [f32; 8],
+    harmonics: [[Complex; 25]; 12],
+    mix: [Complex; 400],
+    roots: [Complex; 8],
 }
 
 impl Fft400Tables {
     fn get() -> &'static Self {
-        use std::sync::OnceLock;
-        static TABLES: OnceLock<Fft400Tables> = OnceLock::new();
-        TABLES.get_or_init(|| {
-            let mut c25 = [[0.0f32; 25]; 12];
-            let mut s25 = [[0.0f32; 25]; 12];
-            for k1 in 1..=12 {
-                for n1 in 0..25 {
-                    let a = 2.0 * std::f64::consts::PI * (k1 * n1) as f64 / 25.0;
-                    c25[k1 - 1][n1] = a.cos() as f32;
-                    s25[k1 - 1][n1] = a.sin() as f32;
-                }
-            }
-            let mut c400 = [0.0f32; 400];
-            let mut s400 = [0.0f32; 400];
-            for q in 0..400 {
-                let a = 2.0 * std::f64::consts::PI * q as f64 / 400.0;
-                c400[q] = a.cos() as f32;
-                s400[q] = a.sin() as f32;
-            }
-            let mut c16 = [0.0f32; 8];
-            let mut s16 = [0.0f32; 8];
-            for k in 0..8 {
-                let a = 2.0 * std::f64::consts::PI * k as f64 / 16.0;
-                c16[k] = a.cos() as f32;
-                s16[k] = a.sin() as f32;
-            }
-            Self {
-                c25,
-                s25,
-                c400,
-                s400,
-                c16,
-                s16,
-            }
+        static TABLE: OnceLock<Fft400Tables> = OnceLock::new();
+        TABLE.get_or_init(|| Self {
+            harmonics: std::array::from_fn(|k| std::array::from_fn(|j| rotation((k + 1) * j, 25))),
+            mix: std::array::from_fn(|i| rotation(i, 400)),
+            roots: std::array::from_fn(|i| rotation(i, 16)),
         })
     }
 
-    /// Computes `|DFT(x)[k]|^2` for `k = 0..201` on stack buffers via 25x16 Cooley-Tukey FFT.
-    fn mag2(&self, x: &[f32; 400], mag2: &mut [f32; 201]) {
-        const BITREV16: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
-        // Step 1: 16 real 25-point DFTs (Hermitian symmetry: only k1 = 0..=12 computed).
-        let mut yr = [[0.0f32; 16]; 25];
-        let mut yi = [[0.0f32; 16]; 25];
-        for n2 in 0..16 {
-            let mut col = [0.0f32; 25];
-            let mut sum = 0.0f32;
-            for n1 in 0..25 {
-                let v = x[16 * n1 + n2];
-                col[n1] = v;
-                sum += v;
+    // Factor 400 = 25 x 16. Accumulate the sixteen strided real DFTs
+    // together, reconstruct negative frequencies by conjugation, then
+    // combine each harmonic with a short FFT.
+    fn mag2(&self, frame: &[f32; WIDTH], spectrum: &mut [f32; 201]) {
+        let mut partial = [[(0.0f32, 0.0f32); 16]; 13];
+        for (j, chunk) in frame.chunks_exact(16).enumerate() {
+            for (sum, &sample) in partial[0].iter_mut().zip(chunk) {
+                sum.0 += sample;
             }
-            yr[0][n2] = sum;
-            for k1 in 1..=12 {
-                let cc = &self.c25[k1 - 1];
-                let ss = &self.s25[k1 - 1];
-                let (mut r, mut im) = (0.0f32, 0.0f32);
-                for n1 in 0..25 {
-                    let v = col[n1];
-                    r += v * cc[n1];
-                    im -= v * ss[n1];
+            for (row, kernel) in partial[1..].iter_mut().zip(&self.harmonics) {
+                let (c, s) = kernel[j];
+                for (sum, &sample) in row.iter_mut().zip(chunk) {
+                    sum.0 += sample * c;
+                    sum.1 += sample * s;
                 }
-                yr[k1][n2] = r;
-                yi[k1][n2] = im;
-                yr[25 - k1][n2] = r;
-                yi[25 - k1][n2] = -im;
             }
         }
-        // Step 2: 25 twiddle-multiplied 16-point radix-2 FFTs.
-        for k1 in 0..25 {
-            let mut re = [0.0f32; 16];
-            let mut im = [0.0f32; 16];
-            for n2 in 0..16 {
-                let q = (k1 * n2) % 400;
-                let wr = self.c400[q];
-                let wi = -self.s400[q];
-                let a = yr[k1][n2];
-                let b = yi[k1][n2];
-                let idx = BITREV16[n2];
-                re[idx] = a * wr - b * wi;
-                im[idx] = a * wi + b * wr;
+        for k in 0..25 {
+            let mut block = [(0.0, 0.0); 16];
+            let row = &partial[k.min(25 - k)];
+            for (j, &(x, mut y)) in row.iter().enumerate() {
+                if k > 12 {
+                    y = -y;
+                }
+                block[j.reverse_bits() >> (usize::BITS - 4)] = rotate((x, y), self.mix[k * j]);
             }
-            let mut half = 1usize;
-            while half < 16 {
-                let len = half << 1;
-                let step = 16 / len;
-                let mut base = 0usize;
-                while base < 16 {
-                    for k in 0..half {
-                        let q = k * step;
-                        let wr = self.c16[q];
-                        let wi = -self.s16[q];
-                        let i = base + k;
-                        let j = i + half;
-                        let tr = wr * re[j] - wi * im[j];
-                        let ti = wr * im[j] + wi * re[j];
-                        re[j] = re[i] - tr;
-                        im[j] = im[i] - ti;
-                        re[i] += tr;
-                        im[i] += ti;
+            butterflies(&mut block, &self.roots);
+            for (slot, value) in spectrum[k..].iter_mut().step_by(25).zip(block) {
+                *slot = power(value);
+            }
+        }
+    }
+}
+
+fn spectrum512(frame: &[f32; WIDTH]) -> [f32; 257] {
+    static ROOTS: OnceLock<[Complex; 256]> = OnceLock::new();
+    let roots = ROOTS.get_or_init(|| std::array::from_fn(|i| rotation(i, 512)));
+    let mut data = [(0.0, 0.0); 512];
+    for (index, &sample) in frame.iter().enumerate() {
+        let centered = index + (512 - WIDTH) / 2;
+        data[centered.reverse_bits() >> (usize::BITS - 9)].0 = sample;
+    }
+    butterflies(&mut data, roots);
+    std::array::from_fn(|k| power(data[k]))
+}
+
+struct Plan {
+    nemo: bool,
+    taps: [f32; WIDTH],
+    weights: Vec<f32>,
+    ranges: Vec<u64>,
+}
+
+impl Plan {
+    fn new(bands: usize, nemo: bool) -> Self {
+        let fft = if nemo { 512 } else { WIDTH };
+        let mut plan = Self {
+            nemo,
+            taps: [0.0; WIDTH],
+            weights: vec![0.0; bands * (fft / 2 + 1)],
+            ranges: vec![0; bands * 2],
+        };
+        features::prepare(&mut plan, fft);
+        plan
+    }
+
+    fn extract(&self, samples: &[f32], index: usize, row: &mut [f32]) {
+        let mut frame = [0.0; WIDTH];
+        features::frame(self, samples, index * HOP, &mut frame);
+        if self.nemo {
+            features::bands(self, &spectrum512(&frame), row);
+        } else {
+            let mut spectrum = [0.0; 201];
+            Fft400Tables::get().mag2(&frame, &mut spectrum);
+            features::bands(self, &spectrum, row);
+        }
+        // Use the host FFT's scalar math for both builds. Different C library
+        // logarithms can change NeMo's variance for nearly silent bands.
+        for value in row {
+            *value = if self.nemo { value.ln() } else { value.log10() };
+        }
+    }
+}
+
+#[cfg(feature = "blood")]
+mod features {
+    use super::{Plan, WIDTH};
+    unsafe extern "C" {
+        fn raptor_audio_plan(fft: u64, taps: *mut f32, nt: usize, weights: *mut f32, nw: usize, ranges: *mut u64, nr: usize) -> bool;
+        fn raptor_audio_frame(
+            samples: *const f32,
+            n: usize,
+            center: u64,
+            nemo: bool,
+            taps: *const f32,
+            nt: usize,
+            out: *mut f32,
+            no: usize,
+        ) -> bool;
+        fn raptor_audio_bands(
+            power: *const f32,
+            np: usize,
+            weights: *const f32,
+            nw: usize,
+            ranges: *const u64,
+            nr: usize,
+            row: *mut f32,
+            nm: usize,
+        ) -> bool;
+        fn raptor_audio_standardize(rows: *mut f32, len: usize, bands: u64) -> bool;
+        fn raptor_audio_pack(rows: *const f32, len: usize, peak: f32, out: *mut f32, capacity: usize) -> bool;
+    }
+
+    // Each borrowed slice stays live for one call, output slices are exclusive.
+    fn checked(success: bool) {
+        assert!(raptor_blood::checked(success), "invalid audio feature shape");
+    }
+
+    pub(super) fn prepare(p: &mut Plan, fft: usize) {
+        checked(unsafe {
+            raptor_audio_plan(
+                fft as u64,
+                p.taps.as_mut_ptr(),
+                WIDTH,
+                p.weights.as_mut_ptr(),
+                p.weights.len(),
+                p.ranges.as_mut_ptr(),
+                p.ranges.len(),
+            )
+        });
+    }
+
+    pub(super) fn frame(p: &Plan, x: &[f32], center: usize, out: &mut [f32; WIDTH]) {
+        checked(unsafe {
+            raptor_audio_frame(
+                x.as_ptr(),
+                x.len(),
+                center as u64,
+                p.nemo,
+                p.taps.as_ptr(),
+                WIDTH,
+                out.as_mut_ptr(),
+                WIDTH,
+            )
+        });
+    }
+
+    pub(super) fn bands(p: &Plan, power: &[f32], out: &mut [f32]) {
+        checked(unsafe {
+            raptor_audio_bands(
+                power.as_ptr(),
+                power.len(),
+                p.weights.as_ptr(),
+                p.weights.len(),
+                p.ranges.as_ptr(),
+                p.ranges.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        });
+    }
+
+    pub(super) fn standardize(rows: &mut [f32], bands: usize) {
+        checked(unsafe { raptor_audio_standardize(rows.as_mut_ptr(), rows.len(), bands as u64) });
+    }
+
+    pub(super) fn pack(rows: &[f32], peak: f32, out: &mut [f32]) {
+        checked(unsafe { raptor_audio_pack(rows.as_ptr(), rows.len(), peak, out.as_mut_ptr(), out.len()) });
+    }
+}
+
+#[cfg(not(feature = "blood"))]
+mod features {
+    use super::{Plan, QWEN_BANDS, WIDTH};
+
+    pub(super) fn prepare(p: &mut Plan, fft: usize) {
+        for (i, tap) in p.taps.iter_mut().enumerate() {
+            *tap = if p.nemo {
+                let phase = std::f64::consts::TAU * i as f64 / (WIDTH - 1) as f64;
+                (0.5 - 0.5 * phase.cos()) as f32
+            } else {
+                let phase = std::f32::consts::TAU * i as f32 / WIDTH as f32;
+                0.5 * (1.0 - phase.cos())
+            };
+        }
+        let bins = fft / 2 + 1;
+        let bands = p.ranges.len() / 2;
+        let slope = 200.0 / 3.0;
+        let knee = 1000.0 / slope;
+        let log_step = 6.4f64.ln() / 27.0;
+        let top = knee + 8.0f64.ln() / log_step;
+        let edges: Vec<_> = (0..bands + 2)
+            .map(|i| {
+                let position = top * i as f64 / (bands + 1) as f64;
+                if position < knee {
+                    slope * position
+                } else {
+                    1000.0 * ((position - knee) * log_step).exp()
+                }
+            })
+            .collect();
+        for ((row, interval), edge) in p
+            .weights
+            .chunks_exact_mut(bins)
+            .zip(p.ranges.chunks_exact_mut(2))
+            .zip(edges.windows(3))
+        {
+            let norm = 2.0 / (edge[2] - edge[0]);
+            for (k, weight) in row.iter_mut().enumerate() {
+                let hz = k as f64 * 16000.0 / fft as f64;
+                let up = (hz - edge[0]) / (edge[1] - edge[0]);
+                let down = (edge[2] - hz) / (edge[2] - edge[1]);
+                *weight = (norm * up.min(down).max(0.0)) as f32;
+            }
+            interval[0] = row.iter().position(|x| *x > 0.0).unwrap_or_default() as u64;
+            interval[1] = row.iter().rposition(|x| *x > 0.0).map_or(0, |k| k as u64 + 1);
+        }
+    }
+
+    pub(super) fn frame(p: &Plan, x: &[f32], center: usize, out: &mut [f32; WIDTH]) {
+        for (i, dst) in out.iter_mut().enumerate() {
+            let at = (center + i).checked_sub(WIDTH / 2);
+            let sample = match at {
+                Some(k) if k < x.len() => {
+                    if p.nemo && k > 0 {
+                        x[k] - 0.97 * x[k - 1]
+                    } else {
+                        x[k]
                     }
-                    base += len;
                 }
-                half = len;
+                _ if p.nemo => 0.0,
+                Some(k) => (2 * x.len()).checked_sub(k + 2).map_or(0.0, |j| x[j]),
+                None => x.get(WIDTH / 2 - center - i).copied().unwrap_or_default(),
+            };
+            *dst = sample * p.taps[i];
+        }
+    }
+
+    pub(super) fn bands(p: &Plan, power: &[f32], out: &mut [f32]) {
+        let dense = !p.nemo && power.iter().any(|v| !v.is_finite());
+        for ((value, weights), limits) in out
+            .iter_mut()
+            .zip(p.weights.chunks_exact(power.len()))
+            .zip(p.ranges.chunks_exact(2))
+        {
+            let range = if dense {
+                0..power.len()
+            } else {
+                limits[0] as usize..limits[1] as usize
+            };
+            let energy: f32 = range.map(|i| weights[i] * power[i]).sum();
+            *value = if p.nemo { energy + 1.0 / 16777216.0 } else { energy.max(1e-10) };
+        }
+    }
+
+    pub(super) fn standardize(rows: &mut [f32], bands: usize) {
+        let count = (rows.len() / bands) as f64;
+        for index in 0..bands {
+            let mean = rows[index..].iter().step_by(bands).map(|&x| x as f64).sum::<f64>() / count;
+            let variance = rows[index..]
+                .iter()
+                .step_by(bands)
+                .map(|&x| {
+                    let d = x as f64 - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (count - 1.0).max(1.0);
+            let inv = 1.0 / (variance.sqrt() + 1e-5);
+            for x in rows[index..].iter_mut().step_by(bands) {
+                *x = ((*x as f64 - mean) * inv) as f32;
             }
-            for k2 in 0..16 {
-                let k = k1 + 25 * k2;
-                if k <= 200 {
-                    mag2[k] = re[k2] * re[k2] + im[k2] * im[k2];
-                }
+        }
+    }
+
+    pub(super) fn pack(rows: &[f32], peak: f32, out: &mut [f32]) {
+        let stride = out.len() / QWEN_BANDS;
+        for (band, target) in out.chunks_exact_mut(stride).enumerate() {
+            for (dst, &x) in target.iter_mut().zip(rows[band..].iter().step_by(QWEN_BANDS)) {
+                *dst = (x.max(peak - 8.0) + 4.0) / 4.0;
             }
         }
     }
 }
 
-/// Slaney mel filterbank for 16 kHz audio: `[n_mel][n_fft / 2 + 1]`.
-pub(crate) fn mel_filters(n_mel: usize, n_fft: usize) -> Vec<f32> {
-    let bins = n_fft / 2 + 1;
-    let mel_min = hz_to_mel_slaney(0.0);
-    let mel_max = hz_to_mel_slaney(8000.0);
-    let mel_pts: Vec<f64> = (0..n_mel + 2)
-        .map(|i| mel_to_hz_slaney(mel_min + (mel_max - mel_min) * i as f64 / (n_mel + 1) as f64))
-        .collect();
-    let mut fb = vec![0f32; n_mel * bins];
-    for m in 0..n_mel {
-        let (f_l, f_c, f_r) = (mel_pts[m], mel_pts[m + 1], mel_pts[m + 2]);
-        let enorm = 2.0 / (f_r - f_l);
-        for k in 0..bins {
-            let f = k as f64 * 16000.0 / n_fft as f64;
-            let lo = (f - f_l) / (f_c - f_l);
-            let hi = (f_r - f) / (f_r - f_c);
-            fb[m * bins + k] = (lo.min(hi).max(0.0) * enorm) as f32;
-        }
-    }
-    fb
+// A nonempty Whisper recording includes the final centered frame.
+fn whisper_frames(samples: &[f32]) -> usize {
+    samples.len() / HOP + usize::from(!samples.is_empty())
 }
 
-/// Log10 mel spectrogram as Whisper computes it (25 ms Hann windows every 10 ms, Slaney mel bands): `[frames][n_mel]`.
 pub(crate) fn log_mel_frames(samples: &[f32], n_mel: usize) -> Vec<Vec<f32>> {
-    const N_FFT: usize = 400;
-    const HOP: usize = 160;
-    const N_BINS: usize = N_FFT / 2 + 1;
-
     if samples.is_empty() {
         return Vec::new();
     }
-    let pad = N_FFT / 2;
-    let mut padded = vec![0f32; samples.len() + 2 * pad];
-    for i in 0..pad {
-        let src = pad - i;
-        padded[i] = if src < samples.len() { samples[src] } else { 0.0 };
-    }
-    padded[pad..pad + samples.len()].copy_from_slice(samples);
-    for i in 0..pad {
-        let src = samples.len() as isize - 2 - i as isize;
-        padded[pad + samples.len() + i] = if src >= 0 { samples[src as usize] } else { 0.0 };
-    }
-
-    // Periodic Hann window
-    let hann: Vec<f32> = (0..N_FFT)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / N_FFT as f32).cos()))
-        .collect();
-
-    let fb = mel_filters(n_mel, N_FFT);
-    let fft400 = Fft400Tables::get();
-
-    let n_frames_full = if padded.len() >= N_FFT {
-        (padded.len() - N_FFT) / HOP + 1
-    } else {
-        0
-    };
-    let n_eff = n_frames_full.min(samples.len() / HOP + 1);
-    if n_eff == 0 {
-        return Vec::new();
-    }
-
-    // Compute power spectrum -> mel -> log10 in parallel across frames
-    (0..n_eff)
+    let plan = Plan::new(n_mel, false);
+    (0..whisper_frames(samples))
         .into_par_iter()
-        .map(|f| {
-            let off = f * HOP;
-            let mut win = [0f32; N_FFT];
-            for n in 0..N_FFT {
-                win[n] = padded[off + n] * hann[n];
-            }
-            let mut mag2 = [0f32; N_BINS];
-            fft400.mag2(&win, &mut mag2);
-            let mut mel = vec![0f32; n_mel];
-            for m in 0..n_mel {
-                let row = &fb[m * N_BINS..(m + 1) * N_BINS];
-                let mut s = 0f32;
-                for k in 0..N_BINS {
-                    s += row[k] * mag2[k];
-                }
-                mel[m] = s.max(1e-10).log10();
-            }
-            mel
+        .map(|i| {
+            let mut row = vec![0.0; n_mel];
+            plan.extract(samples, i, &mut row);
+            row
         })
         .collect()
 }
 
-/// Computes Whisper/Qwen3A-compatible 128-bin log-mel spectrogram windows (`[n_mel=128, n_frames_padded]`, multiple of 100).
-pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
-    const N_MEL: usize = 128;
-    const CHUNK: usize = 100;
-    const WINDOW: usize = 800;
-
-    let frame_mels = log_mel_frames(samples, N_MEL);
-    let n_eff = frame_mels.len();
-    let mut mmax = f32::NEG_INFINITY;
-    for fm in &frame_mels {
-        for &v in fm {
-            if v > mmax {
-                mmax = v;
-            }
-        }
-    }
-    let floor = mmax - 8.0;
-
-    // Split into <=800-frame windows padded to multiple of 100 frames
-    let mut windows = Vec::new();
-    let mut off = 0usize;
-    while off < n_eff {
-        let win_eff = WINDOW.min(n_eff - off);
-        let n_chunks = win_eff.div_ceil(CHUNK);
-        let n_pad = n_chunks * CHUNK;
-        let mut data = vec![0f32; N_MEL * n_pad];
-        for t in 0..win_eff {
-            let fm = &frame_mels[off + t];
-            for m in 0..N_MEL {
-                data[m * n_pad + t] = (fm[m].max(floor) + 4.0) / 4.0;
-            }
-        }
-        windows.push((data, n_pad));
-        off += WINDOW;
-    }
-    windows
+fn recording(samples: &[f32], bands: usize, nemo: bool, frames: usize) -> Vec<f32> {
+    let plan = Plan::new(bands, nemo);
+    let mut rows = vec![0.0; frames * bands];
+    rows.par_chunks_exact_mut(bands)
+        .enumerate()
+        .for_each(|(i, row)| plan.extract(samples, i, row));
+    rows
 }
 
-/// Log-mel frames as NeMo computes them (pre-emphasis, 25 ms windows every 10 ms, each band normalized over the
-/// recording): `[frames][n_mel]` and the number of frames.
+/// Each Qwen block is 128 bands by at most 800 time steps, padded in hundreds.
+pub fn compute_qwen3a_mel_windows(samples: &[f32]) -> Vec<(Vec<f32>, usize)> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let rows = recording(samples, QWEN_BANDS, false, whisper_frames(samples));
+    let peak = rows.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    rows.chunks(QWEN_BANDS * 800)
+        .map(|chunk| {
+            let padded = (chunk.len() / QWEN_BANDS).div_ceil(100) * 100;
+            let mut block = vec![0.0; QWEN_BANDS * padded];
+            features::pack(chunk, peak, &mut block);
+            (block, padded)
+        })
+        .collect()
+}
+
 pub(crate) fn nemo_log_mel(samples: &[f32], n_mel: usize) -> (Vec<f32>, usize) {
-    const N: usize = 512;
-    const WIN: usize = 400;
-    const BINS: usize = N / 2 + 1;
-    let n = samples.len() / HOP;
-    if n == 0 {
+    let frames = samples.len() / HOP;
+    if frames == 0 || n_mel == 0 {
         return (Vec::new(), 0);
     }
-    let x: Vec<f32> = (0..samples.len())
-        .map(|i| if i == 0 { samples[0] } else { samples[i] - 0.97 * samples[i - 1] })
-        .collect();
-    let tau = 2.0 * std::f64::consts::PI;
-    let hann: Vec<f32> = (0..WIN)
-        .map(|i| (0.5 - 0.5 * (tau * i as f64 / (WIN - 1) as f64).cos()) as f32)
-        .collect();
-    let tw: Vec<(f32, f32)> = (0..N / 2)
-        .map(|i| {
-            let a = -tau * i as f64 / N as f64;
-            (a.cos() as f32, a.sin() as f32)
-        })
-        .collect();
-    let fb = mel_filters(n_mel, N);
-    // First and last bin of each band.
-    let span: Vec<(usize, usize)> = fb
-        .chunks_exact(BINS)
-        .map(|r| {
-            let a = r.iter().position(|v| *v > 0.0).unwrap_or(0);
-            (a, r.iter().rposition(|v| *v > 0.0).map_or(a, |b| b + 1))
-        })
-        .collect();
-    let mut mel = vec![0f32; n * n_mel];
-    mel.par_chunks_mut(n_mel).enumerate().for_each(|(f, out)| {
-        // The window is centred on sample `f * HOP`; outside the recording is silence.
-        let mut c = [(0f32, 0f32); N];
-        for (i, h) in hann.iter().enumerate() {
-            if let Some(v) = (f * HOP + i).checked_sub(WIN / 2).and_then(|p| x.get(p)) {
-                let at = (N - WIN) / 2 + i;
-                c[(at as u32).reverse_bits() as usize >> (32 - N.trailing_zeros())].0 = v * h;
-            }
-        }
-        let mut half = 1;
-        while half < N {
-            for s in (0..N).step_by(2 * half) {
-                for j in 0..half {
-                    let (wr, wi) = tw[j * (N / 2 / half)];
-                    let (a, b) = (c[s + j], c[s + j + half]);
-                    let t = (b.0 * wr - b.1 * wi, b.0 * wi + b.1 * wr);
-                    c[s + j] = (a.0 + t.0, a.1 + t.1);
-                    c[s + j + half] = (a.0 - t.0, a.1 - t.1);
-                }
-            }
-            half *= 2;
-        }
-        for (m, o) in out.iter_mut().enumerate() {
-            let (a, b) = span[m];
-            let e: f32 = (a..b).map(|k| fb[m * BINS + k] * (c[k].0 * c[k].0 + c[k].1 * c[k].1)).sum();
-            *o = (e + 2f32.powi(-24)).ln();
-        }
-    });
-    for m in 0..n_mel {
-        let col = || (0..n).map(|f| mel[f * n_mel + m] as f64);
-        let mean = col().sum::<f64>() / n as f64;
-        let var = col().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n as f64 - 1.0).max(1.0);
-        let s = 1.0 / (var.sqrt() + 1e-5);
-        for f in 0..n {
-            mel[f * n_mel + m] = ((mel[f * n_mel + m] as f64 - mean) * s) as f32;
-        }
-    }
-    (mel, n)
+    let mut rows = recording(samples, n_mel, true, frames);
+    features::standardize(&mut rows, n_mel);
+    (rows, frames)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_features_for_impulses_at_and_between_frame_centers() {
+        // Fixed 16 kHz reference clip includes both recording edges. These
+        // values distinguish reflection, pre-emphasis, and window periodicity.
+        let mut clip = [0.0f32; 641];
+        for (index, value) in [
+            (0, 1.0),
+            (47, -0.5),
+            (79, 0.125),
+            (167, 0.375),
+            (320, -0.75),
+            (563, 0.25),
+            (640, 0.625),
+        ] {
+            clip[index] = value;
+        }
+        let whisper = super::log_mel_frames(&clip, 80);
+        let (nemo, count) = super::nemo_log_mel(&clip, 80);
+        let qwen = super::compute_qwen3a_mel_windows(&clip);
+        assert_eq!((whisper.len(), count, qwen.len(), qwen[0].1), (5, 4, 1, 100));
+        let check = |actual: [f32; 4], expected: [f32; 4]| {
+            for (value, target) in actual.into_iter().zip(expected) {
+                assert!((value - target).abs() < 2e-5, "{value} differs from {target}");
+            }
+        };
+        check(
+            [whisper[0][0], whisper[1][40], whisper[3][10], whisper[4][79]],
+            [-2.474008, -2.498353, -3.1538544, -1.9346769],
+        );
+        check(
+            [nemo[0], nemo[120], nemo[170], nemo[319]],
+            [-0.2913378, -0.17863007, 0.46599135, -1.3355637],
+        );
+        let block = &qwen[0].0;
+        check(
+            [block[0], block[4001], block[1003], block[12704]],
+            [0.3057388, 0.43142742, 0.20470923, 0.5111475],
+        );
+    }
+
+    #[test]
+    fn silent_boundaries_and_partial_qwen_block() {
+        assert!(super::log_mel_frames(&[], 80).is_empty());
+        assert!(super::compute_qwen3a_mel_windows(&[]).is_empty());
+        assert_eq!(super::nemo_log_mel(&[0.0; 159], 80).1, 0);
+        assert_eq!(super::nemo_log_mel(&[0.0; 160], 80), (vec![0.0; 80], 1));
+        let blocks = super::compute_qwen3a_mel_windows(&vec![0.0; 800 * super::HOP]);
+        assert_eq!((blocks.len(), blocks[0].1, blocks[1].1), (2, 800, 100));
+        for band in blocks[1].0.chunks_exact(100) {
+            assert!((band[0] + 1.5).abs() < 1e-6);
+            assert!(band[1..].iter().all(|&x| x == 0.0));
+        }
+    }
+
     #[test]
     fn wav_parser_and_mel_spectrogram_smoke() {
         // Synthesize 0.25s 440 Hz sine wave WAV (16 kHz, 16-bit mono PCM)

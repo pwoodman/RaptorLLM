@@ -12,7 +12,7 @@ use super::*;
 // still covered by KV pages in the radix tree.
 // ---------------------------------------------------------------------------------------------
 
-type SnapKey = (u64, u64);
+type SnapKey = [u64; 2];
 
 /// A sequence parked in host memory (`NativeEngine::park_live`): its id in the executor, its valid length, the tokens
 /// its live state holds (in-place resume) and its turn-start snapshot.
@@ -56,10 +56,20 @@ pub(super) fn evaluated_history(tokens: &[u32], eval_len: usize, min: usize) -> 
 
 /// Only complete, already evaluated pages wholly inside the unchanged head can survive a shift.
 pub(super) fn shift_retained_head(keep_head: usize, eval_len: usize, pages: usize, compatible: bool) -> usize {
-    if !compatible {
-        return 0;
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_keep_head(head: usize, evaluated: usize, pages: usize, compatible: bool, width: usize) -> usize;
+        }
+        crate::blood::checked(unsafe { raptor_keep_head(keep_head, eval_len, pages, compatible, PAGE_TOKENS) })
     }
-    (keep_head.min(eval_len) / PAGE_TOKENS).min(pages) * PAGE_TOKENS
+    #[cfg(not(feature = "blood"))]
+    {
+        if !compatible {
+            return 0;
+        }
+        (keep_head.min(eval_len) / PAGE_TOKENS).min(pages) * PAGE_TOKENS
+    }
 }
 
 #[test]
@@ -108,24 +118,64 @@ pub(super) fn parked_lru_index(parked: &[ParkedSeq]) -> Option<usize> {
 
 /// Tokens of `prompt` a sequence can resume from: its whole live sequence when the prompt extends it, else its turn-start
 /// snapshot when the prompt extends that (both at most `limit`, so one token is left to evaluate).
-fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], limit: usize) -> usize {
-    let extends = |t: &[u32]| !t.is_empty() && t.len() <= limit && prompt[..t.len()] == *t;
-    if extends(live) {
-        live.len()
-    } else {
-        snap.map_or(0, |(t, _)| if extends(t) { t.len() } else { 0 })
+pub(super) fn resume_len(live: &[u32], snap: Option<&(Vec<u32>, Vec<u8>)>, prompt: &[u32], limit: usize) -> usize {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_resume(
+                live: *const u32,
+                n: usize,
+                snap: *const u32,
+                len: usize,
+                prompt: *const u32,
+                count: usize,
+                limit: usize,
+            ) -> usize;
+        }
+        let snap = snap.map_or(&[][..], |(t, _)| t.as_slice());
+        crate::blood::checked(unsafe {
+            raptor_resume(
+                live.as_ptr(),
+                live.len(),
+                snap.as_ptr(),
+                snap.len(),
+                prompt.as_ptr(),
+                prompt.len(),
+                limit,
+            )
+        })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let extends = |t: &[u32]| !t.is_empty() && t.len() <= limit && prompt[..t.len()] == *t;
+        if extends(live) {
+            live.len()
+        } else {
+            snap.map_or(0, |(t, _)| if extends(t) { t.len() } else { 0 })
+        }
     }
 }
 
 // Align with a normal executor chunk so the extra export doesn't change
 // prefill tiling. Keep the final 256 rows together for native MTP warmup.
 pub(super) fn edit_checkpoint(turn: usize, cached: usize, chunk: usize) -> Option<usize> {
-    let span = turn.saturating_sub(cached);
-    if span < 2048 || chunk == 0 {
-        return None;
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_checkpoint(turn: usize, cached: usize, chunk: usize) -> usize;
+        }
+        let offset = crate::blood::checked(unsafe { raptor_checkpoint(turn, cached, chunk) });
+        (offset > 0).then_some(offset)
     }
-    let offset = (span - 256) / chunk * chunk;
-    (offset >= 1024).then_some(cached + offset)
+    #[cfg(not(feature = "blood"))]
+    {
+        let span = turn.saturating_sub(cached);
+        if span < 2048 || chunk == 0 {
+            return None;
+        }
+        let offset = (span - 256) / chunk * chunk;
+        (offset >= 1024).then_some(cached + offset)
+    }
 }
 
 #[test]
@@ -211,6 +261,24 @@ pub(super) fn rec_every_tokens() -> usize {
 
 /// Hash of every page-aligned token prefix: `out[j]` covers `tokens[..16 * (j + 1)]`.
 fn prefix_page_keys(tokens: &[u32]) -> Vec<SnapKey> {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_prefix_keys(tokens: *const u32, n: usize, width: usize, words: *mut u64, len: usize) -> usize;
+        }
+        let mut keys = vec![[0; 2]; tokens.len() / PAGE_TOKENS];
+        let count = crate::blood::checked(unsafe {
+            raptor_prefix_keys(tokens.as_ptr(), tokens.len(), PAGE_TOKENS, keys.as_mut_ptr().cast(), keys.len() * 2)
+        });
+        assert_eq!(count, keys.len());
+        keys
+    }
+    #[cfg(not(feature = "blood"))]
+    reference_page_keys(tokens)
+}
+
+#[cfg(any(test, not(feature = "blood")))]
+fn reference_page_keys(tokens: &[u32]) -> Vec<SnapKey> {
     let mut a: u64 = 0xcbf2_9ce4_8422_2325;
     let mut b: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut out = Vec::with_capacity(tokens.len() / PAGE_TOKENS);
@@ -218,10 +286,54 @@ fn prefix_page_keys(tokens: &[u32]) -> Vec<SnapKey> {
         a = (a ^ t as u64).wrapping_mul(0x0000_0100_0000_01b3);
         b = (b.rotate_left(5) ^ (t as u64).wrapping_add(0x1234_5678)).wrapping_mul(0xff51_afd7_ed55_8ccd);
         if (i + 1) % PAGE_TOKENS == 0 {
-            out.push((a, b ^ (i as u64 + 1)));
+            out.push([a, b ^ (i as u64 + 1)]);
         }
     }
     out
+}
+
+fn checkpoint_candidates(last: usize, cached: usize, every: usize) -> Vec<usize> {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_snap_points(last: usize, cached: usize, width: usize, every: usize, out: *mut usize, len: usize) -> usize;
+        }
+        let mut points = vec![0; last / every + 1];
+        let n = crate::blood::checked(unsafe { raptor_snap_points(last, cached, PAGE_TOKENS, every, points.as_mut_ptr(), points.len()) });
+        assert!(n <= points.len());
+        points.truncate(n);
+        points
+    }
+    #[cfg(not(feature = "blood"))]
+    reference_candidates(last, cached, every)
+}
+
+#[cfg(any(test, not(feature = "blood")))]
+fn reference_candidates(last: usize, cached: usize, every: usize) -> Vec<usize> {
+    let mut points: Vec<_> = (every..=last).step_by(every).filter(|&p| p > cached).collect();
+    if last > PAGE_TOKENS && last - PAGE_TOKENS > cached {
+        points.push(last - PAGE_TOKENS);
+    }
+    points.sort_unstable();
+    points.dedup();
+    points
+}
+
+#[test]
+fn checkpoint_boundaries_and_rolling_keys_match_reference() {
+    let tokens: Vec<_> = (0..4097u32).map(|i| u32::MAX.wrapping_sub(i.wrapping_mul(0x9e3779b9))).collect();
+    for len in (0..=129).chain([2047, 2048, 2049, 4096, 4097]) {
+        assert_eq!(prefix_page_keys(&tokens[..len]), reference_page_keys(&tokens[..len]));
+        let last = len.saturating_sub(1) / PAGE_TOKENS * PAGE_TOKENS;
+        for every in [PAGE_TOKENS, PAGE_TOKENS * 2, PAGE_TOKENS * 3, 2048] {
+            for cached in [0, 1, 15, 16, 17, 31, 32, 33, last.saturating_sub(1), last, len] {
+                assert_eq!(
+                    checkpoint_candidates(last, cached, every),
+                    reference_candidates(last, cached, every)
+                );
+            }
+        }
+    }
 }
 
 struct RecSnap {
@@ -647,16 +759,10 @@ impl NativeEngine {
         }
         let prompt_len = tokens.len();
         let last = prompt_len.saturating_sub(1) / PAGE_TOKENS * PAGE_TOKENS;
-        let mut pts: Vec<usize> = (1..)
-            .map(|i| i * self.rec_every)
-            .take_while(|&p| p <= last)
-            .filter(|&p| p > cache_n)
-            .collect();
-        if last > PAGE_TOKENS && last - PAGE_TOKENS > cache_n {
-            pts.push(last - PAGE_TOKENS);
+        let mut pts = checkpoint_candidates(last, cache_n, self.rec_every);
+        if pts.is_empty() {
+            return pts;
         }
-        pts.sort_unstable();
-        pts.dedup();
         let keys = prefix_page_keys(&tokens[..last]);
         pts.retain(|&p| !self.rec.contains(&keys[p / PAGE_TOKENS - 1]));
         pts

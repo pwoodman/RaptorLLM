@@ -11,7 +11,7 @@
 //! - `v.post_ln`, then the patch merger (`mm.0`, GELU, `mm.2`) giving one decoder-width embedding per 2x2 patches.
 
 use crate::exec::EngineError;
-use crate::nn::layer_norm;
+use crate::nn::normalize;
 use raptor_gguf::quant::dequantize_row;
 use raptor_gguf::{GgufFile, TensorInfo};
 use rayon::prelude::*;
@@ -30,6 +30,16 @@ fn req_t(g: &GgufFile, name: &str) -> Result<TensorInfo, EngineError> {
         .cloned()
         .ok_or_else(|| EngineError::Unsupported(format!("qwen3vl vision: missing {name}")))
 }
+fn checked_vector(name: &str, data: Vec<f32>, expected: usize) -> Result<Vec<f32>, EngineError> {
+    if data.len() != expected {
+        return Err(EngineError::Unsupported(format!(
+            "qwen3vl vision: {name} has {} elements, expected {expected}",
+            data.len()
+        )));
+    }
+    Ok(data)
+}
+
 fn req_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>, EngineError> {
     Ok(g.tensor_to_f32(&req_t(g, name)?))
 }
@@ -147,7 +157,7 @@ impl Qwen3VlEncoder {
         let n_head = g.get_u64("clip.vision.attention.head_count").unwrap_or(16) as usize;
         let n_blk = g.get_u64("clip.vision.block_count").unwrap_or(24) as usize;
         let patch = g.get_u64("clip.vision.patch_size").unwrap_or(16) as usize;
-        if patch != 16 || !n_embd.is_multiple_of(n_head) || !(n_embd / n_head).is_multiple_of(4) {
+        if patch != 16 || n_embd == 0 || n_head == 0 || !n_embd.is_multiple_of(n_head) || !(n_embd / n_head).is_multiple_of(4) {
             return Err(EngineError::Unsupported(format!(
                 "qwen3vl vision: patch {patch}, width {n_embd}, heads {n_head}"
             )));
@@ -160,7 +170,7 @@ impl Qwen3VlEncoder {
 
         let w0 = req_f32(&g, "v.patch_embd.weight")?;
         let w1 = req_f32(&g, "v.patch_embd.weight.1")?;
-        if w0.len() != n_embd * PATCH_TAPS || w1.len() != w0.len() {
+        if n_embd.checked_mul(PATCH_TAPS) != Some(w0.len()) || w1.len() != w0.len() {
             return Err(EngineError::Unsupported("unexpected patch embedding shape".into()));
         }
         let patch_w: Vec<f32> = w0.iter().zip(&w1).map(|(a, b)| a + b).collect();
@@ -171,16 +181,18 @@ impl Qwen3VlEncoder {
             return Err(EngineError::Unsupported("position table is not square".into()));
         }
 
-        let mut blocks = Vec::with_capacity(n_blk);
+        let vector = |name: &str, width| checked_vector(name, req_f32(&g, name)?, width);
+        let merged_width = n_embd * merge * merge; // bounded by the validated patch matrix
+        let mut blocks = Vec::new();
         for i in 0..n_blk {
             let p = |s: &str| format!("v.blk.{i}.{s}");
             blocks.push(Block {
-                ln1_w: req_f32(&g, &p("ln1.weight"))?,
-                ln1_b: req_f32(&g, &p("ln1.bias"))?,
+                ln1_w: vector(&p("ln1.weight"), n_embd)?,
+                ln1_b: vector(&p("ln1.bias"), n_embd)?,
                 qkv: lin(&g, &p("attn_qkv"))?,
                 out: lin(&g, &p("attn_out"))?,
-                ln2_w: req_f32(&g, &p("ln2.weight"))?,
-                ln2_b: req_f32(&g, &p("ln2.bias"))?,
+                ln2_w: vector(&p("ln2.weight"), n_embd)?,
+                ln2_b: vector(&p("ln2.bias"), n_embd)?,
                 up: lin(&g, &p("ffn_up"))?,
                 down: lin(&g, &p("ffn_down"))?,
             });
@@ -190,8 +202,8 @@ impl Qwen3VlEncoder {
             if g.tensor(&format!("v.deepstack.{i}.fc1.weight")).is_some() {
                 deepstack.push(DeepStack {
                     block: i,
-                    norm_w: req_f32(&g, &format!("v.deepstack.{i}.norm.weight"))?,
-                    norm_b: req_f32(&g, &format!("v.deepstack.{i}.norm.bias"))?,
+                    norm_w: vector(&format!("v.deepstack.{i}.norm.weight"), merged_width)?,
+                    norm_b: vector(&format!("v.deepstack.{i}.norm.bias"), merged_width)?,
                     fc1: lin(&g, &format!("v.deepstack.{i}.fc1"))?,
                     fc2: lin(&g, &format!("v.deepstack.{i}.fc2"))?,
                 });
@@ -204,12 +216,12 @@ impl Qwen3VlEncoder {
             merge,
             pos_per_side,
             patch_w,
-            patch_b: req_f32(&g, "v.patch_embd.bias")?,
+            patch_b: vector("v.patch_embd.bias", n_embd)?,
             pos_embd,
             blocks,
             deepstack,
-            post_ln_w: req_f32(&g, "v.post_ln.weight")?,
-            post_ln_b: req_f32(&g, "v.post_ln.bias")?,
+            post_ln_w: vector("v.post_ln.weight", n_embd)?,
+            post_ln_b: vector("v.post_ln.bias", n_embd)?,
             mm0: lin(&g, "mm.0")?,
             mm2: lin(&g, "mm.2")?,
             g,
@@ -249,7 +261,7 @@ impl Qwen3VlEncoder {
         let mut out = vec![0f32; x.len()];
         out.par_chunks_mut(width)
             .zip(x.par_chunks(width))
-            .for_each(|(o, r)| o.copy_from_slice(&layer_norm(r, w, b, self.eps)));
+            .for_each(|(o, r)| normalize(r, w, b, self.eps, o));
         out
     }
 
@@ -657,6 +669,15 @@ pub fn preprocess(rgb: &[u8], w: usize, h: usize, max_tokens: usize) -> Result<(
 mod tests {
     use super::*;
 
+    #[test]
+    fn reject_malformed_vision_vectors_before_parallel_execution() {
+        for width in [16, 64] {
+            for supplied in [width - 1, width, width + 1] {
+                assert_eq!(checked_vector("norm", vec![0.; supplied], width).is_ok(), supplied == width);
+            }
+        }
+    }
+
     /// A very thin image stays within the token budget (the 32-pixel floor on the short side used to let the
     /// long side grow past it).
     #[test]
@@ -678,7 +699,7 @@ mod tests {
     /// Skips when the model is absent.
     #[test]
     fn matches_llamacpp_checksums() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let p = std::path::PathBuf::from(home).join("models/qwen3-vl-2b/mmproj-Qwen3VL-2B-Instruct-F16.gguf");
         if !p.exists() {
             return;
@@ -820,7 +841,7 @@ mod tests {
     fn image_slots_match_single_path() {
         let _gpu = crate::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let dir = std::path::PathBuf::from(home).join("models/qwen3-vl-2b");
         let (model, mmproj) = (
             dir.join("Qwen3VL-2B-Instruct-Q4_K_M.gguf"),

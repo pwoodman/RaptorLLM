@@ -1,0 +1,193 @@
+namespace raptor
+
+// A pack is one token arena plus a stable index. Offsets avoid retaining
+// host pointers and let the same layout represent request-local bindings.
+@repr(C) @derive(Copy)
+pub struct DriveRule {
+    pub start: u64,
+    pub split: u64,
+    pub end: u64,
+    pub ordinal: u32,
+    pub profile: u32,
+}
+
+priv fn compare_rule(row: DriveRule, arena: [u32], profile: u32, key: [u32]) -> Ordering {
+    if row.profile != profile { return row.profile.cmp(profile) }
+    std.slice.cmp(arena[row.start..row.split], key)
+}
+
+@export("raptor_drive_index")
+pub fn drive_index(mut rows: [DriveRule], arena: [u32]) {
+    std.slice.sort_by(mut rows) { a, b =>
+        compare_rule(a, arena, b.profile, arena[b.start..b.split])
+    }
+}
+
+// The last duplicate wins, including its original pack ordinal.
+priv fn find_rule(rows: [DriveRule], arena: [u32], profile: u32, key: [u32]) -> Option<DriveRule> {
+    let end = rows.partition_point { row => !(compare_rule(row, arena, profile, key) is .Greater) }
+    if end == 0 { return .None }
+    let last = rows[end - 1]
+    if compare_rule(last, arena, profile, key) is .Equal { .Some(last) } else { .None }
+}
+
+@repr(C) @derive(Copy)
+pub struct DriveHit {
+    pub start: u64,
+    pub count: u64,
+    pub ordinal: u32,
+    pub profile: u32,
+}
+
+priv fn drive_hit(row: DriveRule, cap: u64) -> DriveHit {
+    DriveHit { start: row.split, count: std.num.min(row.end - row.split, cap),
+        ordinal: row.ordinal, profile: row.profile }
+}
+
+// Legacy packs yield to native MTP during calibration and to prompt
+// lookup on a repeat. Never propose a singleton in this format.
+@export("raptor_drive_legacy")
+pub fn drive_legacy(rows: [DriveRule], arena: [u32], history: [u32], cap: u64,
+    minimum: u64, native: bool, hits: u64, trials: u64, mut hit: DriveHit) -> bool {
+    if cap < 2 || history.len() < minimum { return false }
+    if native && (trials < 4 || hits >= trials - trials / 4) { return false }
+    let width = std.num.min(8, history.len())
+    while width >= minimum && width > 0 {
+        if find_rule(rows, arena, 0, history[history.len() - width..]) is .Some(row) {
+            let matched: u64 = 0
+            let _ = lookup(history, mut matched)
+            if matched != 0 { return false }
+            hit = drive_hit(row, cap)
+            return hit.count >= 2
+        }
+        width -= 1
+    }
+    false
+}
+
+// Intersect continuations of up to eight recent occurrences. A five-token
+// key needs corroboration. A disagreement on a longer key ends local search.
+priv fn consensus(history: [u32], cap: u64, mut hit: DriveHit) -> bool {
+    let end = history.len()
+    let low = end.saturating_sub(4096)
+    for width in [12u64, 8, 5] {
+        if end - low < 2 * width + 1 { continue }
+        let past = end - width
+        let cursor = past - width
+        let matches: u64 = 0
+        while cursor > low && matches < 8 {
+            cursor -= 1
+            if history[cursor] != history[past] { continue }
+            if token_prefix(history[cursor..cursor + width], history[past..]) != width { continue }
+            let start = cursor + width
+            if matches == 0 {
+                hit.start = start
+                hit.count = std.num.min(cap, past - start)
+            } else {
+                hit.count = token_prefix(history[hit.start..hit.start + hit.count], history[start..past])
+            }
+            matches += 1
+        }
+        if matches >= 2 || (width >= 8 && matches == 1) { return hit.count > 0 }
+    }
+    false
+}
+
+priv struct Delimiters {
+    priv closing: Vec<u8>,
+    priv quote: u8,
+    priv escaped: bool,
+}
+
+priv fn feed_code(mut state: Delimiters, bytes: [u8]) -> bool {
+    for c in bytes {
+        if state.quote != 0 {
+            if state.escaped { state.escaped = false }
+            else if c == 92 { state.escaped = true }
+            else if c == state.quote || c == 10 { state.quote = 0 }
+        } else if c == 34 || c == 39 || c == 96 { state.quote = c }
+        else if c == 40 { state.closing.push(41) }
+        else if c == 91 { state.closing.push(93) }
+        else if c == 123 { state.closing.push(125) }
+        else if c == 41 || c == 93 || c == 125 {
+            if (state.closing.pop() ?? c) != c { return false }
+        }
+    }
+    true
+}
+
+priv fn filter_rule(history: [u32], ids: [u32], domain: u32, data: [u8], offsets: [u32], eog: [u32]) -> u64 {
+    let syntax = Delimiters { closing: [], quote: 0, escaped: false }
+    if domain == 1 {
+        for token in history[history.len().saturating_sub(96)..] {
+            let i = token.to_u64()
+            if i + 1 >= offsets.len() { continue }
+            if !feed_code(mut syntax, data[offsets[i].to_u64()..offsets[i + 1].to_u64()]) {
+                syntax = Delimiters { closing: [], quote: 0, escaped: false }
+            }
+        }
+    }
+    for j in 0..ids.len() {
+        let token = ids[j]
+        let i = token.to_u64()
+        if i + 1 >= offsets.len() { return j }
+        for stop in eog { if stop == token { return j } }
+        let bytes = data[offsets[i].to_u64()..offsets[i + 1].to_u64()]
+        if bytes.len() == 0 || (domain == 1 && !feed_code(mut syntax, bytes)) { return j }
+        for c in bytes {
+            if !std.text.is_ascii_digit(c) { continue }
+            let seen = for old in history { if old == token { break true } } else { false }
+            if !seen { return j }
+            break
+        }
+        // A value after a tool delimiter must come from the current prompt.
+        let n = bytes.len()
+        if (domain == 2 || domain == 4) && n >= 2 && bytes[n - 1] == 34 {
+            if bytes[n - 2] == 61 || (n >= 3 && ((bytes[n - 3] == 34 && bytes[n - 2] == 58)
+                || (bytes[n - 3] == 58 && bytes[n - 2] == 32))) { return j + 1 }
+        }
+    }
+    ids.len()
+}
+
+// Return the source of the borrowed result: 1 binding, 2 history, 3 pack.
+// The first matching rule is final, even if validation rejects its first ID.
+@export("raptor_drive_predict")
+pub fn drive_predict(rows: [DriveRule], arena: [u32], bindings: [DriveRule], values: [u32],
+    history: [u32], profile: u32, caps: [u8], requested: u64, data: [u8], offsets: [u32],
+    eog: [u32], mut hit: DriveHit) -> u32 {
+    let domain = if profile < 10 { profile } else { profile / 10 }
+    if domain == 0 || domain.to_u64() > caps.len() { return 0 }
+    let cap = std.num.min(requested, caps[domain.to_u64() - 1].to_u64())
+    if cap == 0 { return 0 }
+    for row in bindings {
+        let n = row.split - row.start
+        if n <= history.len() && token_prefix(values[row.start..row.split], history[history.len() - n..]) == n {
+            hit = drive_hit(row, cap)
+            hit.profile = domain
+            return 1
+        }
+    }
+    hit.profile = domain
+    if consensus(history, cap, mut hit) { return 2 }
+    for width in [16u64, 12, 8, 6, 5, 4, 3, 2] {
+        if width > history.len() { continue }
+        let key = history[history.len() - width..]
+        for id in [profile, domain, 0] {
+            if find_rule(rows, arena, id, key) is .Some(row) {
+                hit = drive_hit(row, cap)
+                hit.count = filter_rule(history, arena[hit.start..hit.start + hit.count], domain, data, offsets, eog)
+                return if hit.count > 0 { 3 } else { 0 }
+            }
+        }
+    }
+    0
+}
+
+test "Drive code delimiters ignore escaped quotes and reset at a newline" {
+    let state = Delimiters { closing: [], quote: 0, escaped: false }
+    assert feed_code(mut state, "call(\"\\\"}\", arr[")
+    assert !feed_code(mut state, ")")
+    assert feed_code(mut state, "'broken\n[")
+    assert !feed_code(mut state, "}")
+}

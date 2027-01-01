@@ -54,11 +54,11 @@ impl MaskLora {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let name = |x: &str| format!("base_model.model.encoder.layers.{i}.self_attn.o_proj.lora_{x}.weight");
-            let (a, b) = (st.matrix(&name("A"))?, st.matrix(&name("B"))?);
-            if (a.rows, a.cols, b.rows, b.cols) != (rank, na, ne, rank) {
+            let (left, right) = (name("A"), name("B"));
+            if st.shape(&left)? != (rank, na) || st.shape(&right)? != (ne, rank) {
                 return Err("it belongs to a model of another size".into());
             }
-            layers.push((upload(&a, 1.0)?, upload(&b, scale)?));
+            layers.push((upload(&st.matrix(&left)?, 1.0)?, upload(&st.matrix(&right)?, scale)?));
         }
         let rows = |n: usize| ctx.create_device_buffer((max_verify() * n * 4) as u64).map_err(|e| e.to_string());
         Ok(Self {

@@ -1,12 +1,8 @@
 use eframe::egui;
 
-const CREDIT: &str = "RaptorLLM is built on the Ocak inference engine by Mechres, used under the MIT License. RaptorLLM is an independent product and is not affiliated with or endorsed by the upstream authors. Portions copyright (c) 2026 Mechres.";
-const UPSTREAM: &str = "https://github.com/Mechres/ocak";
-
 #[derive(Default)]
 pub struct AboutState {
     pub about_open: bool,
-    pub credits_open: bool,
     pub licenses_open: bool,
     backend: Option<&'static str>,
     drive_version: Option<String>,
@@ -14,22 +10,44 @@ pub struct AboutState {
 
 impl AboutState {
     pub fn update_status(&mut self, status: &serde_json::Value) {
-        self.backend = match status["active"]["backend"].as_str().map(str::to_ascii_lowercase).as_deref() {
-            Some("vulkan" | "vk" | "native-vulkan") => Some("Vulkan"),
-            Some("hip" | "native-hip") => Some("HIP"),
-            Some("cpu" | "native-cpu" | "cpu-avx2") => Some("CPU"),
-            Some(s) if s.starts_with("cpu (") && s.ends_with(')') => Some("CPU"),
-            Some(s) if (s.starts_with("cpu-xing4 (") || s.starts_with("cpu-inkling (")) && s.ends_with(')') => Some("CPU"),
-            Some(s) if s.starts_with("xing4-hybrid (") && s.ends_with(')') => Some("Hybrid (GPU use unverified)"),
-            Some(s) if s.starts_with("vulkan-inkling-1sub (") && s.ends_with(')') => Some("Hybrid (GPU use unverified)"),
-            Some(s) if s.starts_with("vulkan (") && s.ends_with(')') => Some("Vulkan"),
-            Some(s) if s.starts_with("hip (") && s.ends_with(')') => Some("HIP"),
-            _ => None,
-        };
-        self.drive_version = status["drive_version"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-'))
-            .map(str::to_owned);
+        #[cfg(feature = "blood")]
+        {
+            unsafe extern "C" {
+                fn raptor_backend_label(data: *const u8, len: usize) -> u8;
+                fn raptor_display_version(data: *const u8, len: usize) -> bool;
+            }
+            let name = status["active"]["backend"].as_str().unwrap_or_default();
+            self.backend = match raptor_blood::checked(unsafe { raptor_backend_label(name.as_ptr(), name.len()) }) {
+                1 => Some("Vulkan"),
+                2 => Some("HIP"),
+                3 => Some("CPU"),
+                4 => Some("Hybrid (GPU use unverified)"),
+                _ => None,
+            };
+            self.drive_version = status["drive_version"]
+                .as_str()
+                .filter(|v| raptor_blood::checked(unsafe { raptor_display_version(v.as_ptr(), v.len()) }))
+                .map(str::to_owned);
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            self.backend = match status["active"]["backend"].as_str().map(str::to_ascii_lowercase).as_deref() {
+                Some("vulkan" | "vk" | "native-vulkan") => Some("Vulkan"),
+                Some("hip" | "native-hip") => Some("HIP"),
+                Some("cpu" | "native-cpu" | "cpu-avx2") => Some("CPU"),
+                Some(s) if s.starts_with("cpu (") && s.ends_with(')') => Some("CPU"),
+                Some(s) if (s.starts_with("cpu-xing4 (") || s.starts_with("cpu-inkling (")) && s.ends_with(')') => Some("CPU"),
+                Some(s) if s.starts_with("xing4-hybrid (") && s.ends_with(')') => Some("Hybrid (GPU use unverified)"),
+                Some(s) if s.starts_with("vulkan-inkling-1sub (") && s.ends_with(')') => Some("Hybrid (GPU use unverified)"),
+                Some(s) if s.starts_with("vulkan (") && s.ends_with(')') => Some("Vulkan"),
+                Some(s) if s.starts_with("hip (") && s.ends_with(')') => Some("HIP"),
+                _ => None,
+            };
+            self.drive_version = status["drive_version"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-'))
+                .map(str::to_owned);
+        }
     }
 }
 
@@ -37,8 +55,6 @@ pub fn show(ctx: &egui::Context, state: &mut AboutState) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         if state.licenses_open {
             state.licenses_open = false;
-        } else if state.credits_open {
-            state.credits_open = false;
         } else {
             state.about_open = false;
         }
@@ -60,9 +76,6 @@ pub fn show(ctx: &egui::Context, state: &mut AboutState) {
                 raptor_engine::build_backends()
             ));
             ui.label("MIT License");
-            if ui.button("View credits").clicked() {
-                state.credits_open = true;
-            }
             if ui.button("View third-party licenses").clicked() {
                 state.licenses_open = true;
             }
@@ -81,18 +94,6 @@ pub fn show(ctx: &egui::Context, state: &mut AboutState) {
             }
         });
     state.about_open &= about_open;
-    let mut credits_open = state.credits_open;
-    egui::Window::new("Credits")
-        .open(&mut credits_open)
-        .collapsible(false)
-        .show(ctx, |ui| {
-            ui.label(CREDIT);
-            let _ = ui.selectable_label(false, UPSTREAM);
-            if ui.button("Copy upstream URL").clicked() {
-                ui.ctx().copy_text(UPSTREAM.to_owned());
-            }
-        });
-    state.credits_open &= credits_open;
     let mut licenses_open = state.licenses_open;
     egui::Window::new("Licenses")
         .open(&mut licenses_open)
@@ -100,17 +101,17 @@ pub fn show(ctx: &egui::Context, state: &mut AboutState) {
         .show(ctx, |ui| {
             let notices = std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|parent| parent.join("THIRD-PARTY-LICENSES.txt")))
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .or_else(|| std::fs::read_to_string("/usr/share/doc/raptorllm/THIRD-PARTY-LICENSES.txt").ok());
-            let text = notices
-                .as_deref()
-                .unwrap_or("Third-party notices were not found in this installation. The project license follows.");
+                .and_then(|p| p.parent().map(|dir| dir.to_owned()))
+                .and_then(|dir| {
+                    std::fs::read_to_string(dir.join("THIRD-PARTY-LICENSES.txt"))
+                        .or_else(|_| std::fs::read_to_string(dir.join("LICENSE")))
+                        .ok()
+                })
+                .or_else(|| std::fs::read_to_string("/usr/share/doc/raptorllm/THIRD-PARTY-LICENSES.txt").ok())
+                .or_else(|| std::fs::read_to_string("/usr/share/licenses/raptorllm/LICENSE").ok());
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                let text = notices.as_deref().unwrap_or("License files were not found in this installation.");
                 ui.add(egui::Label::new(text).selectable(true));
-                if notices.is_none() {
-                    ui.add(egui::Label::new(include_str!("../../../../LICENSE")).selectable(true));
-                }
             });
         });
     state.licenses_open &= licenses_open;
@@ -123,12 +124,8 @@ pub fn show_welcome(ctx: &egui::Context, state: &mut AboutState) -> bool {
         .collapsible(false)
         .resizable(false)
         .show(ctx, |ui| {
-            ui.label("RaptorLLM runs models locally with a native Rust window.");
-            ui.label(CREDIT);
+            ui.label("RaptorLLM runs models locally on this computer.");
             ui.horizontal(|ui| {
-                if ui.button("View credits").clicked() {
-                    state.credits_open = true;
-                }
                 if ui.button("View licenses").clicked() {
                     state.licenses_open = true;
                 }

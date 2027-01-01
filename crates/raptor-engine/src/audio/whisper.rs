@@ -6,7 +6,7 @@ use super::asr::{is_looping, is_silent, AsrSegment, Transcript};
 use super::mel::log_mel_frames;
 use crate::audio::encoder::{add, apply, lin, softmax, AudioEncoder, Norm};
 use crate::exec::EngineError;
-use crate::nn::gelu_erf;
+use crate::nn::gelu;
 use crate::vision_gemma::{Lin, LinW};
 use raptor_gguf::{GgmlType, GgufFile, TensorInfo};
 use rayon::prelude::*;
@@ -83,9 +83,7 @@ impl Conv {
         let mut y = vec![0f32; rows * self.m];
         raptor_cpu::gemv::gemm(GgmlType::F32, bytemuck::cast_slice(&self.w), &u, &mut y, self.k, self.m, rows);
         y.par_chunks_mut(self.m).for_each(|r| {
-            for (v, b) in r.iter_mut().zip(&self.b) {
-                *v = gelu_erf(*v + b);
-            }
+            gelu(r, &self.b);
         });
         y
     }
@@ -325,7 +323,7 @@ impl Runner for CpuRunner {
             let a = attend(&apply(&b.ca[0], &m.g, &h, 1), &self.cross[i][0], &self.cross[i][1], m.n_head);
             add(&mut x, &apply(&b.ca[3], &m.g, &a, 1));
             let mut u = apply(&b.up, &m.g, &b.ln_ffn.rows(&x, EPS), 1);
-            u.iter_mut().for_each(|v| *v = gelu_erf(*v));
+            gelu(&mut u, &[]);
             add(&mut x, &apply(&b.down, &m.g, &u, 1));
         }
         let x = m.dec_norm.rows(&x, EPS);

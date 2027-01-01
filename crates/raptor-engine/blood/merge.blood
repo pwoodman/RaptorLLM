@@ -1,0 +1,235 @@
+namespace raptor
+
+// A symbol spans byte offsets in the normalized text. The sentinel id keeps
+// an unknown symbol separate until the caller emits its byte fallback.
+@repr(C) @derive(Copy)
+pub struct Symbol {
+    pub id: u32,
+    pub begin: u32,
+    pub end: u32,
+    pub prev: u32,
+    pub next: u32,
+    pub generation: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Pair {
+    pub rank: u32,
+    pub merged: u32,
+    pub left: u32,
+    pub right: u32,
+    pub left_version: u32,
+    pub right_version: u32,
+}
+
+// The table belongs to one tokenizer, is frozen after construction, and is
+// borrowed by all requests. An absent rule is represented by the reserved
+// all-ones pair. The GGUF array limit keeps valid IDs below this sentinel.
+@repr(C) @derive(Copy)
+pub struct MergeRule {
+    pub key: u64,
+    pub item: u64,
+}
+
+priv fn rule_slot(rules: [MergeRule], key: u64) -> u64 {
+    let mask = rules.len() - 1
+    let pos = std.rand.splitmix_mix(key) & mask
+    for _ in 0..rules.len() {
+        if rules[pos].key == std.u64.MAX || rules[pos].key == key { return pos }
+        pos = (pos + 1) & mask
+    }
+    rules.len()
+}
+
+@export("raptor_merge_rules")
+pub fn merge_rules(entries: [MergeRule], mut rules: [MergeRule]) -> bool {
+    if rules.len() == 0 || (rules.len() & (rules.len() - 1)) != 0 || entries.len() >= rules.len() { return false }
+    for i in 0..rules.len() {
+        rules[i] = MergeRule {key:std.u64.MAX, item:std.u64.MAX}
+    }
+    for entry in entries {
+        if entry.key == std.u64.MAX { return false }
+        let slot = rule_slot(rules,entry.key)
+        if slot == rules.len() { return false }
+        rules[slot] = entry
+    }
+    true
+}
+
+priv fn rule_for(rules: [MergeRule], left: u32, right: u32) -> u64 {
+    if rules.len() == 0 { return std.u64.MAX }
+    let key = (left.to_u64() << 32) | right.to_u64()
+    let slot = rule_slot(rules,key)
+    if slot >= rules.len() { return std.u64.MAX }
+    rules[slot].item
+}
+
+priv extern service Vocabulary {
+    @indirect fn pair(fp: u64, ctx: u64, left: u32, right: u32, begin: u32, end: u32) -> u64
+}
+
+priv fn earlier(x: Pair,y: Pair) -> bool {
+    x.rank < y.rank || (x.rank == y.rank && x.left < y.left)
+}
+
+priv fn offer(fp: u64,ctx: u64,rules: [MergeRule],symbols: [Symbol],mut heap: [Pair],mut count: u64,index: u32,spm: bool) needs { Vocabulary } {
+    if index == std.u32.MAX { return }
+    let l = symbols[index.to_u64()]
+    if l.next == std.u32.MAX { return }
+    let r = symbols[l.next.to_u64()]
+    if !spm && (l.id == std.u32.MAX || r.id == std.u32.MAX) { return }
+    let item = if spm { Vocabulary.pair(fp,ctx,l.id,r.id,l.begin,r.end) } else { rule_for(rules,l.id,r.id) }
+    if item == std.u64.MAX { return }
+    let value = Pair { rank: (item >> 32).to_u32(), merged: (item & 0xffffffff).to_u32(),
+        left: index, right: l.next, left_version: l.generation, right_version: r.generation }
+    let i = count
+    count += 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !earlier(value,heap[parent]) { break }
+        heap[i] = heap[parent]
+        i = parent
+    }
+    heap[i] = value
+}
+
+priv fn pop_pair(mut heap: [Pair], mut count: u64) -> Pair {
+    let result = heap[0]
+    count -= 1
+    let end = heap[count]
+    let i: u64 = 0
+    while 2 * i + 1 < count {
+        let child = 2 * i + 1
+        if child + 1 < count && earlier(heap[child + 1],heap[child]) { child += 1 }
+        if !earlier(heap[child],end) { break }
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = end
+    result
+}
+
+// Each merge removes one node and creates at most two new candidates.
+// Stale heap rows are rejected by the generation of both endpoints.
+@export("raptor_merge")
+pub fn merge_symbols(fp: u64,ctx: u64,rules: [MergeRule],mut symbols: [Symbol],mut heap: [Pair],spm: bool) -> u64 {
+    if symbols.len() < 2 { return symbols.len() }
+    if symbols.len() >= std.u32.MAX.to_u64() || heap.len() < 2 * symbols.len() { return 0 }
+    for i in 0..symbols.len() {
+        symbols[i].prev = if i == 0 { std.u32.MAX } else { (i - 1).to_u32() }
+        symbols[i].next = if i + 1 == symbols.len() { std.u32.MAX } else { (i + 1).to_u32() }
+        symbols[i].generation = 0
+    }
+    let count: u64 = 0
+    provide { std.Unsafe } {
+        provide { Vocabulary } {
+            for i in 0..symbols.len() - 1 {
+                offer(fp,ctx,rules,symbols,mut heap,mut count,i.to_u32(),spm)
+            }
+            while count > 0 {
+                let p = pop_pair(mut heap,mut count)
+                let left = p.left.to_u64()
+                let right = p.right.to_u64()
+                if symbols[left].generation != p.left_version || symbols[right].generation != p.right_version ||
+                    symbols[left].next != p.right { continue }
+                let next = symbols[right].next
+                symbols[left].generation += 1
+                symbols[right].generation += 1
+                symbols[left].end = symbols[right].end
+                symbols[left].id = p.merged
+                symbols[left].next = next
+                if next != std.u32.MAX { symbols[next.to_u64()].prev = p.left }
+                offer(fp,ctx,rules,symbols,mut heap,mut count,symbols[left].prev,spm)
+                offer(fp,ctx,rules,symbols,mut heap,mut count,p.left,spm)
+            }
+        }
+    }
+    let n: u64 = 0
+    let current: u32 = 0
+    while current != std.u32.MAX {
+        let symbol = symbols[current.to_u64()]
+        symbols[n] = symbol
+        n += 1
+        current = symbol.next
+    }
+    n
+}
+
+
+// end is an exclusive UTF-8 byte index. Some tokenizers treat a recognized
+// whole pre-token as indivisible, even when other rules would split it.
+@repr(C) @derive(Copy)
+pub struct Piece {
+    pub end: u64,
+    pub whole: u64,
+}
+
+// Resolve a complete fragment in one invocation. Only the longest unfused
+// pre-token needs symbol and heap space. Unknown single bytes are skipped.
+@export("raptor_encode_bpe")
+pub fn encode_bpe(text: [u8], pieces: [Piece], ids: [u32], rules: [MergeRule],
+                  mut nodes: [Symbol], mut heap: [Pair], mut out: [u32]) -> u64 {
+    if ids.len() != 256 || out.len() < text.len() { return std.u64.MAX }
+    let base: u64 = 0
+    let used: u64 = 0
+    for p in pieces {
+        if p.end <= base || p.end > text.len() { return std.u64.MAX }
+        let n = p.end - base
+        if p.whole < std.u32.MAX.to_u64() {
+            out[used] = p.whole.to_u32()
+            used += 1
+        } else if n == 1 || rules.len() == 0 {
+            for i in base..p.end {
+                let id = ids[text[i].to_u64()]
+                if id != std.u32.MAX {
+                    out[used] = id
+                    used += 1
+                }
+            }
+        } else if n == 2 {
+            let left = ids[text[base].to_u64()]
+            let right = ids[text[base+1].to_u64()]
+            let item = if left == std.u32.MAX || right == std.u32.MAX { std.u64.MAX } else { rule_for(rules,left,right) }
+            if item == std.u64.MAX {
+                if left != std.u32.MAX {
+                    out[used] = left
+                    used += 1
+                }
+                if right != std.u32.MAX {
+                    out[used] = right
+                    used += 1
+                }
+            } else {
+                out[used] = (item & 0xffffffff).to_u32()
+                used += 1
+            }
+        } else {
+            if n > nodes.len() || n >= std.u32.MAX.to_u64() { return std.u64.MAX }
+            for i in 0..n {
+                nodes[i] = Symbol { id:ids[text[base+i].to_u64()], begin:i.to_u32(),
+                    end:(i+1).to_u32(), prev:0, next:0, generation:0 }
+            }
+            let size = merge_symbols(0,0,rules,mut nodes[0..n],mut heap,false)
+            if size == 0 { return std.u64.MAX }
+            for i in 0..size {
+                if nodes[i].id != std.u32.MAX {
+                    out[used] = nodes[i].id
+                    used += 1
+                }
+            }
+        }
+        base = p.end
+    }
+    if base != text.len() { return std.u64.MAX }
+    used
+}
+
+test "merge table preserves duplicate priority and distinguishes missing pairs" {
+    let empty = MergeRule { key:0, item:0 }
+    let rules = Vec.filled(4,empty)
+    let key: u64 = (1u64 << 32) | 2
+    assert merge_rules([MergeRule {key:key,item:3},MergeRule {key:key,item:4}],mut rules)
+    assert rule_for(rules,1,2) == 4
+    assert rule_for(rules,2,1) == std.u64.MAX
+    assert !merge_rules([empty,empty,empty,empty],mut rules)
+}

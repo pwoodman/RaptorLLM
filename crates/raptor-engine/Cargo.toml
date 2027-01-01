@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+blood = ["dep:raptor-blood", "raptor-tok/blood", "raptor-gguf/blood", "raptor-cpu/blood"]
 default = ["vulkan", "hip"]
 vulkan = ["dep:raptor-vk"]
 hip = ["dep:raptor-hip"]
 
 [dependencies]
+raptor-blood = { workspace = true, optional = true }
 raptor-gguf.workspace = true
 raptor-tok = { path = "../raptor-tok" }
 raptor-kv = { path = "../raptor-kv" }
@@ -20,9 +22,10 @@ raptor-hip = { path = "../raptor-hip", optional = true }
 half.workspace = true
 rayon.workspace = true
 libc.workspace = true
+libm = "0.2"
 thiserror.workspace = true
 bytemuck.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 sha2.workspace = true
 # Compressed audio for Gemma 4 / Qwen3-ASR input (pure Rust; MP3, FLAC, Ogg Vorbis, AAC-LC and ALAC in MP4/M4A or raw ADTS, Vorbis in WebM).
@@ -30,5 +33,7 @@ sha2.workspace = true
 opus-decoder = "0.1.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "aac", "alac", "isomp4", "mkv", "id3v2"] }
 
+libloading.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_LibraryLoader"] }

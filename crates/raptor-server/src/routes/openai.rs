@@ -131,7 +131,7 @@ pub(crate) fn has_image_parts(messages: &[Value]) -> bool {
 }
 
 pub(crate) const IMAGE_UNSUPPORTED: &str =
-    "this model takes no image or audio input: images need Qwen3-VL, Qwen4, Gemma 3 or Gemma 4 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts or use a bridged model";
+    "this model takes no image or audio input: images need Qwen3-VL, Qwen4, Gemma 3 or Gemma 4 with its mmproj in the same folder (audio: Gemma 4 E2B, E4B or 12B); remove those parts";
 
 pub(crate) fn def_max_tok() -> usize {
     256
@@ -212,7 +212,7 @@ pub(crate) fn preset_sampler(
     }
 }
 
-/// Request body for an upstream OpenAI-compatible server (llama-server bridge, fleet): every
+/// Request body for an upstream OpenAI-compatible server (fleet): every
 /// field raptor understands is forwarded (they used to be dropped except model / messages /
 /// max_tokens). Always non-streaming upstream; `upstream_chat_response` re-streams for clients
 /// that asked for SSE.
@@ -268,85 +268,15 @@ fn include_usage_requested(req: &ChatReq) -> bool {
         .unwrap_or(false)
 }
 
-/// Relays an upstream non-streaming chat completion: as JSON (with a JSON content type; it went
-/// out as application/octet-stream before), or, when the client asked for `stream: true`, as an
-/// SSE stream with the same content (one delta chunk, the finish chunk, usage if requested,
-/// [DONE]) so streaming clients get the protocol they expect.
-pub(crate) fn upstream_chat_response(code: u16, body: Vec<u8>, stream: bool, include_usage: bool) -> Response {
-    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
-    let parsed = serde_json::from_slice::<Value>(&body).ok();
-    let (true, true, Some(v)) = (stream, status.is_success(), parsed) else {
-        return (status, [(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response();
-    };
-    let id = v
-        .get("id")
-        .cloned()
-        .unwrap_or_else(|| json!(format!("chatcmpl-{}", Uuid::new_v4())));
-    let model = v.get("model").cloned().unwrap_or(Value::Null);
-    let created = v.get("created").cloned().unwrap_or_else(|| json!(unix_now()));
-    let choice = v.pointer("/choices/0").cloned().unwrap_or(Value::Null);
-    let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
-    let mut delta = json!({ "role": "assistant" });
-    for k in ["content", "reasoning_content"] {
-        if let Some(x) = msg.get(k).filter(|x| !x.is_null()) {
-            delta[k] = x.clone();
-        }
-    }
-    if let Some(Value::Array(calls)) = msg.get("tool_calls") {
-        let calls: Vec<Value> = calls
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let mut c = c.clone();
-                c["index"] = json!(i);
-                c
-            })
-            .collect();
-        delta["tool_calls"] = json!(calls);
-    }
-    let chunk = |delta: Value, fr: Value| {
-        json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                "choices": [{ "index": 0, "delta": delta, "finish_reason": fr }] })
-        .to_string()
-    };
-    let mut events = vec![
-        chunk(delta, Value::Null),
-        chunk(json!({}), choice.get("finish_reason").cloned().unwrap_or(json!("stop"))),
-    ];
-    if include_usage {
-        if let Some(u) = v.get("usage") {
-            events.push(
-                json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u })
-                    .to_string(),
-            );
-        }
-    }
-    events.push("[DONE]".to_string());
-    let stream = tokio_stream::iter(events.into_iter().map(|e| Ok::<_, Infallible>(Event::default().data(e))));
-    Sse::new(stream).into_response()
-}
-
 fn thinking_settings(req: &ChatReq, default_on: bool) -> (Option<String>, bool) {
+    let options = req.chat_template_kwargs.as_ref();
     let effort = req
         .reasoning_effort
-        .clone()
-        .or_else(|| {
-            req.chat_template_kwargs
-                .as_ref()
-                .and_then(|v| v.get("reasoning_effort"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        })
-        .map(|e| if e == "none" { "off".to_string() } else { e })
-        .filter(|e| matches!(e.as_str(), "xhigh" | "high" | "medium" | "low" | "off"));
-    let enable_thinking = effort.as_deref() != Some("off")
-        && req
-            .chat_template_kwargs
-            .as_ref()
-            .and_then(|v| v.get("enable_thinking"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| effort.is_some() || default_on);
-    (effort, enable_thinking)
+        .as_deref()
+        .or_else(|| options?.get("reasoning_effort")?.as_str());
+    let setting = options.and_then(|v| v.get("enable_thinking")).and_then(Value::as_bool);
+    let (level, enabled) = raptor_engine::request::thinking(effort, setting, default_on);
+    (level.map(str::to_owned), enabled)
 }
 
 /// Use the same text template and tokenizer as native chat without loading GPU weights.
@@ -376,21 +306,20 @@ pub(crate) async fn estimate_chat(State(st): State<Arc<AppState>>, Json(req): Js
             tools::ToolDialect::from_template(tok.chat_template()).unwrap_or_else(|| tools::ToolDialect::for_model(fam, &entry.arch));
         let msgs = tools::openai_to_chat(&req.messages, &[], dialect);
         let (effort, thinking) = thinking_settings(&req, jinja.as_ref().is_none_or(|t| t.thinks_by_default()));
-        let json_mode = matches!(
-            req.response_format.as_ref().and_then(|v| v["type"].as_str()),
-            Some("json_object" | "json_schema")
+        let plan = raptor_engine::request::reply_plan(
+            req.response_format.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str),
+            thinking,
+            tools::always_thinks(&entry.arch),
+            false,
+            fam == raptor_tok::TemplateFamily::ChatMl && raptor_tok::template::opens_think_on_request(tok.chat_template()),
         );
-        let thinking = thinking || (tools::always_thinks(&entry.arch) && !json_mode);
+        let thinking = plan.thinking;
         let mut prompt = raptor_tok::template::render_resolved_effort(fam, jinja.as_deref(), &msgs, true, thinking, effort.as_deref());
         prompt = crate::vision::splice_tool_tags(&prompt);
         if vision {
             prompt = crate::vision::splice_markers(&prompt, &entry.arch);
         }
-        if thinking
-            && !json_mode
-            && fam == raptor_tok::TemplateFamily::ChatMl
-            && raptor_tok::template::opens_think_on_request(tok.chat_template())
-        {
+        if plan.open_think {
             prompt.push_str("<think>\n");
         }
         let tokens = tok.encode(&prompt, true, true).len().max(1);
@@ -415,11 +344,11 @@ pub(crate) async fn estimate_chat(State(st): State<Arc<AppState>>, Json(req): Js
 }
 
 fn protected_limit(context: usize, tokens: usize, requested: usize) -> Result<usize, String> {
-    let available = context.saturating_sub(tokens);
-    if available == 0 || requested == 0 {
+    let available = raptor_engine::request::protected_reply(context, tokens, requested);
+    if available == 0 {
         return Err(format!("The prompt uses {tokens} tokens in a {context}-token window. Shorten the chat or increase the context and leave space for a reply."));
     }
-    Ok(requested.min(available))
+    Ok(available)
 }
 
 pub(crate) async fn chat_completions(
@@ -465,141 +394,10 @@ pub(crate) async fn chat_completions(
     trace.model(&entry);
 
     if st.engine_kind(&entry) != "native-vulkan" {
-        trace.bridge_params(&st, &req, &entry.id);
-        let bridge = match controlled(&control, st.ensure_bridge(&entry)).await {
-            Ok(result) => result,
-            Err(e) => return interrupted_response(&trace, e),
-        };
-        return match bridge {
-            Ok(addr) => {
-                let model_use = st.governor.lock().await.track_request(&entry.id);
-                trace.ready(None);
-                let Ok(body) = serde_json::to_vec(&upstream_chat_body_with(&req, &entry.id, req.stream)) else {
-                    return oai_error(StatusCode::BAD_REQUEST, "failed to serialize request");
-                };
-                if req.stream {
-                    // Relay llama-server's own SSE as it is generated (token by token) instead of
-                    // waiting for the whole reply and replaying it.
-                    let result = match controlled(
-                        &control,
-                        raptor_federation::bridges::http_post_stream(&addr, "/v1/chat/completions", "application/json", &body, &[]),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(e) => return interrupted_response(&trace, e),
-                    };
-                    return match result {
-                        Ok(r) if (200..300).contains(&r.status) => {
-                            let (out_tx, out_rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
-                            tokio::spawn(async move {
-                                let _guard = guard;
-                                let _keep_alive = model_use;
-                                let mut incoming = r.body;
-                                let mut pending = Vec::new();
-                                loop {
-                                    let item = tokio::select! {
-                                        biased;
-                                        error = wait_for_interruption(&control) => {
-                                            let code = if matches!(error, raptor_engine::EngineError::Timeout) { "timeout" } else { "cancelled" };
-                                            trace.terminate(code);
-                                            let frame = format!("\ndata: {}\n\ndata: [DONE]\n\n", json!({"error":{"type":code,"code":code,"message":error.to_string()}}));
-                                            let _ = out_tx.send(Ok(axum::body::Bytes::from(frame))).await;
-                                            break;
-                                        }
-                                        _ = out_tx.closed() => {
-                                            trace.terminate("cancelled");
-                                            break;
-                                        }
-                                        item = incoming.recv() => item,
-                                    };
-                                    match item {
-                                        Some(Ok(bytes)) => {
-                                            pending.extend_from_slice(&bytes);
-                                            if pending.len() > 8 * 1024 * 1024 {
-                                                trace.error();
-                                                let _ = out_tx.send(Err(std::io::Error::other("upstream SSE line too large"))).await;
-                                                break;
-                                            }
-                                            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
-                                                let line: Vec<u8> = pending.drain(..=end).collect();
-                                                if let Some(data) = line.strip_prefix(b"data:") {
-                                                    trace.upstream(data.strip_suffix(b"\n").unwrap_or(data));
-                                                }
-                                                match controlled(&control, out_tx.send(Ok(axum::body::Bytes::from(line)))).await {
-                                                    Ok(Ok(())) => {}
-                                                    Ok(Err(_)) => return,
-                                                    Err(error) => {
-                                                        let code = if matches!(error, raptor_engine::EngineError::Timeout) {
-                                                            "timeout"
-                                                        } else {
-                                                            "cancelled"
-                                                        };
-                                                        trace.terminate(code);
-                                                        let frame = format!(
-                                                            "\ndata: {}\n\ndata: [DONE]\n\n",
-                                                            json!({"error":{"type":code,"code":code,"message":error.to_string()}})
-                                                        );
-                                                        let _ = out_tx.send(Ok(axum::body::Bytes::from(frame))).await;
-                                                        return;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Some(Err(error)) => {
-                                            trace.error();
-                                            let _ = out_tx.send(Err(std::io::Error::other(error))).await;
-                                            break;
-                                        }
-                                        None => {
-                                            if !pending.is_empty() {
-                                                let _ = out_tx.send(Ok(axum::body::Bytes::from(pending))).await;
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                            });
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
-                                .header(axum::http::header::CACHE_CONTROL, "no-cache")
-                                .body(axum::body::Body::from_stream(ReceiverStream::new(out_rx)))
-                                .unwrap_or_else(|e| oai_error(StatusCode::INTERNAL_SERVER_ERROR, e))
-                        }
-                        Ok(mut r) => {
-                            let mut err = Vec::new();
-                            loop {
-                                match controlled(&control, r.body.recv()).await {
-                                    Ok(Some(Ok(part))) => err.extend(part),
-                                    Ok(_) => break,
-                                    Err(e) => return interrupted_response(&trace, e),
-                                }
-                            }
-                            upstream_chat_response(r.status, err, false, false)
-                        }
-                        Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
-                    };
-                }
-                let result = match controlled(
-                    &control,
-                    raptor_federation::bridges::http_request(&addr, "POST", "/v1/chat/completions", "application/json", &body),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(e) => return interrupted_response(&trace, e),
-                };
-                match result {
-                    Ok((code, b)) => {
-                        trace.upstream(&b);
-                        upstream_chat_response(code, b, req.stream, include_usage_requested(&req))
-                    }
-                    Err(e) => oai_error(StatusCode::BAD_GATEWAY, e),
-                }
-            }
-            Err(e) => oai_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+        return oai_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Unsupported model architecture: {}", entry.arch),
+        );
     }
 
     // Request checks first: an invalid request must not load (and so swap out) a model before its 400.
@@ -634,20 +432,26 @@ pub(crate) async fn chat_completions(
         Vec::new()
     };
 
-    let json_mode = req
-        .response_format
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|v| v.as_str())
-        .map(|t| t == "json_object" || t == "json_schema")
-        .unwrap_or(false);
+    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
+    let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
+    let has_tools = !tool_defs.is_empty();
+    let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
+    let (effort, enable_thinking) = thinking_settings(&req, st.thinks_by_default(&entry.id));
+    // A forced call is enforced by prefilling the reply with the open call, which only works when the reply starts
+    // with the answer: a template that opens `<think>` on request (Qwen3.5) renders in non-thinking mode instead.
+    let think_on_request = fam == raptor_tok::TemplateFamily::ChatMl && st.template_opens_think(&entry.id);
+    let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
+    let plan = raptor_engine::request::reply_plan(
+        req.response_format.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str),
+        enable_thinking,
+        tools::always_thinks(&entry.arch),
+        forced_call,
+        think_on_request,
+    );
+    let json_mode = plan.json;
     // `response_format: {"type": "json_schema", "json_schema": {"schema": {...}}}` constrains the
     // output to the schema; a schema the compiler cannot express is a 400, not silently ignored.
-    let json_schema = match req
-        .response_format
-        .as_ref()
-        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("json_schema"))
-    {
+    let json_schema = match req.response_format.as_ref().filter(|_| plan.schema) {
         Some(rf) => match rf.pointer("/json_schema/schema") {
             Some(schema) => {
                 // Compiling a schema (NFA -> DFA) is CPU work: off the async workers. The compiled DFA is cached, so
@@ -680,19 +484,10 @@ pub(crate) async fn chat_completions(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let model_id = entry.id.clone();
-    let tool_choice = tools::ToolChoice::parse(req.tool_choice.as_ref());
-    let tool_defs = tool_choice.filter(tools::extract_openai_tools(&req.tools));
-    let has_tools = !tool_defs.is_empty();
-    let dialect = st.tool_dialect_for(&entry.id, fam, &entry.arch);
     let mut chat_msgs = tools::openai_to_chat(&req.messages, &tool_defs, dialect);
     tool_choice.instruct(&mut chat_msgs);
 
-    let (effort, enable_thinking) = thinking_settings(&req, st.thinks_by_default(&entry.id));
-    // A forced call is enforced by prefilling the reply with the open call, which only works when the reply starts
-    // with the answer: a template that opens `<think>` on request (Qwen3.5) renders in non-thinking mode instead.
-    let think_on_request = fam == raptor_tok::TemplateFamily::ChatMl && st.template_opens_think(&model_id);
-    let forced_call = has_tools && tool_choice.prefill_for(dialect).is_some();
-    let enable_thinking = enable_thinking && !(forced_call && think_on_request) || (tools::always_thinks(&entry.arch) && !json_mode);
+    let enable_thinking = plan.thinking;
     let mut prompt = st.render_prompt_effort(&entry.id, fam, &chat_msgs, enable_thinking, effort.as_deref());
     prompt = crate::vision::splice_tool_tags(&prompt);
     let vision_model = !images.is_empty() || st.vision_mmproj(&entry).is_some();
@@ -707,7 +502,7 @@ pub(crate) async fn chat_completions(
     }
     // A template that only thinks when asked (Qwen3.5) gets its reasoning block opened whenever thinking is on,
     // which is the default, as the model's own template would. Structured output (json_mode) answers directly.
-    let think_opened = enable_thinking && !json_mode && think_on_request;
+    let think_opened = plan.open_think;
     if think_opened {
         prompt.push_str("<think>\n");
     }
@@ -757,11 +552,8 @@ pub(crate) async fn chat_completions(
             Err(e) => return oai_error(StatusCode::BAD_REQUEST, e),
         };
     }
-    let mut budget = req.reasoning_max_tokens.filter(|&n| n > 0);
-    if req.protect_context {
-        // Leave space for the closing tag and an answer even when the loaded window shrank.
-        budget = budget.map(|n| n.min((limit / 4 * 3).min(limit.saturating_sub(12)).max(1)));
-    }
+    // Reserve space for the closing tag and an answer inside a protected window.
+    let budget = raptor_engine::request::reasoning_limit(req.reasoning_max_tokens, limit, req.protect_context);
     trace.reasoning(effort.as_deref(), budget);
     let greq = GenRequest {
         control,
@@ -1163,10 +955,7 @@ pub(crate) async fn completions(
         _ => return oai_error(StatusCode::BAD_REQUEST, "prompt must be a string or a list of strings"),
     };
     if st.engine_kind(&entry) != "native-vulkan" {
-        return oai_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "this endpoint needs the native engine; the model is served by a llama-server bridge",
-        );
+        return oai_error(StatusCode::NOT_IMPLEMENTED, "This model is unsupported by the native engine");
     }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -1355,10 +1144,7 @@ pub(crate) async fn embeddings(
     };
     trace.model(&entry);
     if st.engine_kind(&entry) != "native-vulkan" {
-        return oai_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "this endpoint needs the native engine; the model is served by a llama-server bridge",
-        );
+        return oai_error(StatusCode::NOT_IMPLEMENTED, "This model is unsupported by the native engine");
     }
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);

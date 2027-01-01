@@ -1,5 +1,17 @@
 # RaptorLLM desktop GPU testing
 
+For the in-process Blood build, see the [paired commands](BLOOD.md#compare-two-packaged-blood-builds), [migration experiments](DECODE-EXPERIMENTS.md) and [forced-token diagnostic](BLOOD-HARDWARE.md#diagnose-a-verification-mismatch). The Vulkan comparison requires the native Qwen4 prediction head.
+
+For the Windows official runtime comparison, use `python scripts/official_runtime.py --verify RUNTIME_DIR` first. Add `--candidate-cli CANDIDATE_EXE --candidate-runtime RUNTIME_DIR` to the paired command. Only B receives the official runtime directory. The report records library digests and checks for Vulkan execution. Pass `--require-mtp` on Qwen, keep the same `--history` across runs, and use separate reports and capture directories per model. Inspect accelerator identity, CPU placement, cache hits and output hashes before interpreting any speed ratio. Use `--repeat-reason` for a new trial after changing placement or adapter code.
+
+Add `--sample-resources` to both arms through the paired harness on Windows. It records per-process samples during startup and inference. CPU percentage uses the capacity of all logical processors. GPU percentage uses the busiest engine belonging to that process. The samples include host working set, private bytes and Windows dedicated and shared GPU counters. Missing counters are reported separately. Sampling can miss brief peaks. Do not infer allocation limits or peak decode activity from the averages.
+
+For a matched desktop comparison, run `scripts/validate_windows.py` with `--native-window` for the default package and `--official-runtime RUNTIME_DIR` for the preview. Use a new output directory each time. Both modes record hardware, backend, first text, stop and retry, and per-process memory snapshots while the model is loaded and after unload. These snapshots measure residency at the sampling point, not peak allocation. Use `--switch` for replacement and reuse and `--batch-tokens 32 --clients 1 2` for synchronized requests.
+
+### Comparing CPU and Vulkan synthetic logits
+
+On the RX 9060 XT, the release Blood `cpu_synth` integration target with default Vulkan Q4 had 13 passes, 10 failures and 3 ignored tests. Nine comparisons exceeded their CPU logit tolerance and the canvas comparison failed. Repeating the same executable with `RAPTOR_KV_QUANT=q8` and separately with `RAPTOR_KV_QUANT=f16` produced 23 passes and 3 ignored tests each. The CPU-only CI job disables default features and cannot exercise these differences. Compare the same fixture at the original tolerance when evaluating KV precision. Keep the default failures visible. The precision trials change only the child process environment. No model weights, installed settings or production defaults change.
+
 The [latest RX 9060 XT placement trials](RDNA4-PLACEMENT.md) cover automatic expert placement, CPU overflow, compact cache use, cooperative matrix changes and paired input and output measurements on both GGUFs.
 
 See [single-request output speed on the RX 9060 XT](DECODE-RX9060XT.md) for the 256-row verification experiment, separate fresh-generation and file-edit results, and Q8 controls.

@@ -1,11 +1,11 @@
 [Unit]
-Description=raptor nightly GPU regression check (tests, count-test, MTP losslessness)
+Description=RaptorLLM nightly synthetic GPU regression check
 
 [Service]
 Type=oneshot
-# Edit the path to your checkout. Add --bench to also compare against ci/bench-baseline*.md.
-WorkingDirectory=%h/Projeler/raptor
-ExecStart=%h/Projeler/raptor/ci/nightly_gpu_check.sh
+# Set the checkout path in a user override if it differs.
+WorkingDirectory=%h/RaptorLLM
+ExecStart=/usr/bin/bash ci/nightly_gpu_check.sh --synthetic
 Nice=10
 # A hung GPU test must not hold the machine for hours.
 TimeoutStartSec=3h

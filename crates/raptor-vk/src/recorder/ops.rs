@@ -1475,7 +1475,7 @@ impl<'a> Recorder<'a> {
         );
     }
 
-    /// GigaChat 4's gated RMS norm (`gated_norm.comp`) of `batch` rows of `x` from `row0` on, each the first `n` of
+    /// GigaChat 4's gated RMS norm (`normalize_gates.comp`) of `batch` rows of `x` from `row0` on, each the first `n` of
     /// `stride` values. `norm` is the weight, the gate's up `[16][n]` and down `[n][16]` matrix. `add`: add the result to
     /// `out` instead of storing it. Rows of `out` have the stride of `x`.
     #[allow(clippy::too_many_arguments)]
@@ -1612,11 +1612,11 @@ impl<'a> Recorder<'a> {
     pub fn hc_combine_batch(&mut self, res: &Buffer, block: &Buffer, inj: &Buffer, n: u32, hc: u32, batch: u32) {
         let pc = [n, hc];
         let (pipe, gx) = if n.is_multiple_of(4) {
-            (&self.ctx.pipelines.hc_combine4, (n * hc / 4).div_ceil(256))
+            (&self.ctx.pipelines.hc_combine4, (n / 4).div_ceil(256))
         } else {
-            (&self.ctx.pipelines.hc_combine, (n * hc).div_ceil(256))
+            (&self.ctx.pipelines.hc_combine, n.div_ceil(256))
         };
-        self.dispatch_raw(pipe, &[res.buf, block.buf, inj.buf], bytemuck::cast_slice(&pc), gx, batch, 1);
+        self.dispatch_raw(pipe, &[res.buf, block.buf, inj.buf], bytemuck::cast_slice(&pc), gx, batch, hc);
     }
 
     /// `hc_combine_batch` on the block `a + b` (the two expert outputs summed on the fly).
@@ -1624,11 +1624,11 @@ impl<'a> Recorder<'a> {
     pub fn hc_combine_add_batch(&mut self, res: &Buffer, a: &Buffer, b: &Buffer, inj: &Buffer, n: u32, hc: u32, batch: u32) {
         let pc = [n, hc];
         let (pipe, gx) = if n.is_multiple_of(4) {
-            (&self.ctx.pipelines.hc_combine_add4, (n * hc / 4).div_ceil(256))
+            (&self.ctx.pipelines.hc_combine_add4, (n / 4).div_ceil(256))
         } else {
-            (&self.ctx.pipelines.hc_combine_add, (n * hc).div_ceil(256))
+            (&self.ctx.pipelines.hc_combine_add, n.div_ceil(256))
         };
-        self.dispatch_raw(pipe, &[res.buf, a.buf, b.buf, inj.buf], bytemuck::cast_slice(&pc), gx, batch, 1);
+        self.dispatch_raw(pipe, &[res.buf, a.buf, b.buf, inj.buf], bytemuck::cast_slice(&pc), gx, batch, hc);
     }
 
     /// Gated per-head RMS norm with a sigmoid output gate (Qwen4); `gated_rms_norm` uses silu.

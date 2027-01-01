@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+blood = ["dep:raptor-blood"]
+
 [dependencies]
+raptor-blood = { workspace = true, optional = true }
 raptor-gguf.workspace = true
 rustc-hash.workspace = true
 sha2.workspace = true

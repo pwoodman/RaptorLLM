@@ -1,0 +1,167 @@
+namespace distribution
+
+// Each entry names a source capability, an archive path and a mode.
+// No directory scans. Stale DLLs and unrelated files cannot enter the package.
+@derive(std.Json)
+priv struct Entry {
+    priv source: str,
+    priv name: str,
+    priv value: str,
+    priv mode: u32,
+}
+
+@derive(std.Json)
+priv struct Plan {
+    priv first: str,
+    priv second: str,
+    priv entries: Vec<Entry>,
+    priv control: str,
+    priv info: str,
+    priv menu: str,
+    priv shortcuts: Vec<str>,
+}
+
+priv fn add(mut entries: Vec<Entry>, source: str, name: str, value: str) {
+    let mode = if source == "program" { 493u32 } else { 420u32 }
+    entries.push(Entry { source: source.clone(), name: name.clone(), value: value.clone(), mode })
+}
+
+priv fn plan(version: str, system: u32, size: u64) -> Plan {
+    let files: Vec<Entry> = []
+    let linux = system == 3
+    let doc = if linux { "usr/share/doc/raptorllm/" } else { "" }
+    for program in ["RaptorLLM","raptor-cli","raptor-server"] {
+        let name = if linux { "usr/bin/${program}" } else { "${program}.exe" }
+        add(mut files, "program", name, program)
+    }
+    if system == 1 || system == 5 {
+        add(mut files, "library", "raptor_blood.dll", "raptor_blood.dll")
+    }
+    if system != 4 {
+        let notices = if linux { "${doc}blood/" } else { "docs/blood/" }
+        for file in ["LICENSE","THIRD-PARTY-NOTICES.md","UNICODE-LICENSE.txt"] {
+            add(mut files, "notice", "${notices}${file}", file)
+        }
+    }
+    for file in ["LICENSE","README.md","docs/DECODE-EXPERIMENTS.md","docs/KV-COMPARISON.md","docs/RAPTOR-DRIVE.md","docs/DESKTOP.md","docs/OFFICIAL-RUNTIME.md"] {
+        add(mut files, "asset", "${doc}${file}", file)
+    }
+    add(mut files, "licenses", "${doc}THIRD-PARTY-LICENSES.txt", "")
+    if linux {
+        add(mut files, "asset", "usr/share/applications/raptorllm.desktop", "packaging/raptorllm.desktop")
+        add(mut files, "asset", "usr/share/icons/hicolor/256x256/apps/raptorllm.png", "packaging/raptorllm.png")
+        add(mut files, "asset", "usr/share/licenses/raptorllm/LICENSE", "LICENSE")
+        let kib = size / 1024 + (if size % 1024 == 0 { 0u64 } else { 1u64 })
+        let control = "Package: raptorllm\nVersion: ${version}-1\nArchitecture: amd64\nMaintainer: RaptorLLM contributors <noreply@github.com>\nSection: utils\nPriority: optional\nInstalled-Size: ${kib}\nDepends: libc6 (>= 2.35), libgcc-s1, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libwayland-client0, libvulkan1, xdg-desktop-portal\nDescription: Native desktop, CLI and inference API for local GGUF models\n"
+        let info = "pkgname = raptorllm\npkgbase = raptorllm\npkgver = ${version}-1\npkgdesc = Native desktop, CLI and inference API for GGUF models\nurl = https://github.com/pwoodman/RaptorLLM\nsize = ${size}\narch = x86_64\nlicense = MIT\ndepend = glibc\ndepend = gcc-libs\ndepend = libglvnd\ndepend = libxkbcommon\ndepend = libxkbcommon-x11\ndepend = libx11\ndepend = libxcursor\ndepend = libxi\ndepend = wayland\ndepend = vulkan-icd-loader\ndepend = xdg-desktop-portal\n"
+        return Plan { first: "raptorllm_${version}-1_amd64.deb", second: "raptorllm-${version}-1-x86_64.pkg.tar.gz",
+            entries: move files, control, info, menu:"",shortcuts:[] }
+    }
+    add(mut files, "version", "version.txt", "")
+    if system == 5 {
+        for file in ["raptor-stock.dll","llama.dll","ggml.dll","ggml-base.dll","ggml-vulkan.dll",
+                     "ggml-cpu-haswell.dll","libomp.dll","LICENSE-LLVM-OpenMP","LICENSE-llama.cpp"] {
+            add(mut files, "runtime", "runtime/${file}", file)
+        }
+        add(mut files, "literal", "Start with llama.cpp.cmd",
+            "@echo off\r\nsetlocal\r\nset \"RAPTOR_STOCK_DIR=%~dp0runtime\"\r\n\"%~dp0RaptorLLM.exe\"\r\n")
+        return Plan { first: "RaptorLLM-v${version}-official-vulkan-x64.zip", second: "",
+            entries: move files, control: "", info: "", menu: "", shortcuts: [] }
+    }
+    add(mut files, "setup", "raptor-update.exe", "raptor-setup.exe")
+    for mode in ["q8","hk8v4","tq3","tq3v2"] {
+        add(mut files, "literal", "RaptorLLM-${mode}.cmd",
+            "@echo off\r\nsetlocal\r\nset \"RAPTOR_KV_QUANT=${mode}\"\r\n\"%~dp0RaptorLLM.exe\"\r\n")
+    }
+    let base = "RaptorLLM-v${version}-x86_64-windows"
+    Plan { first: "${base}.zip", second: "${base}-setup.exe", entries: move files, control: "", info: "",
+        menu: "Microsoft/Windows/Start Menu/Programs/RaptorLLM Engine",
+        shortcuts: ["RaptorLLM","RaptorLLM.exe","Update RaptorLLM","raptor-update.exe"] }
+}
+
+// 1 = native Blood Windows, 3 = Linux, 4 = x64 host-only, 5 = portable official Vulkan preview.
+@export("raptor_distribution")
+pub fn distribution_plan(system: u32, version: [u8], size: u64, mut output: [u8]) -> u64 {
+    if system != 1 && system != 3 && system != 4 && system != 5 || !release(version) { return 0 }
+    let name = std.text.from_utf8_slice(version) ?? ""
+    let bytes = std.bytes.of_str(std.json.encode(plan(name, system, size)))
+    if bytes.len() > output.len() { return 0 }
+    for i in 0..bytes.len() { output[i] = bytes[i] }
+    bytes.len()
+}
+
+// Validate architecture before storing an executable. Never run a target
+// binary to inspect it. Only x86-64 is accepted.
+@export("raptor_image")
+pub fn image(system: u32, data: [u8], library: bool) -> bool {
+    if system == 3 {
+        let .Some(elf) = binfmt.parse_elf64(data) else { return false }
+        let h = elf.ehdr
+        if library || h.e_machine != binfmt.EM_X86_64 ||
+            (h.e_type != binfmt.ET_EXEC && h.e_type != binfmt.ET_DYN) || h.e_entry == 0 { return false }
+        let entry = false
+        for seg in elf.phdrs {
+            if seg.p_type == binfmt.PT_LOAD {
+                if seg.p_offset > data.len() || seg.p_filesz > data.len() - seg.p_offset ||
+                    seg.p_filesz > seg.p_memsz { return false }
+                if seg.p_flags & 1 != 0 && h.e_entry >= seg.p_vaddr && h.e_entry - seg.p_vaddr < seg.p_filesz {
+                    entry = true
+                }
+            }
+        }
+        return entry
+    }
+    if system != 1 && system != 4 && system != 5 { return false }
+    let .Some(pe) = binfmt.parse_pe(data) else { return false }
+    let h = pe.header
+    if !h.pe32_plus || h.machine != binfmt.PE_MACHINE_AMD64 || h.characteristics & 2 == 0 ||
+        (h.characteristics & 0x2000 != 0) != library || h.size_of_headers.to_u64() > data.len() ||
+        h.size_of_image == 0 || h.number_of_sections == 0 { return false }
+    for sec in pe.sections {
+        if sec.size_of_raw_data != 0 &&
+            sec.pointer_to_raw_data.to_u64() + sec.size_of_raw_data.to_u64() > data.len() { return false }
+    }
+    if h.address_of_entry_point == 0 { return library }
+    let .Some(code) = binfmt.section_for_rva(pe,h.address_of_entry_point) else { return false }
+    code.executable() && binfmt.rva_to_offset(pe,h.address_of_entry_point).is_some()
+}
+
+test "package plans keep CPU architectures separate and Linux modes intact" {
+    let win = plan("2.0.0", 1, 0)
+    let plain = plan("2.0.0", 4, 0)
+    let linux = plan("2.0.0", 3, 1025)
+    assert win.entries.len() == plain.entries.len() + 4
+    let preview = plan("2.0.0", 5, 0)
+    assert preview.first == "RaptorLLM-v2.0.0-official-vulkan-x64.zip"
+    assert preview.second == "" && preview.entries.len() == win.entries.len() + 5
+    assert preview.entries[preview.entries.len()-1].value.contains("RAPTOR_STOCK_DIR")
+    assert plain.second == "RaptorLLM-v2.0.0-x86_64-windows-setup.exe"
+    let buf = [0u8; 128]
+    assert distribution_plan(2,std.bytes.of_str("2.0.0"),0,mut buf) == 0
+    assert linux.first == "raptorllm_2.0.0-1_amd64.deb"
+    assert linux.entries[0].mode == 493 && linux.entries[3].mode == 420
+    assert linux.control.contains("Installed-Size: 2\n")
+    assert linux.entries[3].name == "usr/share/doc/raptorllm/blood/LICENSE"
+    assert linux.entries[5].name == "usr/share/doc/raptorllm/blood/UNICODE-LICENSE.txt"
+}
+
+test "a matching machine number alone does not make an executable" {
+    let pe = [0u8; 70]
+    pe[0] = 77
+    pe[1] = 90
+    pe[60] = 64
+    pe[64] = 80
+    pe[65] = 69
+    pe[68] = 100
+    pe[69] = 134
+    assert !image(1,pe,false) && !image(5,pe,true)
+    let elf = [0u8; 20]
+    elf[0] = 127
+    elf[1] = 69
+    elf[2] = 76
+    elf[3] = 70
+    elf[4] = 2
+    elf[5] = 1
+    elf[18] = 62
+    assert !image(3,elf,false)
+}

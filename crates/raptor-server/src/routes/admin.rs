@@ -46,7 +46,10 @@ pub(crate) async fn raptor_load(State(st): State<Arc<AppState>>, AxPath(id): AxP
     } else if st.engine_kind(&entry) == "native-vulkan" {
         st.ensure_native(&entry).await.map(|_| ())
     } else {
-        st.ensure_bridge(&entry).await.map(|_| ())
+        return oai_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Unsupported model architecture: {}", entry.arch),
+        );
     };
     match res {
         Ok(()) => Json(json!({ "status": "loaded", "model": entry.id })).into_response(),
@@ -248,7 +251,7 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
             let resident = active.filter(|a| a.id == m.id);
             let drive = resident.and_then(|a| a.raptor.as_ref());
             let drive_available = snap.drive_available && m.engine == "native-vulkan" && m.modalities.contains(&"text");
-            let mut model = json!({
+            json!({
                 "id": m.id,
                 "object": "model",
                 "owned_by": "raptorllm",
@@ -267,9 +270,7 @@ pub(crate) async fn list_models(State(st): State<Arc<AppState>>) -> Json<Value> 
                     "training_context": m.training_context,
                     "requested_context": m.requested_context,
                 }
-            });
-            crate::legacy::add_model_alias(&mut model);
-            model
+            })
         })
         .collect();
     Json(json!({ "object": "list", "data": data }))

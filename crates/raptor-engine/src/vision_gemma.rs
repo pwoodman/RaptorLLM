@@ -13,7 +13,7 @@
 //!   `soft_emb_norm` and the input projection.
 
 use crate::exec::EngineError;
-use crate::nn::layer_norm;
+use crate::nn::normalize;
 use crate::vision::{dot, gelu_tanh, linear_rows, VisionEmbeds};
 use raptor_gguf::{GgufFile, TensorInfo};
 use rayon::prelude::*;
@@ -491,19 +491,22 @@ impl GemmaVisionEncoder {
             let (n1w, n1b) = &self.patch_norms[0];
             let mut x = vec![0f32; n * taps];
             x.par_chunks_mut(taps).enumerate().for_each(|(t, o)| {
-                patch_vec(t, o);
-                let normed = layer_norm(o, n1w, n1b, 1e-5);
-                o.copy_from_slice(&normed);
+                let mut patch = vec![0.; taps];
+                patch_vec(t, &mut patch);
+                normalize(&patch, n1w, n1b, 1e-5, o);
             });
             let mut hid = lin.apply(&self.g, &x, n);
             let (n2w, n2b) = &self.patch_norms[1];
             let (n3w, n3b) = &self.patch_norms[2];
             hid.par_chunks_mut(d).enumerate().for_each(|(t, row)| {
-                let normed = layer_norm(row, n2w, n2b, 1e-5);
+                let mut added = vec![0.; d];
+                normalize(row, n2w, n2b, 1e-5, &mut added);
                 let (py, px) = (t / pw, t % pw);
                 let (tx, ty) = (&self.pos[px * d..][..d], &self.pos[(self.n_pos + py) * d..][..d]);
-                let added: Vec<f32> = (0..d).map(|i| normed[i] + tx[i] + ty[i]).collect();
-                row.copy_from_slice(&layer_norm(&added, n3w, n3b, 1e-5));
+                for i in 0..d {
+                    added[i] = added[i] + tx[i] + ty[i];
+                }
+                normalize(&added, n3w, n3b, 1e-5, row);
             });
             return hid;
         }
@@ -547,7 +550,7 @@ impl GemmaVisionEncoder {
                         &zeros
                     }
                 };
-                o.copy_from_slice(&layer_norm(r, w.expect("layer norm weight"), b, self.eps));
+                normalize(r, w.expect("layer norm weight"), b, self.eps, o);
             }
         });
         out
@@ -1079,7 +1082,7 @@ mod tests {
         };
         assert!(bad_bias.check("x", 3, Some(2)).is_err());
 
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let dir = std::path::PathBuf::from(home).join("models/gemma-mmproj");
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut seen = 0;
@@ -1102,7 +1105,7 @@ mod tests {
     /// flat colour flat. Uses the 12B projector only for its geometry (skips without it).
     #[test]
     fn gemma4_preprocess_bounds() {
-        let home = std::env::var("HOME").unwrap_or_default();
+        let Some(home) = crate::test_fixtures::root() else { return };
         let p = std::path::PathBuf::from(home).join("models/gemma-mmproj/mmproj-gemma-4-12b-F16.gguf");
         if !p.exists() {
             return;

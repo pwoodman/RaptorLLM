@@ -1,64 +1,117 @@
 {
-  "version": "2.0.0",
+  "version": "2.1.0",
   "review": {
     "codex/agent-guidance": {
       "head": "ed41e6c97dd50c65d4ba32d4883620c92b83ffb6",
       "decision": "superseded",
-      "reason": "Current guidance preserves approved-model and GPU-serialization rules and replaces obsolete browser-specific instructions with the native desktop policy.",
+      "reason": "The standalone guidance commit comes from a separate history. The current guide keeps the model checks and shared GPU rules and adds revision checks, isolated test folders and the native desktop release process.",
       "evidence": [
         "AGENTS.md"
+      ]
+    },
+    "codex/blood-engine": {
+      "changes": "691343d17b337204d71a956f8390d8499acc2c72fb174084a991aa31bed094b4",
+      "head": "16b5e3cd4f017b4706a1b712a8c89e02c5d61a63",
+      "decision": "integrated",
+      "reason": "The candidate incorporates the Blood desktop and packaging routines, checkpoint and memory policies, and the stock runtime adapter. The official runtime checks replace the three scripts for the retired patched backend. The stock backend remains an optional preview.",
+      "evidence": [
+        "crates/raptor-engine/blood/checkpoints.blood",
+        "crates/raptor-engine/src/engine/stock.rs",
+        "crates/raptor-package/blood/installer.blood",
+        "scripts/test_official_runtime.py",
+        "docs/OFFICIAL-RUNTIME.md"
       ]
     },
     "codex/blood-inference": {
       "changes": "25eec4f23f9a56e58205cc6e7f5e9f1c3d970a4843b2d0a1e3b88669f2236def",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
       "decision": "deferred",
-      "reason": "The benchmark's raw-prompt and local capture options and the comparison results are integrated. The standalone Blood and llama.cpp runner remains an experiment with a separate toolchain. The Vulkan results show cross-runtime output differences and different Qwen overflow placement.",
-      "evidence": ["scripts/gpu_bench.py", "scripts/test_gpu_bench.py", "docs/GPU-TESTING.md", "docs/DECODE-EXPERIMENTS.md"]
+      "reason": "The paired harness retains raw prompts and per-process captures. Keep the separate Blood executable, C backend and setup script out of the native packages until their toolchain, token agreement and memory placement have independent qualification.",
+      "evidence": [
+        "scripts/gpu_bench.py",
+        "docs/DECODE-EXPERIMENTS.md"
+      ]
     },
     "codex/blood-microtest": {
       "changes": "67579222d11705f43fea02cbd4a8047a6404f16e76dfff36bec8fcc053de3424",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
       "decision": "deferred",
-      "reason": "The standalone Blood experiment checks the fixed 24-byte GGUF prefix against the Rust reader. It has its own toolchain and synthetic fixtures. The v2 package builds and tests the Rust reader directly.",
-      "evidence": ["crates/raptor-gguf/src/gguf.rs", "docs/FEATURE-MAP.md"]
+      "reason": "The standalone 24-byte GGUF prefix experiment has a separate package and fixtures. The engine has its own Blood and Rust readers. Port any additional malformed-header cases into their parity tests before considering the separate test package.",
+      "evidence": [
+        "crates/raptor-engine/blood/gguf.blood",
+        "crates/raptor-gguf/src/blood.rs",
+        "crates/raptor-gguf/src/gguf.rs"
+      ]
     },
     "codex/ci-build-speed": {
       "changes": "37deb6f77063c990bd1442d3468d36085d47273bd523b7817f0019032743b539",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
       "decision": "integrated",
-      "reason": "The v2 candidate incorporates the five CI changes, with model-isolating nextest wrappers and target-specific Windows builds. The native matrix passed on the draft v2 baseline. Recheck the matrix on the final candidate.",
+      "reason": "The supported Windows x64 and Linux x86-64 jobs use separate test and build tasks. The workflows retain caching, Linux lld, reduced debug output and nextest with model isolation. The earlier Windows ARM64 rows are outside this release matrix.",
       "evidence": [
         ".github/workflows/audit.yml",
         ".github/workflows/ci.yml",
         ".github/workflows/packages.yml",
-        "docs/DESKTOP.md",
-        "docs/FEATURE-MAP.md"
+        "ci/run_nextest.py",
+        "ci/test_nextest_policy.py"
+      ]
+    },
+    "codex/independent-engine": {
+      "changes": "1d6fff284891735c4a1965881dbaefbf3dff12ca57bfd8ab3d89df4af156edd9",
+      "head": "16b5e3cd4f017b4706a1b712a8c89e02c5d61a63",
+      "decision": "integrated",
+      "reason": "The release candidate takes its source from the reviewed engine snapshot, including native package validation, the optional Qwen staging and verification controls and the Muse DFlash2 proposal limit. Versioning and release metadata are reviewed separately. Recheck the packaged builds at the final revision.",
+      "evidence": [
+        "crates/raptor-package/src/lib.rs",
+        "crates/raptor-engine/src/qwen4_vk.rs",
+        "crates/raptor-engine/src/dflash.rs",
+        "scripts/test_gpu_bench.py",
+        "docs/DECODE-EXPERIMENTS.md"
+      ]
+    },
+    "codex/inference-performance-observability": {
+      "head": "afa695a9e6f4baca2601a75482c221d2af3b90aa",
+      "decision": "deferred",
+      "reason": "This separate line of work adds startup and performance views, flight recording, device sensors, shared prediction-head verification and Vulkan experiments. Rebase it onto the current runtime, review recording privacy, and rerun desktop, cancellation, multi-client and matched performance checks before integration. Its measurements apply to its own build.",
+      "evidence": [
+        "crates/raptor-server/src/telemetry/journal.rs",
+        "crates/raptor-engine/src/engine/slots.rs",
+        "docs/FEATURE-MAP.md",
+        "docs/GPU-TESTING.md"
       ]
     },
     "codex/model-lifecycle": {
       "changes": "7b53a87f963a2829cb5897d62e53ddc445a0f1219b5523d2184c797a17a173e8",
       "head": "c4afda37f936e5cdee65b69884ad36c78a7270e9",
       "decision": "integrated",
-      "reason": "The v2 candidate incorporates the model discovery, companion naming, admission, residency and switch changes under the renamed crates. It adds revision matching, busy replacement handling and companion deduplication. Recheck real-model Windows unload and switching on the final candidate.",
+      "reason": "The current app and server include model companion grouping, replacement confirmation, resident model admission and independent expiry of parked models. The switch panel and server tests cover capacity checks and catalog grouping.",
       "evidence": [
-        "crates/raptor-server/src/state/admission.rs",
+        "crates/raptor-app/src/desktop/library.rs",
         "crates/raptor-app/src/desktop/switch.rs",
-        "crates/raptor-app/src/desktop/library.rs"
+        "crates/raptor-server/src/state/admission.rs",
+        "crates/raptor-server/src/tests.rs",
+        "crates/raptor-sysfs/src/governor.rs"
       ]
     },
     "droid/identify-high-value": {
       "changes": "d7171409f0810b4d81b4a3d620be5f0c48338a8bdb64c540dbb17f283a177c03",
       "head": "aff375e8d14a867eaefe54eab3a8e387c3aee521",
       "decision": "deferred",
-      "reason": "The untracked planning handoff calls for remaining performance and runtime evidence. The tracked feature map and experiment log record the implemented changes and outstanding gates. Keep the private planning file in its worktree.",
-      "evidence": ["docs/FEATURE-MAP.md", "docs/DECODE-EXPERIMENTS.md"]
+      "reason": "This checkout contains a local planning handoff for 2.0. Keep the handoff private. Qualify outstanding performance and utilization ideas against the native product and document accepted features with their own tests and measurements.",
+      "evidence": [
+        "docs/FEATURE-MAP.md",
+        "docs/DECODE-EXPERIMENTS.md"
+      ]
     },
     "origin/codex/windows-gpu-ux-speed-review": {
       "head": "e99abd53cfd01eaf25165e0d2b35636713c6ca2e",
       "decision": "superseded",
-      "reason": "The legacy branch's browser setup, updater, benchmarking, local model discovery and draft-head experimentation are represented by the v2 native desktop, Rust packaging, paired CLI tests and native drafting. Keep its historical GPU results as evidence for that build only.",
-      "evidence": ["docs/DESKTOP.md", "docs/FEATURE-MAP.md", "docs/DECODE-EXPERIMENTS.md"]
+      "reason": "The historical Windows 0.2.1 runtime and browser workflow predate the current architecture. The candidate uses native model management, Rust packages and the current prediction-head verifier. Historical tuning and update scripts are excluded.",
+      "evidence": [
+        "docs/DESKTOP.md",
+        "crates/raptor-package/src/main.rs",
+        "crates/raptor-engine/src/engine/generate.rs"
+      ]
     }
   }
 }

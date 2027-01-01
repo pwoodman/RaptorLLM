@@ -124,7 +124,23 @@ impl DenseLayout {
     }
 
     /// The first layer whose weights stay in host memory; the model's layer count when all fit.
+    #[cfg(feature = "blood")]
     pub(crate) fn first_host_layer(&self, free: u64, reserve: u64) -> usize {
+        unsafe extern "C" {
+            fn raptor_dense_resident(layers: *const u64, n: usize, logical: usize, fixed: u64, free: u64, reserve: u64) -> usize;
+        }
+        crate::blood::checked(unsafe {
+            raptor_dense_resident(self.layers.as_ptr(), self.layers.len(), self.n_layer, self.fixed, free, reserve)
+        })
+    }
+
+    #[cfg(not(feature = "blood"))]
+    pub(crate) fn first_host_layer(&self, free: u64, reserve: u64) -> usize {
+        self.first_host_layer_reference(free, reserve)
+    }
+
+    #[cfg(any(test, not(feature = "blood")))]
+    fn first_host_layer_reference(&self, free: u64, reserve: u64) -> usize {
         let mut left = free.saturating_sub(self.fixed).saturating_sub(reserve);
         for (i, &b) in self.layers.iter().enumerate() {
             if b > left {
@@ -137,7 +153,51 @@ impl DenseLayout {
 
     /// How to share the FFN of every layer between GPU and CPU when the model does not fit, instead of leaving whole
     /// layers in host memory. `None` when that is not possible, or not faster with these rates (`force`: whenever possible).
+    #[cfg(feature = "blood")]
     pub(crate) fn cpu_split(&self, free: u64, reserve: u64, n_ff: usize, rates: Rates, force: bool) -> Option<CpuSplit> {
+        unsafe extern "C" {
+            fn raptor_dense_split(
+                layers: *const u64,
+                n: usize,
+                ffn: *const u64,
+                len: usize,
+                fixed: u64,
+                free: u64,
+                reserve: u64,
+                neurons: usize,
+                cpu_rate: f64,
+                bus_rate: f64,
+                force: bool,
+                pcie: &mut usize,
+            ) -> usize;
+        }
+        let mut pcie = 0;
+        let host = crate::blood::checked(unsafe {
+            raptor_dense_split(
+                self.layers.as_ptr(),
+                self.layers.len(),
+                self.ffn.as_ptr(),
+                self.ffn.len(),
+                self.fixed,
+                free,
+                reserve,
+                n_ff,
+                rates.cpu,
+                rates.pcie,
+                force,
+                &mut pcie,
+            )
+        });
+        (host != 0).then_some(CpuSplit { host, pcie })
+    }
+
+    #[cfg(not(feature = "blood"))]
+    pub(crate) fn cpu_split(&self, free: u64, reserve: u64, n_ff: usize, rates: Rates, force: bool) -> Option<CpuSplit> {
+        self.cpu_split_reference(free, reserve, n_ff, rates, force)
+    }
+
+    #[cfg(any(test, not(feature = "blood")))]
+    fn cpu_split_reference(&self, free: u64, reserve: u64, n_ff: usize, rates: Rates, force: bool) -> Option<CpuSplit> {
         const STEP: usize = 256; // a block of every K-quant
         /// Weights a GPU reads from its VRAM per second: only decides how long it is busy with its own share.
         const VRAM_RATE: f64 = 350e9;
@@ -536,6 +596,36 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "blood")]
+    #[test]
+    fn dense_placement_matches_reference() {
+        let mut layout = DenseLayout {
+            fixed: 100,
+            layers: vec![100_000_000, 120_000_000, 140_000_000],
+            ffn: vec![60_000_000, 70_000_000, 80_000_000],
+            kv: 0,
+            n_layer: 3,
+        };
+        for missing in [false, true] {
+            if missing {
+                layout.ffn[1] = 0;
+            }
+            for free in (0..=400_000_000).step_by(1_000_000).chain([100_000_199, 100_000_200, 360_000_200]) {
+                assert_eq!(layout.first_host_layer(free, 100), layout.first_host_layer_reference(free, 100));
+                for neurons in [256, 1025, 19968] {
+                    for rates in [Rates { cpu: 43e9, pcie: 28e9 }, Rates { cpu: 3e9, pcie: 7e9 }] {
+                        for force in [false, true] {
+                            assert_eq!(
+                                layout.cpu_split(free, 100, neurons, rates, force),
+                                layout.cpu_split_reference(free, 100, neurons, rates, force)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn released_memory_goes_to_vram_then_host() {
         let f = FreeMem {
@@ -551,14 +641,14 @@ mod tests {
         assert_eq!((r.vram, r.host), (Some(2), Some(25)));
     }
 
-    /// A header-only model must plan exactly like the file itself. Every model in `RAPTOR_MODELS_DIR` (~/models):
+    /// A header-only model must plan exactly like the file itself. Every staged model under `RAPTOR_TEST_FIXTURES/models`:
     /// `cargo test -p raptor-engine --lib -- --ignored header_only_plans --nocapture`.
     #[test]
     #[ignore = "needs local models"]
     fn header_only_plans_like_the_file() {
-        let dir = std::env::var("RAPTOR_MODELS_DIR").unwrap_or_else(|_| format!("{}/models", std::env::var("HOME").unwrap()));
+        let dir = PathBuf::from(crate::test_fixtures::root().expect("set RAPTOR_TEST_FIXTURES to an isolated test root")).join("models");
         let mut n = 0;
-        for e in raptor_gguf::catalog::scan(&[PathBuf::from(dir)]) {
+        for e in raptor_gguf::catalog::scan(&[dir]) {
             let full = GgufFile::open(&e.path).unwrap();
             let parts = raptor_gguf::model_files(&e.path)
                 .iter()

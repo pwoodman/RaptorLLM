@@ -1,8 +1,5 @@
-use raptor_gguf::preset::Presets;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -34,139 +31,6 @@ pub fn hip_probe() -> HipProbe {
     }
 }
 
-pub struct LlamaBridgeHandle {
-    pub model_id: String,
-    pub port: u16,
-    child: Child,
-}
-
-impl LlamaBridgeHandle {
-    pub fn base_addr(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    pub fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for LlamaBridgeHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-pub struct ManagedLlamaBridge {
-    pub bin_path: PathBuf,
-    pub lib_dir: PathBuf,
-}
-
-impl Default for ManagedLlamaBridge {
-    fn default() -> Self {
-        let root = std::env::var("LLAMA_CPP_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(|h| PathBuf::from(h).join("llama.cpp"))
-                    .unwrap_or_else(|_| PathBuf::from("./llama.cpp"))
-            });
-        let lib_dir = root.join("build/bin");
-        Self {
-            bin_path: lib_dir.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX)),
-            lib_dir,
-        }
-    }
-}
-
-impl ManagedLlamaBridge {
-    pub fn available(&self) -> bool {
-        self.bin_path.exists()
-    }
-
-    /// Spawns a dedicated loopback `llama-server` configured from `models-preset.ini`
-    /// and waits until `/health` responds.
-    pub async fn spawn_model(
-        &self,
-        model_id: &str,
-        model_path: &Path,
-        mmproj_path: Option<&Path>,
-        presets: &Presets,
-        port: u16,
-    ) -> Result<LlamaBridgeHandle, String> {
-        if !self.available() {
-            return Err(format!("llama-server not found at {}", self.bin_path.display()));
-        }
-        let resolved = presets.resolve(model_id);
-        let mut cmd = Command::new(&self.bin_path);
-        // Prepend (not replace) the library search path so ROCm/CUDA libs already on it stay visible;
-        // Windows resolves DLLs through PATH.
-        let lib_var = if cfg!(windows) { "PATH" } else { "LD_LIBRARY_PATH" };
-        let mut search = vec![self.lib_dir.clone()];
-        if let Some(existing) = std::env::var_os(lib_var) {
-            search.extend(std::env::split_paths(&existing));
-        }
-        if let Ok(joined) = std::env::join_paths(search) {
-            cmd.env(lib_var, joined);
-        }
-        cmd.arg("-m")
-            .arg(model_path)
-            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(mm) = mmproj_path {
-            cmd.arg("--mmproj").arg(mm);
-        }
-        if let Some(c) = resolved.get("c") {
-            cmd.args(["-c", c]);
-        }
-        if let Some(k) = resolved.get("cache-type-k") {
-            cmd.args(["--cache-type-k", k]);
-        }
-        if let Some(v) = resolved.get("cache-type-v") {
-            cmd.args(["--cache-type-v", v]);
-        }
-        if resolved.get("fa").map(|v| v == "1" || v == "on").unwrap_or(false) {
-            cmd.args(["-fa", "on"]);
-        }
-        if let Some(ngl) = resolved.get("n-gpu-layers") {
-            cmd.args(["-ngl", ngl]);
-        }
-        if let Some(moe) = resolved.get("n-cpu-moe") {
-            cmd.args(["--n-cpu-moe", moe]);
-        }
-        if let Some(ub) = resolved.get("ub") {
-            cmd.args(["-ub", ub]);
-        }
-
-        let child = cmd.spawn().map_err(|e| format!("spawn llama-server: {e}"))?;
-        // Own the child right away: if this future is cancelled (or any path below returns early) the
-        // handle's Drop kills the process instead of leaking a llama-server that holds VRAM.
-        let mut handle = LlamaBridgeHandle {
-            model_id: model_id.to_string(),
-            port,
-            child,
-        };
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let addr = format!("127.0.0.1:{port}");
-        while Instant::now() < deadline {
-            if let Ok(Some(st)) = handle.child.try_wait() {
-                return Err(format!("llama-server exited early: {st}"));
-            }
-            // Each probe is bounded: a server that accepts the connection but stalls `/health` would otherwise hold
-            // one probe for the request idle timeout (300 s), far past the deadline.
-            let probe = http_request(&addr, "GET", "/health", "application/json", &[]);
-            if let Ok(Ok((200, _))) = tokio::time::timeout(Duration::from_secs(2), probe).await {
-                return Ok(handle);
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        Err("llama-server health timeout".into())
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct MergenBridge {
     pub endpoint: String,
@@ -187,32 +51,6 @@ impl MergenBridge {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct StrataBridge {
-    pub root: PathBuf,
-    pub binary_present: bool,
-    pub hip: HipProbe,
-}
-
-impl StrataBridge {
-    pub fn probe() -> Self {
-        let root = std::env::var("STRATA_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(|h| PathBuf::from(h).join("Strata"))
-                    .unwrap_or_else(|_| PathBuf::from("./Strata"))
-            });
-        Self {
-            binary_present: root.join(format!("engine/strata{}", std::env::consts::EXE_SUFFIX)).exists(),
-            root,
-            hip: hip_probe(),
-        }
-    }
-}
-
 /// A streamed upstream response: status plus the body as it arrives (chunked transfer encoding is
 /// decoded). The channel closes at the end of the body; an `Err` item reports a failed read.
 pub struct StreamedResponse {
@@ -220,6 +58,7 @@ pub struct StreamedResponse {
     pub body: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 }
 
+#[cfg(not(feature = "blood"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChunkState {
     Size,
@@ -229,11 +68,13 @@ enum ChunkState {
 }
 
 /// Incremental decoder for HTTP/1.1 chunked bodies.
+#[cfg(not(feature = "blood"))]
 struct ChunkedDecoder {
     buf: Vec<u8>,
     state: ChunkState,
 }
 
+#[cfg(not(feature = "blood"))]
 impl ChunkedDecoder {
     fn new() -> Self {
         Self {
@@ -294,6 +135,53 @@ impl ChunkedDecoder {
     }
 }
 
+#[cfg(feature = "blood")]
+#[repr(C)]
+#[derive(Default)]
+struct ChunkReader {
+    phase: usize,
+    left: usize,
+    used: usize,
+    wrote: usize,
+}
+
+#[cfg(feature = "blood")]
+#[derive(Default)]
+struct ChunkedDecoder {
+    buf: Vec<u8>,
+    reader: ChunkReader,
+}
+
+#[cfg(feature = "blood")]
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn is_done(&self) -> bool {
+        self.reader.phase == 3
+    }
+    fn feed(&mut self, data: &[u8]) -> Result<Vec<u8>, String> {
+        unsafe extern "C" {
+            fn raptor_fleet_chunks(reader: &mut ChunkReader, input: *const u8, n: usize, out: *mut u8, cap: usize) -> u32;
+        }
+        self.buf.extend_from_slice(data);
+        let mut out = vec![0; self.buf.len()];
+        match raptor_blood::checked(unsafe {
+            raptor_fleet_chunks(&mut self.reader, self.buf.as_ptr(), self.buf.len(), out.as_mut_ptr(), out.len())
+        }) {
+            0 if self.reader.used <= self.buf.len() && self.reader.wrote <= out.len() => {
+                self.buf.drain(..self.reader.used);
+                out.truncate(self.reader.wrote);
+                Ok(out)
+            }
+            1 => Err("chunk size line too long".into()),
+            2 => Err("malformed chunk size".into()),
+            3 => Err("malformed chunk terminator".into()),
+            _ => Err("invalid relay state".into()),
+        }
+    }
+}
+
 /// Rejects values that could split or smuggle an HTTP request line / header.
 fn check_http_field(name: &str, v: &str) -> Result<(), String> {
     if v.contains(['\r', '\n', '\0']) {
@@ -303,7 +191,7 @@ fn check_http_field(name: &str, v: &str) -> Result<(), String> {
 }
 
 /// POSTs `body` and returns as soon as the response headers are in; the body is relayed through the
-/// returned channel while it is generated (used to stream llama-server's SSE token by token).
+/// returned channel while it is generated (used to relay fleet events incrementally).
 pub async fn http_post_stream(
     addr: &str,
     path: &str,
@@ -492,7 +380,7 @@ mod stream_tests {
 }
 
 /// Minimal async HTTP/1.1 client over `TcpStream` with connect + idle-read timeouts
-/// (safe for long-running llama-server / mergen fleet generations).
+/// (safe for long-running mergen fleet generations).
 pub async fn http_request(addr: &str, method: &str, path: &str, content_type: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
     http_request_with_headers(addr, method, path, content_type, body, &[]).await
 }
@@ -573,10 +461,21 @@ pub async fn http_request_with_headers(
     Ok((status, body))
 }
 
-/// Cap on a buffered bridge response (they are JSON replies from a local llama-server).
+/// Cap on a buffered bridge response.
 const MAX_RESPONSE_BYTES: usize = 256 << 20;
 
 /// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body (trailers ignored).
+#[cfg(feature = "blood")]
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = ChunkedDecoder::new();
+    let data = reader.feed(body)?;
+    if !reader.is_done() {
+        return Err("truncated chunked body".into());
+    }
+    Ok(data)
+}
+
+#[cfg(not(feature = "blood"))]
 fn decode_chunked(mut b: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(b.len());
     loop {

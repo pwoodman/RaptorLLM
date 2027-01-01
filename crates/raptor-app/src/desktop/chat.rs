@@ -84,6 +84,59 @@ enum MessageAction {
     Branch(usize),
 }
 
+#[cfg(feature = "blood")]
+fn message_roles(source: &[Value]) -> Vec<u8> {
+    source
+        .iter()
+        .map(|m| u8::from(m["role"] == "user") | (u8::from(m["role"] == "assistant") << 1) | (u8::from(m["content"].is_array()) << 2))
+        .collect()
+}
+
+#[cfg(feature = "blood")]
+fn prepare_message_action(source: &[Value], action: MessageAction) -> Result<(Vec<Value>, Option<String>, bool), &'static str> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Edit {
+        keep: usize,
+        input: usize,
+        remove: bool,
+        send: bool,
+        continuation: bool,
+    }
+    unsafe extern "C" {
+        fn raptor_chat_edit(kind: u32, index: usize, rows: *const u8, n: usize, edit: &mut Edit) -> u32;
+    }
+    let (kind, index) = match action {
+        MessageAction::Edit(i) => (0, i),
+        MessageAction::Retry(i) => (1, i),
+        MessageAction::Regenerate(i) => (2, i),
+        MessageAction::Continue(i) => (3, i),
+        MessageAction::Delete(i) => (4, i),
+        MessageAction::Branch(i) => (5, i),
+    };
+    let rows = message_roles(source);
+    let mut edit = Edit::default();
+    match raptor_blood::checked(unsafe { raptor_chat_edit(kind, index, rows.as_ptr(), rows.len(), &mut edit) }) {
+        0 => {}
+        1 => return Err("Message no longer exists."),
+        2 => return Err("Editing an attached message is unavailable; the original remains unchanged."),
+        3 => return Err("Regenerate applies only to the latest assistant response."),
+        4 => return Err("Retry requires a preceding text-only message; the original remains unchanged."),
+        _ => unreachable!("invalid chat action"),
+    }
+    let input = if edit.continuation {
+        Some("Continue.".into())
+    } else {
+        source.get(edit.input).map(|m| text(m).to_owned())
+    };
+    let mut messages = source[..edit.keep].to_vec();
+    if edit.remove {
+        messages.remove(index);
+    }
+    Ok((messages, input, edit.send))
+}
+
+#[cfg(not(feature = "blood"))]
 fn prepare_message_action(source: &[Value], action: MessageAction) -> Result<(Vec<Value>, Option<String>, bool), &'static str> {
     let index = match action {
         MessageAction::Edit(i)
@@ -646,24 +699,35 @@ impl Desktop {
             shift: true,
             ..Default::default()
         };
-        let last = self.chat.messages.len().checked_sub(1);
-        let user = self.chat.messages.iter().rposition(|message| message["role"] == "user");
-        let assistant = self.chat.messages.iter().rposition(|message| message["role"] == "assistant");
-        let action = if ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::E)) {
-            user.map(MessageAction::Edit)
-        } else if ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::R)) {
-            assistant.map(MessageAction::Retry)
-        } else if ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::G)) {
-            assistant.map(MessageAction::Regenerate)
-        } else if ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::C)) {
-            assistant.map(MessageAction::Continue)
-        } else if ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::D)) {
-            last.map(MessageAction::Delete)
-        } else if ctx.input_mut(|i| i.consume_key(modifiers, egui::Key::B)) {
-            last.map(MessageAction::Branch)
-        } else {
-            None
+        let keys = [egui::Key::E, egui::Key::R, egui::Key::G, egui::Key::C, egui::Key::D, egui::Key::B];
+        let Some(key) = keys.iter().position(|&k| ctx.input_mut(|i| i.consume_key(modifiers, k))) else {
+            return;
         };
+        #[cfg(feature = "blood")]
+        let index = {
+            unsafe extern "C" {
+                fn raptor_chat_shortcut(key: u32, roles: *const u8, n: usize) -> usize;
+            }
+            let rows = message_roles(&self.chat.messages);
+            let index = raptor_blood::checked(unsafe { raptor_chat_shortcut(key as u32, rows.as_ptr(), rows.len()) });
+            (index < rows.len()).then_some(index)
+        };
+        #[cfg(not(feature = "blood"))]
+        let index = match key {
+            0 => self.chat.messages.iter().rposition(|message| message["role"] == "user"),
+            1..=3 => self.chat.messages.iter().rposition(|message| message["role"] == "assistant"),
+            _ => self.chat.messages.len().checked_sub(1),
+        };
+        let action = index.map(
+            [
+                MessageAction::Edit,
+                MessageAction::Retry,
+                MessageAction::Regenerate,
+                MessageAction::Continue,
+                MessageAction::Delete,
+                MessageAction::Branch,
+            ][key],
+        );
         if let Some(action) = action {
             self.message_action(action);
         }
@@ -825,12 +889,7 @@ impl Desktop {
         self.request(Job::Save, "PUT", format!("raptor/chats/{}", c.id), record, None);
     }
     pub(super) fn can_switch_chat(&self) -> bool {
-        !self.save_failed
-            && !self.busy(Job::Chat)
-            && !self.busy(Job::Save)
-            && !self.busy(Job::Prepare)
-            && !self.busy(Job::OpenChat)
-            && self.switch.is_none()
+        self.access(self.page, 0, 0).switch
     }
 
     pub(super) fn action_blocked_reason(&self) -> &'static str {

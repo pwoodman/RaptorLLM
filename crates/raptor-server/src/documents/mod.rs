@@ -559,47 +559,19 @@ mod tests {
 
     /// A DOCX holding `document.xml` (stored or deflated).
     fn docx(xml: &str, deflate: bool) -> Vec<u8> {
-        use std::io::Write;
-        let data = if deflate {
-            let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-            e.write_all(xml.as_bytes()).unwrap();
-            e.finish().unwrap()
+        use ::zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+        use std::io::{Cursor, Write};
+        let method = if deflate {
+            CompressionMethod::Deflated
         } else {
-            xml.as_bytes().to_vec()
+            CompressionMethod::Stored
         };
-        let name = b"word/document.xml";
-        let method: u16 = if deflate { 8 } else { 0 };
-        let mut z = Vec::new();
-        z.extend_from_slice(b"PK\x03\x04");
-        z.extend_from_slice(&[20, 0, 0, 0]);
-        z.extend_from_slice(&method.to_le_bytes());
-        z.extend_from_slice(&[0; 8]); // time, date, crc
-        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        z.extend_from_slice(&(xml.len() as u32).to_le_bytes());
-        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        z.extend_from_slice(&0u16.to_le_bytes());
-        z.extend_from_slice(name);
-        z.extend_from_slice(&data);
-        let cd = z.len();
-        z.extend_from_slice(b"PK\x01\x02");
-        z.extend_from_slice(&[20, 0, 20, 0, 0, 0]);
-        z.extend_from_slice(&method.to_le_bytes());
-        z.extend_from_slice(&[0; 8]);
-        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        z.extend_from_slice(&(xml.len() as u32).to_le_bytes());
-        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        z.extend_from_slice(&[0; 12]); // extra, comment, disk, internal attrs, external attrs
-        z.extend_from_slice(&0u32.to_le_bytes()); // local header offset
-        z.extend_from_slice(name);
-        let cd_len = z.len() - cd;
-        z.extend_from_slice(b"PK\x05\x06");
-        z.extend_from_slice(&[0; 4]);
-        z.extend_from_slice(&1u16.to_le_bytes());
-        z.extend_from_slice(&1u16.to_le_bytes());
-        z.extend_from_slice(&(cd_len as u32).to_le_bytes());
-        z.extend_from_slice(&(cd as u32).to_le_bytes());
-        z.extend_from_slice(&0u16.to_le_bytes());
-        z
+        let mut package = ZipWriter::new(Cursor::new(Vec::new()));
+        package
+            .start_file("word/document.xml", SimpleFileOptions::default().compression_method(method))
+            .unwrap();
+        package.write_all(xml.as_bytes()).unwrap();
+        package.finish().unwrap().into_inner()
     }
 
     #[test]

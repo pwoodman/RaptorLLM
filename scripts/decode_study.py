@@ -12,10 +12,8 @@ import tempfile
 
 if __package__:
     from .bench_control import reservation
-    from .gpu_bench import LEGACY_ENV_PREFIX
 else:
     from bench_control import reservation
-    from gpu_bench import LEGACY_ENV_PREFIX
 
 
 PAIR = [
@@ -76,7 +74,7 @@ def main():
     args = parser.parse_args()
     results = {"exe_sha256": hashlib.sha256(args.exe.read_bytes()).hexdigest()}
     env = {k: v for k, v in os.environ.items()
-           if k.upper() == "RAPTOR_GPU" or not k.upper().startswith(("RAPTOR_", LEGACY_ENV_PREFIX))}
+           if k.upper() == "RAPTOR_GPU" or not k.upper().startswith("RAPTOR_")}
     with reservation(), tempfile.TemporaryDirectory() as td, args.out.open("x", encoding="utf8") as out:
         prompts = Path(td) / "prompts.json"
         try:

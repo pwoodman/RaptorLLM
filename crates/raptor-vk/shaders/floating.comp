@@ -1,0 +1,102 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Each partial sum spans exactly 32 lanes, independently of device wave size.
+// Narrow projections may start on any byte. Wide projections are aligned
+// to 128 bits and share each fetch across one to four input rows.
+#if defined(OP_QMV_F32_WG) || defined(OP_QMV_F16_WG) || defined(OP_QMV_BF16_WG)
+#define ALIGNED
+#else
+#extension GL_EXT_shader_8bit_storage : require
+#endif
+layout(binding=2) writeonly buffer Outputs { float result[]; };
+layout(push_constant) uniform Dimensions {
+    uint weights, activations, outputAt, columns, rows, pitch;
+#ifdef ALIGNED
+    uint batch;
+#endif
+};
+#if defined(OP_QMV_F32) || defined(OP_QMV_F32_WG)
+const uint bytes = 4;
+#else
+const uint bytes = 2;
+#endif
+
+#ifndef ALIGNED
+layout(local_size_x=128) in;
+layout(binding=0) readonly buffer Matrix { uint8_t matrix[]; };
+layout(binding=1) readonly buffer Vector { float vectorData[]; };
+
+float readValue(uint position) {
+    uint word = 0;
+    for (uint j = 0; j < bytes; ++j)
+        word |= uint(matrix[position + j]) << (8u * j);
+#ifdef OP_QMV_F16
+    return unpackHalf2x16(word).x;
+#elif defined(OP_QMV_BF16)
+    return uintBitsToFloat(word << 16);
+#else
+    return uintBitsToFloat(word);
+#endif
+}
+void main() {
+    uint line = gl_GlobalInvocationID.x / 32u;
+    uint lane = gl_LocalInvocationIndex % 32u;
+    float partial = 0.;
+    if (line < rows) {
+        uint start = weights + line * pitch;
+        for (uint col = lane; col < columns; col += 32u)
+            partial += readValue(start + col * bytes) * vectorData[activations + col];
+    }
+    float sum = subgroupClusteredAdd(partial, 32u);
+    if (lane == 0 && line < rows) result[outputAt + line] = sum;
+}
+#else
+layout(local_size_x=256) in;
+layout(binding=0) readonly buffer Matrix { uvec4 words[]; };
+layout(binding=1) readonly buffer Vectors { vec4 inputs[]; };
+shared vec4 partials[8];
+
+#ifdef OP_QMV_BF16_WG
+vec2 fromBrainFloat(uint bits) {
+    return uintBitsToFloat(uvec2(bits << 16, bits & 0xffff0000u));
+}
+#endif
+float contract(uvec4 bits, uint base) {
+#ifdef OP_QMV_F32_WG
+    return dot(uintBitsToFloat(bits), inputs[base]);
+#elif defined(OP_QMV_F16_WG)
+    vec4 lo = vec4(unpackHalf2x16(bits.x), unpackHalf2x16(bits.y));
+    vec4 hi = vec4(unpackHalf2x16(bits.z), unpackHalf2x16(bits.w));
+    return dot(lo, inputs[base]) + dot(hi, inputs[base + 1]);
+#else
+    vec4 lo = vec4(fromBrainFloat(bits.x), fromBrainFloat(bits.y));
+    vec4 hi = vec4(fromBrainFloat(bits.z), fromBrainFloat(bits.w));
+    // Router BF16 projections require ordered accumulation across all eight values.
+    float v = lo.x * inputs[base].x;
+    for (int k = 1; k != 4; ++k) v += lo[k] * inputs[base][k];
+    for (int k = 0; k != 4; ++k) v += hi[k] * inputs[base + 1][k];
+    return v;
+#endif
+}
+void main() {
+    uint line = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    uint begin = (weights + line * pitch) / 16u;
+    uint chunks = columns / (16u / bytes);
+    vec4 sums = vec4(0.);
+    for (uint j = lane; j < chunks; j += gl_WorkGroupSize.x) {
+        uvec4 block = words[begin + j];
+        uint first = activations / 4u + j * (4u / bytes);
+        for (uint prompt = 0; prompt < batch; ++prompt)
+            sums[prompt] += contract(block, first + prompt * (columns / 4u));
+    }
+    vec4 reduced = subgroupClusteredAdd(sums, 32u);
+    if (lane % 32u == 0) partials[lane / 32u] = reduced;
+    barrier();
+    if (lane < batch) {
+        float total = partials[0][lane];
+        for (int j = 1; j < 8; ++j) total += partials[j][lane];
+        result[outputAt + lane * rows + line] = total;
+    }
+}
+#endif

@@ -1,0 +1,209 @@
+namespace raptor
+
+// Return an offset into borrowed token history. No candidate tokens cross the ABI by ownership.
+@export("raptor_lookup")
+pub fn lookup(tokens: [u32], mut matched: u64) -> u64 {
+    matched = 0
+    let n = tokens.len()
+    if n < 4 {
+        return n
+    }
+    let lo = n - std.num.min(n, 32768)
+    let best = n
+    let need: u64 = 3
+    let end = n
+    while end > lo + 3 {
+        end -= 1
+        if tokens[end - 1] != tokens[n - 1] {
+            continue
+        }
+        let same: u64 = 1
+        while same < 32 && same < end && tokens[end - same - 1] == tokens[n - same - 1] {
+            same += 1
+        }
+        let available = std.num.min(same, end - lo)
+        if available >= need {
+            matched = same
+            best = end
+            if available >= 6 {
+                break
+            }
+            need = if available >= 4 { 6 } else { 4 }
+        }
+    }
+    best
+}
+
+@export("raptor_block")
+pub fn block(source: [u32], suffix: [u32]) -> u64 {
+    let end = source.len()
+    while end >= 16 && suffix.len() == 16 {
+        let i: u64 = 0
+        while i < 16 && source[end - 16 + i] == suffix[i] {
+            i += 1
+        }
+        if i == 16 {
+            return end
+        }
+        end -= 1
+    }
+    source.len()
+}
+
+test "prefer a six token match to a newer three token one" {
+    let matched: u64 = 0
+    assert lookup([1,2,3,4,5,6,7,4,5,6,8,1,2,3,4,5,6], mut matched) == 6
+    assert matched == 6
+    assert lookup([1,2,3], mut matched) == 3 && matched == 0
+}
+
+@repr(C) @derive(Copy)
+pub struct LookupGate {
+    pub plain: f64,
+    pub cost: f64,
+    pub owed: f64,
+}
+
+priv fn floor(g: LookupGate) -> f64 {
+    2.0 * std.f64.max(g.cost - 1.25, 0.0)
+}
+
+@export("raptor_lookup_turn")
+pub fn lookup_turn(mut g: LookupGate) {
+    g.owed = floor(g)
+}
+
+@export("raptor_lookup_worth")
+pub fn lookup_worth(g: LookupGate, length: u64) -> bool {
+    let need = 3.0 + 4.0 * std.f64.max(g.owed - 1.0, 0.0)
+    g.plain > 0.0 && length.to_f64() >= std.f64.min(need, 32.0)
+}
+
+@export("raptor_lookup_step")
+pub fn lookup_step(mut g: LookupGate, secs: f64, tokens: u64) {
+    if tokens == 0 {
+        g.plain = if g.plain > 0.0 { 0.9 * g.plain + 0.1 * std.f64.min(secs, 4.0 * g.plain) } else { secs }
+        let base = floor(g)
+        g.owed = base + 0.985 * (g.owed - base)
+    } else if g.plain > 0.0 {
+        let cost = std.f64.min(secs / g.plain, 10.0)
+        g.cost = 0.5 * (g.cost + cost)
+        g.owed = std.num.clamp(g.owed + cost - tokens.to_f64(), -3.0, 10.0)
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct Edge {
+    pub from_id: u32,
+    pub next_id: u32,
+    pub count: u32,
+}
+
+// Index only committed transitions, never speculative proposals. Collisions
+// discard old evidence. The sentinel is wider than every valid token ID.
+@export("raptor_successor")
+pub fn successor(mut table: [Edge], mut indexed: u64, history: [u32]) -> u64 {
+    if history.len() == 0 || table.len() == 0 {
+        return std.u64.MAX
+    }
+    for i in std.num.max(indexed, 1)..history.len() {
+        let id = history[i - 1]
+        let j = id.to_u64() % table.len()
+        let next = history[i]
+        let old = table[j]
+        let count = if old.from_id == id && old.next_id == next { std.num.min(old.count + 1, 3) } else { 1 }
+        table[j] = Edge { from_id: id, next_id: next, count: count }
+    }
+    indexed = history.len()
+    let id = history[indexed - 1]
+    let edge = table[id.to_u64() % table.len()]
+    if edge.from_id == id && edge.count == 3 { edge.next_id.to_u64() } else { std.u64.MAX }
+}
+
+@overflow(wrap)
+priv fn bucket(ids: [u32], end: u64, buckets: u64) -> u64 {
+    let hash: u64 = 0
+    for i in end - 3..end {
+        hash = (hash * 16777619) ^ ids[i].to_u64()
+    }
+    hash % buckets
+}
+
+// Bounded exact suffix witnesses. After each choice keep only witnesses which
+// followed the entire proposed prefix, including the just-selected token.
+@export("raptor_suffix")
+pub fn suffix(ids: [u32], mut heads: [u64], mut prev: [u64], mut indexed: u64,
+              mut output: [u32], mut matched: u64) -> u64 {
+    matched = 0
+    let end = ids.len()
+    if output.len() == 0 || end < 4 || heads.len() == 0 || prev.len() == 0 {
+        return 0
+    }
+    let lo = std.num.max(3, end - std.num.min(end, prev.len()))
+    for i in std.num.max(indexed, lo)..end {
+        let slot = bucket(ids, i, heads.len())
+        prev[i % prev.len()] = heads[slot]
+        heads[slot] = i
+    }
+    indexed = end
+    let at = heads[bucket(ids, end, heads.len())]
+    let offsets = [0u64; 64]
+    let lengths = [0u64; 64]
+    let n: u64 = 0
+    for _ in 0..64 {
+        if at < lo || at >= end {
+            break
+        }
+        let len: u64 = 0
+        while len < 32 && len < at && ids[at - len - 1] == ids[end - len - 1] {
+            len += 1
+        }
+        if len >= 3 {
+            offsets[n] = at
+            lengths[n] = len
+            n += 1
+        }
+        at = prev[at % prev.len()]
+    }
+    for i in 0..output.len() {
+        let votes: u64 = 0
+        let best: u64 = 0
+        for j in 0..n {
+            let p = offsets[j] + i
+            if p >= end {
+                continue
+            }
+            let support: u64 = 0
+            for k in 0..n {
+                let q = offsets[k] + i
+                if q < end && ids[q] == ids[p] {
+                    support += 1
+                }
+            }
+            if support > votes || (support == votes && (lengths[j] > lengths[best] ||
+                    (lengths[j] == lengths[best] && offsets[j] > offsets[best]))) {
+                votes = support
+                best = j
+            }
+        }
+        if votes == 0 {
+            return i
+        }
+        if i == 0 {
+            matched = lengths[best]
+        }
+        let id = ids[offsets[best] + i]
+        output[i] = id
+        let keep: u64 = 0
+        for j in 0..n {
+            let p = offsets[j] + i
+            if p < end && ids[p] == id {
+                offsets[keep] = offsets[j]
+                lengths[keep] = lengths[j]
+                keep += 1
+            }
+        }
+        n = keep
+    }
+    output.len()
+}

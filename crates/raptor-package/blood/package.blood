@@ -1,0 +1,6 @@
+Package {
+    name: "distribution"
+    toolchain: "0.0.27"
+    ffi: Ffi { symbols: ["raptor_*", "@indirect"] }
+    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "tar", source: .Blood }, Dep { name: "binfmt", source: .Blood }]
+}

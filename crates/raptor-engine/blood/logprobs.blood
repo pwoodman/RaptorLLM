@@ -1,0 +1,48 @@
+namespace raptor
+
+@repr(C) @derive(Copy)
+pub struct Logprob {
+    pub token: u32,
+    pub value: f32,
+}
+
+// Preserve the raw, unpenalized distribution. The original ranking searches
+// from the front for a strict improvement. Unlike Vec.insert_top_k this also
+// preserves the reference order when a NaN precedes a smaller finite score.
+// The caller lends exactly min(k, vocabulary) output slots as scratch.
+@export("raptor_logprobs")
+pub fn logprobs(raw: [f32], token: u32, mut top: [Logprob]) -> f32 {
+    if top.len() > raw.len() || raw.len() > std.u32.MAX.to_u64() { return std.f32.NEG_INFINITY }
+    let peak = std.f32.NEG_INFINITY
+    let used = 0u64
+    for i in 0..raw.len() {
+        let x = raw[i]
+        peak = std.f32.max(peak,x)
+        if top.len() == 0 || (used == top.len() && x <= top[used - 1].value) { continue }
+        let pos = std.slice.find_index(top[0..used]) { entry => x > entry.value }.unwrap_or(used)
+        if pos == top.len() { continue }
+        used = std.num.min(used + 1,top.len())
+        if pos + 1 < used {
+            std.slice.copy_within(mut top,pos + 1,pos,used - pos - 1)
+        }
+        top[pos] = Logprob { token: i.to_u32(), value: x }
+    }
+    // Subtraction rounds in f32, exponential and ordered reduction in f64.
+    let sum = 0.0f64
+    for value in raw { sum += (value - peak).to_f64().exp() }
+    let normalizer = peak.to_f64() + sum.ln()
+    for i in 0..used {
+        top[i].value = (top[i].value.to_f64() - normalizer).to_f32()
+    }
+    if token.to_u64() >= raw.len() { return std.f32.NEG_INFINITY }
+    (raw[token.to_u64()].to_f64() - normalizer).to_f32()
+}
+
+test "raw log probabilities keep the earliest tied IDs and include masked entries" {
+    let out = [Logprob { token: 0, value: 0.0 }; 3]
+    let lp = logprobs([std.f32.NEG_INFINITY,5.0,5.0],2,mut out)
+    assert lp == (0.0f64 - 2.0f64.ln()).to_f32()
+    assert out[0].token == 1 && out[1].token == 2 && out[2].token == 0
+    assert out[0].value == lp && out[2].value == std.f32.NEG_INFINITY
+    assert logprobs([0.0,0.0,0.0],3,mut out) == std.f32.NEG_INFINITY
+}

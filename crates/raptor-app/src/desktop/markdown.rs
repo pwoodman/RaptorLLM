@@ -10,6 +10,32 @@ enum Block<'a> {
     Code { language: &'a str, body: &'a str },
 }
 
+#[cfg(feature = "blood")]
+fn blocks(mut input: &str) -> Vec<Block<'_>> {
+    unsafe extern "C" {
+        fn raptor_message_block(text: *const u8, len: usize, span: *mut usize, n: usize) -> bool;
+    }
+    let mut result = Vec::new();
+    while !input.is_empty() {
+        let mut span = [0; 4];
+        if !raptor_blood::checked(unsafe { raptor_message_block(input.as_ptr(), input.len(), span.as_mut_ptr(), span.len()) }) {
+            result.push(Block::Text(input));
+            break;
+        }
+        let [start, code, end, next] = span;
+        if start > 0 {
+            result.push(Block::Text(&input[..start]));
+        }
+        result.push(Block::Code {
+            language: input[start + 3..code - 1].trim(),
+            body: &input[code..end],
+        });
+        input = &input[next..];
+    }
+    result
+}
+
+#[cfg(not(feature = "blood"))]
 fn blocks(input: &str) -> Vec<Block<'_>> {
     let mut result = Vec::new();
     let mut rest = input;
@@ -39,6 +65,96 @@ fn blocks(input: &str) -> Vec<Block<'_>> {
     result
 }
 
+#[cfg(feature = "blood")]
+fn paint_text(text: &str, language: Option<&str>) -> (LayoutJob, Vec<String>) {
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Run {
+        start: usize,
+        end: usize,
+        next: usize,
+        rgb: u32,
+        style: u32,
+    }
+    unsafe extern "C" {
+        fn raptor_paint_text(
+            text: *const u8,
+            n: usize,
+            offset: usize,
+            code: bool,
+            lang: *const u8,
+            m: usize,
+            runs: *mut Run,
+            cap: usize,
+        ) -> usize;
+    }
+    let mut job = LayoutJob::default();
+    let mut links = Vec::new();
+    let mut offset = 0;
+    let lang = language.unwrap_or_default().to_ascii_lowercase();
+    let mut runs = [Run::default(); 128];
+    while offset < text.len() {
+        let n = raptor_blood::checked(unsafe {
+            raptor_paint_text(
+                text.as_ptr(),
+                text.len(),
+                offset,
+                language.is_some(),
+                lang.as_ptr(),
+                lang.len(),
+                runs.as_mut_ptr(),
+                runs.len(),
+            )
+        });
+        assert!((1..=runs.len()).contains(&n), "invalid text layout");
+        for run in &runs[..n] {
+            assert!(run.next > offset && run.next <= text.len());
+            let raw = &text[run.start..run.end];
+            let combined;
+            let content = match run.style {
+                4 => {
+                    let url = &text[run.end + 2..run.next - 1];
+                    links.push(url.to_owned());
+                    combined = format!("{raw} ({url})");
+                    combined.as_str()
+                }
+                5 => "\u{2022} ",
+                _ => raw,
+            };
+            let font_id = match (language.is_some(), run.style) {
+                (true, _) => FontId::monospace(14.),
+                (_, 1) => FontId::monospace(16.),
+                (_, 2) => FontId::proportional(17.),
+                _ => FontId::proportional(16.),
+            };
+            let [_, r, g, b] = run.rgb.to_be_bytes();
+            job.append(
+                content,
+                0.,
+                TextFormat {
+                    font_id,
+                    color: Color32::from_rgb(r, g, b),
+                    italics: run.style == 3,
+                    ..Default::default()
+                },
+            );
+            offset = run.next;
+        }
+    }
+    (job, links)
+}
+
+#[cfg(feature = "blood")]
+fn format_text(text: &str) -> (LayoutJob, Vec<String>) {
+    paint_text(text, None)
+}
+
+#[cfg(feature = "blood")]
+fn highlighted_code(code: &str, language: &str) -> LayoutJob {
+    paint_text(code, Some(language)).0
+}
+
+#[cfg(not(feature = "blood"))]
 fn link_at(text: &str) -> Option<(&str, &str, usize)> {
     if !text.starts_with('[') {
         return None;
@@ -51,6 +167,7 @@ fn link_at(text: &str) -> Option<(&str, &str, usize)> {
     Some((&text[1..close], &text[close + 2..end], end + 1))
 }
 
+#[cfg(not(feature = "blood"))]
 fn append_inline(job: &mut LayoutJob, text: &str, links: &mut Vec<String>) {
     let mut remaining = text;
     while !remaining.is_empty() {
@@ -125,6 +242,7 @@ fn append_inline(job: &mut LayoutJob, text: &str, links: &mut Vec<String>) {
     }
 }
 
+#[cfg(not(feature = "blood"))]
 fn format_text(text: &str) -> (LayoutJob, Vec<String>) {
     let mut job = LayoutJob::default();
     let mut links = Vec::new();
@@ -146,6 +264,7 @@ fn format_text(text: &str) -> (LayoutJob, Vec<String>) {
     (job, links)
 }
 
+#[cfg(not(feature = "blood"))]
 fn highlighted_code(code: &str, language: &str) -> LayoutJob {
     let mut job = LayoutJob::default();
     let known = matches!(

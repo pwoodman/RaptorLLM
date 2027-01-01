@@ -1,0 +1,87 @@
+namespace raptor
+
+// A draw uses an empty range. For a nonempty range the host streams an
+// already accepted prefix, stopping at the first EOG, user stop or cancel.
+@repr(C) @derive(Copy)
+pub struct RowWindow {
+    pub start: u64,
+    pub end: u64,
+    pub token: u32,
+    pub accepted: bool,
+    pub stopped: bool,
+    pub eog: bool,
+}
+
+@repr(C) @derive(Copy)
+pub struct Commit {
+    pub accepted: u64,
+    pub kept: u64,
+    pub next: u32,
+    pub forced: bool,
+    pub rollback: bool,
+    pub stopped: bool,
+    pub ema: f32,
+}
+
+priv extern service Verifier {
+    @indirect fn process(fp: u64, ctx: u64, mut rows: RowWindow) -> bool
+}
+
+priv fn finish_commit(mut c: Commit, proposed: u64, wide: bool, rows: RowWindow) {
+    c.accepted = rows.end
+    c.kept = if rows.eog { rows.end - 1 } else { rows.end }
+    c.rollback = c.kept < proposed
+    c.stopped = rows.stopped
+    if !wide {
+        for _ in 1..c.accepted { c.ema = 0.9 * c.ema + 0.1 }
+        if !c.stopped && c.accepted > 0 && c.rollback { c.ema *= 0.9 }
+    }
+}
+
+// Greedy and device-sampled picks already include the bonus or first
+// mismatch. Stream those IDs in a single host call. For ordinary sampled
+// rows the next draw depends on the history after each accepted token.
+@export("raptor_commit_rows")
+pub fn commit_rows(fp: u64, ctx: u64, draft: [u32], picks: [u32], wide: bool, mut c: Commit) -> bool {
+    if draft.len() == 0 { return false }
+    let rows = RowWindow { start: 0, end: 0, token: 0, accepted: false, stopped: false, eog: false }
+    provide { std.Unsafe } {
+        provide { Verifier } {
+            if picks.len() > 0 {
+                let count = prefix(draft, picks)
+                if count >= picks.len() { return false }
+                rows.end = count
+                if count > 0 && !Verifier.process(fp,ctx,mut rows) { return false }
+                if !rows.stopped {
+                    c.next = picks[count]
+                    c.forced = true
+                }
+            } else {
+                while rows.end < draft.len() {
+                    rows.start = rows.end
+                    if !Verifier.process(fp,ctx,mut rows) { return false }
+                    if !rows.accepted {
+                        c.next = rows.token
+                        c.forced = true
+                        break
+                    }
+                    rows.end += 1
+                    if !Verifier.process(fp,ctx,mut rows) { return false }
+                    if rows.stopped { break }
+                }
+            }
+        }
+    }
+    finish_commit(mut c,draft.len(),wide,rows)
+    true
+}
+
+test "rollback excludes EOG but retains a token that completed a stop sequence" {
+    let result = Commit { accepted: 0, kept: 0, next: 0, forced: false, rollback: false, stopped: false, ema: 0.5 }
+    let rows = RowWindow { start: 0, end: 2, token: 0, accepted: false, stopped: true, eog: true }
+    finish_commit(mut result,2,true,rows)
+    assert result.stopped && result.accepted == 2 && result.kept == 1 && result.rollback
+    rows.eog = false
+    finish_commit(mut result,2,true,rows)
+    assert result.stopped && result.kept == 2 && !result.rollback && result.ema == 0.5
+}

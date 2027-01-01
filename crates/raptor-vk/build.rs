@@ -17,21 +17,10 @@ fn main() {
     )
     .unwrap();
     let shaders = [
+        "q4_rows",
         "rms_norm",
         "add_rms_norm",
-        "add",
-        "add_scaled",
-        "copy",
-        "copy_v4",
-        "swiglu",
-        "swiglu_oai",
-        "add_bias_id",
-        "geglu",
-        "geglu_erf",
-        "scale",
         "ple_combine",
-        "geglu_split",
-        "softcap",
         "situ",
         "rope",
         "kv_write",
@@ -39,21 +28,6 @@ fn main() {
         "attention_split",
         "attention_merge",
         "embed",
-        "qmv_f32",
-        "qmv_f32_wg",
-        "qmv_f16",
-        "qmv_f16_wg",
-        "qmv_bf16",
-        "qmv_bf16_wg",
-        "qmv_q8_0",
-        "qmv_q4_0",
-        "qmv_q5_0",
-        "qmv_q5_1",
-        "qmv_q4_k",
-        "qmv_q5_k",
-        "qmv_q6_k",
-        "qmv_q2_k",
-        "qmv_q3_k",
         "rms_norm_heads",
         "rms_norm_quant",
         "add_rms_norm_quant",
@@ -68,31 +42,19 @@ fn main() {
         "loop_norm",
         "loop_entry",
         "loop_exit",
-        "relu2_clamp",
         "hc3_read",
         "hc3_write",
-        "gated_rms_norm",
-        "gated_rms_norm_sig",
         "hc_lo",
         "hc_gate_mix",
         "two_streams",
         "helmert_streams",
-        "gated_norm",
-        "glu_limited",
         "hc_gate_mix_quant",
-        "hc_combine",
-        "hc_combine4",
-        "hc_combine_add",
-        "hc_combine_add4",
-        "add_scaled_id4",
         "ple_gate",
         "ple_conv",
         "idx_pool",
         "idx_topk",
         "attn_sparse",
         "split_qg",
-        "mul_sigmoid",
-        "mul_head_sigmoid",
         "rope_ext",
         "rope_imrope",
         "rope_imrope_batch",
@@ -100,8 +62,6 @@ fn main() {
         "bias_act",
         "rope_vision",
         "rope_vision_g4",
-        "clamp",
-        "mul_cols_act",
         "audio_local_attn",
         "attention_one",
         "glu_dwconv",
@@ -113,17 +73,6 @@ fn main() {
         "zaya_route",
         "canvas_sample",
         "scaled_residual_norm",
-        "qmv_iq2_xxs",
-        "qmv_iq2_xs",
-        "qmv_iq2_s",
-        "qmv_iq3_xxs",
-        "qmv_iq3_s",
-        "qmv_iq1_s",
-        "qmv_iq1_m",
-        "qmv_iq4_nl",
-        "qmv_iq4_xs",
-        "qmv_nvfp4",
-        "qmv_ptq1_0",
         "hadamard",
         "hc_sinkhorn",
         "hc_mix",
@@ -138,8 +87,6 @@ fn main() {
         "qmv_nvfp4_id",
         "qmv_q4_k_id",
         "situ_id",
-        "add_scaled_id",
-        "add_scaled_exp_id",
         "inkling_mix",
         "inkling_ctrl",
         "inkling_conv",
@@ -194,6 +141,13 @@ fn main() {
         .success()
     {
         println!("cargo:rustc-cfg=raptor_coop");
+        for (name, grouped) in [("coop_iq3_s_lds", false), ("coop_group_iq3_s_lds", true)] {
+            let mut flags = vec!["-DIQ3_S".into(), "-DSTAGE_IQ3_GRID".into()];
+            if grouped {
+                flags.push("-DGROUPED".into());
+            }
+            jobs.push((name.into(), "shaders/qmm_coop.comp".into(), flags));
+        }
         for format in ["IQ2_S", "IQ3_S", "IQ3_XXS", "Q4_K", "Q5_K", "IQ4_XS", "Q8_0"] {
             jobs.push((
                 format!("coop_{}", format.to_ascii_lowercase()),
@@ -210,6 +164,56 @@ fn main() {
         }
     } else {
         println!("cargo:warning=shader compiler lacks GL_KHR_cooperative_matrix, using integer dot products");
+    }
+    // Each family spans multiple descriptor and push-constant layouts.
+    // Preserve the recorder ABI and specialize before the driver sees the shader.
+    for (source, operations) in [
+        ("normalize_gates", &["gated_norm", "gated_rms_norm", "gated_rms_norm_sig"][..]),
+        (
+            "routing",
+            &[
+                "add_bias_id",
+                "add_scaled_exp_id",
+                "add_scaled_id",
+                "add_scaled_id4",
+                "hc_combine",
+                "hc_combine4",
+                "hc_combine_add",
+                "hc_combine_add4",
+            ][..],
+        ),
+        (
+            "vector",
+            &["add", "add_scaled", "scale", "copy", "copy_v4", "clamp", "softcap", "mul_cols_act"][..],
+        ),
+        (
+            "gates",
+            &[
+                "swiglu",
+                "swiglu_oai",
+                "geglu",
+                "geglu_erf",
+                "geglu_split",
+                "swiglu_split",
+                "relu2_clamp",
+                "mul_sigmoid",
+                "mul_head_sigmoid",
+                "glu_limited",
+            ][..],
+        ),
+        (
+            "floating",
+            &["qmv_f32", "qmv_f16", "qmv_bf16", "qmv_f32_wg", "qmv_f16_wg", "qmv_bf16_wg"][..],
+        ),
+    ] {
+        println!("cargo:rerun-if-changed=shaders/{source}.comp");
+        for &op in operations {
+            jobs.push((
+                op.into(),
+                format!("shaders/{source}.comp"),
+                vec![format!("-DOP_{}", op.to_ascii_uppercase())],
+            ));
+        }
     }
     for name in shaders {
         let src = format!("shaders/{name}.comp");
@@ -229,7 +233,6 @@ fn main() {
         ("attention_bidir_72", "shaders/attention_bidir.comp", &["-DHD=72"]),
         ("attention_bidir_96", "shaders/attention_bidir.comp", &["-DHD=96"]),
         ("attention_one_wide", "shaders/attention_one.comp", &["-DWIDE"]),
-        ("swiglu_split", "shaders/geglu_split.comp", &["-DSILU"]),
         ("conv2d_flat", "shaders/conv2d_s2.comp", &["-DFLAT"]),
         ("attention_rel_128", "shaders/attention_rel.comp", &["-DHD=128", "-DREL"]),
         ("attention_bidir_128", "shaders/attention_rel.comp", &["-DHD=128"]),

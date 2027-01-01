@@ -475,13 +475,6 @@ impl Trace {
     pub fn input(&self, tokens: usize) {
         self.row().prompt_tokens = Some(tokens);
     }
-    pub fn bridge_params(&self, st: &AppState, req: &crate::ChatReq, model: &str) {
-        let mut r = self.row();
-        r.num_ctx = st.presets.get(model, "c").and_then(|v| v.parse().ok()).filter(|n| *n > 0);
-        r.top_p = req.top_p;
-        r.top_k = req.top_k;
-        r.max_tokens = req.max_completion_tokens.or(req.max_tokens);
-    }
     pub fn error(&self) {
         self.row().status = "error".into();
     }
@@ -525,7 +518,7 @@ impl Trace {
         row.kv_capacity = Some(engine.kv_pages());
     }
 
-    /// Consume only usage, timings and termination metadata from llama-server.
+    /// Consume only usage, timings and termination metadata from the fleet response.
     pub fn upstream(&self, bytes: &[u8]) {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
             return;

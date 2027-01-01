@@ -1,0 +1,186 @@
+namespace raptor
+
+// Sixteen-kilohertz speech. Slaney spacing is linear below 1 kHz,
+// logarithmic above. There is one triangular band between every other
+// pair of knots, including the endpoints at DC and Nyquist.
+priv fn audio_hz(index: u64, intervals: u64) -> f64 {
+    let spacing = 200.0f64 / 3.0
+    let knee = 1000.0f64 / spacing
+    let step = 6.4f64.ln() / 27.0
+    let top = knee + 8.0f64.ln() / step
+    let mel = top * index.to_f64() / intervals.to_f64()
+    if mel < knee { return mel * spacing }
+    1000.0 * (step * (mel - knee)).exp()
+}
+
+// A plan carries the Hann coefficients, row-major band weights, and
+// first/exclusive-last nonzero bins. Sparse bands preserve bin order.
+@export("raptor_audio_plan")
+pub fn audio_plan(fft: u64, mut taps: [f32], mut weights: [f32], mut ranges: [u64]) -> bool {
+    if (fft != 400 && fft != 512) || taps.len() != 400 { return false }
+    let bins = fft / 2 + 1
+    let bands = weights.len() / bins
+    if bands * bins != weights.len() || ranges.len() != 2 * bands { return false }
+    for i in 0..400 {
+        if fft == 400 {
+            taps[i] = 0.5f32 * (1.0f32 - (std.f32.TAU * i.to_f32() / 400.0).cos())
+        } else {
+            taps[i] = (0.5f64 - 0.5f64 * (std.f64.TAU * i.to_f64() / 399.0).cos()).to_f32()
+        }
+    }
+    let left = 0.0f64
+    let mid = audio_hz(1,bands + 1)
+    for m in 0..bands {
+        let right = audio_hz(m + 2,bands + 1)
+        let area = 2.0f64 / (right - left)
+        let first: u64 = 0
+        let stop: u64 = 0
+        for k in 0..bins {
+            let hz = k.to_f64() * 16000.0 / fft.to_f64()
+            let rising = (hz - left) / (mid - left)
+            let falling = (right - hz) / (right - mid)
+            let weight = (std.f64.max(0.0,std.f64.min(rising,falling)) * area).to_f32()
+            weights[m*bins+k] = weight
+            if weight > 0.0 {
+                if stop == 0 { first = k }
+                stop = k + 1
+            }
+        }
+        ranges[2*m] = first
+        ranges[2*m+1] = stop
+        left = mid
+        mid = right
+    }
+    true
+}
+
+// Whisper reflects once at each edge, using silence beyond a short clip.
+// NeMo instead pads with silence after pre-emphasizing the recording.
+@export("raptor_audio_frame")
+pub fn audio_frame(samples: [f32], center: u64, nemo: bool, taps: [f32], mut frame: [f32]) -> bool {
+    let count = samples.len()
+    if center > count || taps.len() != 400 || frame.len() != 400 { return false }
+    for i in 0..400 {
+        let cursor = center + i
+        let value = 0.0f32
+        if cursor < 200 {
+            let mirror = 200 - cursor
+            if !nemo && mirror < count { value = samples[mirror] }
+        } else {
+            let at = cursor - 200
+            if at < count {
+                value = samples[at]
+                if nemo && at != 0 { value -= 0.97f32 * samples[at-1] }
+            } else if !nemo {
+                let distance = at - count + 2
+                if distance <= count { value = samples[count-distance] }
+            }
+        }
+        frame[i] = value * taps[i]
+    }
+    true
+}
+
+@export("raptor_audio_bands")
+pub fn audio_bands(power: [f32], weights: [f32], ranges: [u64], mut row: [f32]) -> bool {
+    let bins = power.len()
+    if bins != 201 && bins != 257 { return false }
+    if weights.len() % bins != 0 || weights.len() / bins != row.len() || ranges.len() != row.len() * 2 { return false }
+    // Keep Whisper's dense IEEE behavior if even a zero-weight bin
+    // overflows on exceptionally large input.
+    let dense = false
+    if bins == 201 {
+        for value in power {
+            if !value.is_finite() { dense = true }
+        }
+    }
+    for m in 0..row.len() {
+        let first = if dense { 0 } else { ranges[2*m] }
+        let stop = if dense { bins } else { ranges[2*m+1] }
+        if first > stop || stop > bins { return false }
+        let energy = 0.0f32
+        for k in first..stop { energy += power[k] * weights[m*bins+k] }
+        if bins == 257 {
+            row[m] = energy + 1.0f32 / 16777216.0
+        } else {
+            row[m] = std.f32.max(energy,1e-10)
+        }
+    }
+    true
+}
+
+// NeMo uses the sample variance independently for every band. Keep
+// double precision throughout both passes over the raw log energies.
+@export("raptor_audio_standardize")
+pub fn audio_standardize(mut features: [f32], bands: u64) -> bool {
+    if bands == 0 || features.len() % bands != 0 { return false }
+    let frames = features.len() / bands
+    if frames == 0 { return true }
+    for m in 0..bands {
+        let mean = 0.0f64
+        for t in 0..frames { mean += features[t*bands+m].to_f64() }
+        mean /= frames.to_f64()
+        let sum = 0.0f64
+        for t in 0..frames {
+            let d = features[t*bands+m].to_f64() - mean
+            sum += d*d
+        }
+        let variance = sum / std.f64.max(1.0,frames.to_f64() - 1.0)
+        let scale = 1.0f64 / (std.f64.sqrt(variance) + 1e-5)
+        for t in 0..frames {
+            let at = t*bands+m
+            features[at] = ((features[at].to_f64() - mean) * scale).to_f32()
+        }
+    }
+    true
+}
+
+// Transpose a Qwen3-ASR block while applying the floor derived from the
+// entire recording. Padding represents absence and must stay zero.
+@export("raptor_audio_pack")
+pub fn audio_pack(rows: [f32], peak: f32, mut block: [f32]) -> bool {
+    if rows.len() == 0 || rows.len() % 128 != 0 || rows.len() > 102400 { return false }
+    let frames = rows.len() / 128
+    let stride = ((frames + 99) / 100) * 100
+    if block.len() != stride * 128 { return false }
+    let floor = peak - 8.0f32
+    for m in 0..128 {
+        for t in 0..frames { block[m*stride+t] = (std.f32.max(floor,rows[t*128+m]) + 4.0) / 4.0 }
+        for t in frames..stride { block[m*stride+t] = 0.0 }
+    }
+    true
+}
+
+test "speech framing reflects once or applies pre-emphasis with silence" {
+    let frame = [0.0f32;400]
+    let taps = [1.0f32;400]
+    let x = [1.0f32,2.0,3.0]
+    assert audio_frame(x,0,false,taps,mut frame)
+    assert frame[197] == 0.0 && frame[198] == 3.0 && frame[200] == 1.0 && frame[204] == 1.0 && frame[205] == 0.0
+    assert audio_frame(x,0,true,taps,mut frame)
+    assert frame[199] == 0.0 && frame[200] == 1.0 && frame[201] == 2.0f32 - 0.97f32 && frame[203] == 0.0
+}
+
+test "speech plan rejects shape mismatches and maps silence to energy floor" {
+    let taps = [0.0f32;400]
+    let weights = [0.0f32;402]
+    let ranges = [0u64;4]
+    assert !audio_plan(512,mut taps,mut weights,mut ranges)
+    assert audio_plan(400,mut taps,mut weights,mut ranges)
+    assert taps[0] == 0.0 && taps[200] == 1.0
+    let power = [0.0f32;201]
+    let row = [1.0f32;2]
+    assert audio_bands(power,weights,ranges,mut row)
+    assert row[0] == 1e-10 && row[1] == 1e-10
+    ranges[1] = 202
+    assert !audio_bands(power,weights,ranges,mut row)
+    assert audio_standardize(mut row,2)
+    assert row[0] == 0.0 && row[1] == 0.0
+}
+
+test "Qwen block uses a recording-wide peak and zero padding" {
+    let rows = [-10.0f32;128]
+    let block: Vec<f32> = Vec.filled(12800,1.0)
+    assert audio_pack(rows,2.0,mut block)
+    assert block[0] == -0.5 && block[1] == 0.0 && block[12700] == -0.5 && block[12799] == 0.0
+}

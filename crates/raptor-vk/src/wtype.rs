@@ -1,96 +1,80 @@
-//! GPU weight formats.
-use crate::*;
+//! Vulkan supports a subset of the container's tensor encodings.
+use crate::VkError;
 use raptor_gguf::GgmlType;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WType {
-    F32,
-    F16,
-    BF16,
-    Q8_0,
-    Q4_0,
-    Q5_0,
-    Q5_1,
-    Q2K,
-    Q3K,
-    Q4K,
-    Q5K,
-    Q6K,
-    IQ2XXS,
-    IQ2XS,
-    IQ2S,
-    IQ3XXS,
-    IQ3S,
-    IQ1S,
-    IQ1M,
-    IQ4NL,
-    IQ4XS,
-    MXFP4,
-    NVFP4,
-    PTQ1_0,
+// Generate both directions from the list that shader dispatch matches against.
+// GGML wire IDs are sparse and independent of the Rust variant order.
+macro_rules! weight_formats {
+    ($($format:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum WType {
+            $($format),+
+        }
+
+        impl WType {
+            pub fn from_ggml(source: GgmlType) -> Result<Self, VkError> {
+                match source {
+                    $(GgmlType::$format => Ok(Self::$format),)+
+                    unsupported => Err(VkError::UnsupportedType(unsupported.name())),
+                }
+            }
+
+            pub fn ggml(self) -> GgmlType {
+                match self {
+                    $(Self::$format => GgmlType::$format,)+
+                }
+            }
+        }
+    };
+}
+
+weight_formats! {
+    F32, F16, BF16,
+    Q8_0, Q4_0, Q5_0, Q5_1,
+    Q2K, Q3K, Q4K, Q5K, Q6K,
+    IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ1S, IQ1M, IQ4NL, IQ4XS,
+    MXFP4, NVFP4, PTQ1_0,
 }
 
 impl WType {
-    pub fn from_ggml(t: GgmlType) -> Result<Self, VkError> {
-        Ok(match t {
-            GgmlType::F32 => WType::F32,
-            GgmlType::F16 => WType::F16,
-            GgmlType::BF16 => WType::BF16,
-            GgmlType::Q8_0 => WType::Q8_0,
-            GgmlType::Q4_0 => WType::Q4_0,
-            GgmlType::Q5_0 => WType::Q5_0,
-            GgmlType::Q5_1 => WType::Q5_1,
-            GgmlType::Q2K => WType::Q2K,
-            GgmlType::Q3K => WType::Q3K,
-            GgmlType::Q4K => WType::Q4K,
-            GgmlType::Q5K => WType::Q5K,
-            GgmlType::Q6K => WType::Q6K,
-            GgmlType::IQ2XXS => WType::IQ2XXS,
-            GgmlType::IQ2XS => WType::IQ2XS,
-            GgmlType::IQ2S => WType::IQ2S,
-            GgmlType::IQ3XXS => WType::IQ3XXS,
-            GgmlType::IQ3S => WType::IQ3S,
-            GgmlType::IQ1S => WType::IQ1S,
-            GgmlType::IQ1M => WType::IQ1M,
-            GgmlType::IQ4NL => WType::IQ4NL,
-            GgmlType::IQ4XS => WType::IQ4XS,
-            GgmlType::MXFP4 => WType::MXFP4,
-            GgmlType::NVFP4 => WType::NVFP4,
-            GgmlType::PTQ1_0 => WType::PTQ1_0,
-            o => return Err(VkError::UnsupportedType(o.name())),
-        })
+    /// Byte stride for a whole number of blocks, representable by the shader.
+    pub fn row_bytes(self, k: u32) -> u32 {
+        let bytes = self.ggml().row_bytes(k as usize).expect("k not aligned to block size");
+        u32::try_from(bytes).expect("Vulkan row stride exceeds 32 bits")
     }
+}
 
-    pub fn ggml(self) -> GgmlType {
-        match self {
-            WType::F32 => GgmlType::F32,
-            WType::F16 => GgmlType::F16,
-            WType::BF16 => GgmlType::BF16,
-            WType::Q8_0 => GgmlType::Q8_0,
-            WType::Q4_0 => GgmlType::Q4_0,
-            WType::Q5_0 => GgmlType::Q5_0,
-            WType::Q5_1 => GgmlType::Q5_1,
-            WType::Q2K => GgmlType::Q2K,
-            WType::Q3K => GgmlType::Q3K,
-            WType::Q4K => GgmlType::Q4K,
-            WType::Q5K => GgmlType::Q5K,
-            WType::Q6K => GgmlType::Q6K,
-            WType::IQ2XXS => GgmlType::IQ2XXS,
-            WType::IQ2XS => GgmlType::IQ2XS,
-            WType::IQ2S => GgmlType::IQ2S,
-            WType::IQ3XXS => GgmlType::IQ3XXS,
-            WType::IQ3S => GgmlType::IQ3S,
-            WType::IQ1S => GgmlType::IQ1S,
-            WType::IQ1M => GgmlType::IQ1M,
-            WType::IQ4NL => GgmlType::IQ4NL,
-            WType::IQ4XS => GgmlType::IQ4XS,
-            WType::MXFP4 => GgmlType::MXFP4,
-            WType::NVFP4 => GgmlType::NVFP4,
-            WType::PTQ1_0 => GgmlType::PTQ1_0,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_formats_round_trip_only_when_dispatchable() {
+        for id in (0..=255).chain([u32::MAX]) {
+            let ty = GgmlType::from_u32(id);
+            let result = WType::from_ggml(ty);
+            if matches!(id, 0..=2 | 6..=8 | 10..=14 | 16..=23 | 29 | 30 | 39 | 40 | 143) {
+                let device = result.unwrap();
+                assert_eq!(device.ggml(), ty);
+                let (elements, bytes) = ty.block().unwrap();
+                for blocks in [0, 1, 3, 257] {
+                    assert_eq!(device.row_bytes((elements * blocks) as u32) as usize, bytes * blocks);
+                }
+            } else {
+                assert!(matches!(result, Err(VkError::UnsupportedType(name)) if name == ty.name()));
+            }
         }
     }
 
-    pub fn row_bytes(self, k: u32) -> u32 {
-        self.ggml().row_bytes(k as usize).expect("k not aligned to block size") as u32
+    #[test]
+    #[should_panic(expected = "not aligned")]
+    fn partial_blocks_have_no_stride() {
+        WType::Q4K.row_bytes(255);
+    }
+
+    #[test]
+    #[should_panic(expected = "stride exceeds 32 bits")]
+    fn oversized_stride_cannot_alias_another_row() {
+        WType::F32.row_bytes(1 << 30);
     }
 }

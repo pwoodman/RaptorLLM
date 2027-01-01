@@ -1,0 +1,48 @@
+namespace raptor
+
+// Widget plans are immutable for the lifetime of one modal. The server
+// independently revalidates the resident set and memory at confirmation.
+@derive(std.Json)
+priv struct SwitchPanel {
+    priv width: u32,
+    priv heading: str,
+    priv advice: str,
+    priv warning: bool,
+    priv keep: str,
+    priv replace: str,
+    priv together: str,
+}
+
+priv fn switch_panel(count: u64, known: bool, need: u64, free: u64) -> SwitchPanel {
+    let fits = known && need <= free
+    SwitchPanel {
+        width: 445,
+        heading: if fits { "Keep models loaded side by side?" } else { "Choose which model to keep" },
+        advice: if fits { "Models stay in VRAM. Replies run one at a time." }
+            else if known { "Not enough VRAM. Unload the current selection to switch." }
+            else { "VRAM fit could not be verified. Keep the current selection or switch." },
+        warning: known && !fits,
+        keep: "Keep current",
+        replace: if count == 1 { "Unload & switch" } else { "Unload all & switch" },
+        together: if fits { "Run side by side" } else { "" },
+    }
+}
+
+@export("raptor_switch_panel")
+pub fn switch_panel_data(count: u64, known: bool, need: u64, free: u64, mut buffer: [u8]) -> u64 {
+    let panel = std.json.encode(switch_panel(count,known,need,free))
+    if panel.len() > buffer.len() { return 0 }
+    for i in 0..panel.len() { buffer[i] = panel.byte(i) }
+    panel.len()
+}
+
+test "switch dialog only enables simultaneous loading on a verified fit" {
+    let single = switch_panel(1,true,100,100)
+    assert !single.warning && single.together != ""
+    let multiple = switch_panel(2,true,101,100)
+    assert multiple.warning && multiple.replace != single.replace && multiple.together == ""
+    let unknown = switch_panel(1,false,0,0)
+    assert !unknown.warning && unknown.together == ""
+    let short: Vec<u8> = [8]
+    assert switch_panel_data(1,false,0,0,mut short) == 0 && short[0] == 8
+}

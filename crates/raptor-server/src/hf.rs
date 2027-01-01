@@ -963,7 +963,7 @@ pub(crate) fn resume(st: &Arc<AppState>, id: u64) -> Result<Value, String> {
 const JOBS_FILE: &str = ".raptor-downloads.json";
 
 fn jobs_file(st: &AppState) -> Option<PathBuf> {
-    st.cfg.models_dirs.first().map(|d| crate::legacy::profile_path(d, JOBS_FILE))
+    st.cfg.models_dirs.first().map(|root| root.join(JOBS_FILE))
 }
 
 /// Writes the job list next to the models (atomically), so a restart does not forget what was downloading.

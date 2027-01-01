@@ -29,20 +29,27 @@ class NextestPolicyTests(unittest.TestCase):
         self.assertTrue(users, "No GPU lock users found")
 
     def test_model_paths_and_overrides_are_isolated(self):
-        old_models = "O" + "CAK_MODELS_DIR"
         env = isolated_environment({"HOME": "/original", "USERPROFILE": "/original", "RAPTOR_TEST_MODEL": "/model",
-                                    old_models: "/models", "HF_TOKEN": "token"}, Path("/sandbox"))
+                                    "RAPTOR_MODELS_DIR": "/models", "HF_TOKEN": "token"}, Path("/sandbox"))
         self.assertNotIn("RAPTOR_TEST_MODEL", env)
-        self.assertNotIn(old_models, env)
+        self.assertNotIn("RAPTOR_MODELS_DIR", env)
         self.assertNotIn("HF_TOKEN", env)
         self.assertEqual(env["HOME"], str(Path("/sandbox")))
         self.assertEqual(env["HF_HOME"], str(Path("/sandbox")))
 
-    def test_windows_smoke_environment_excludes_aliases_and_isolates_profile(self):
-        legacy = "o" + "CaK_"
+    def test_optional_fixture_paths_and_profile_aliases_are_not_inherited(self):
+        stale = {"raptor_test_fixtures": "/private", "RAPTOR_TEST_HANDOVER_MODEL": "/private/model",
+                 "raptorllm_state_dir": "/real", "xdg_state_home": "/real", "userprofile": "/real",
+                 "homedrive": "C:", "homepath": "/private", "hf_token": "private"}
+        env = isolated_environment(stale, Path("/sandbox"))
+        self.assertFalse(stale.keys() & env.keys())
+        for key in ("RAPTORLLM_STATE_DIR", "XDG_STATE_HOME", "USERPROFILE"):
+            self.assertEqual(env[key], str(Path("/sandbox")))
+
+    def test_windows_smoke_environment_excludes_overrides_and_isolates_profile(self):
         original = {
-            "raptor_API_KEY": "secret", legacy + "API_KEY": "legacy-secret",
-            legacy + "MODELS_DIR": "/real-models", "raptorllm_state_dir": "/real-state",
+            "raptor_API_KEY": "secret",
+            "rApToR_MODELS_DIR": "/real-models", "raptorllm_state_dir": "/real-state",
             "userprofile": "/real-home", "appdata": "/real-appdata",
             "HOMEDRIVE": "C:", "HOMEPATH": "\\Users\\real", "hf_token": "token",
             "HUGGING_FACE_HUB_TOKEN": "token", "PATH": "/tools",

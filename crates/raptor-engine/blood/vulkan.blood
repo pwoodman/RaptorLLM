@@ -1,0 +1,119 @@
+namespace raptor
+
+// All sizes are in f32 words, including the integer scratch tensors. The
+// native allocator rounds zero-sized placeholders to its descriptor minimum.
+@repr(C)
+pub struct VulkanShape {
+    pub emb: u64,
+    pub heads: u64,
+    pub dim: u64,
+    pub kv: u64,
+    pub ff: u64,
+    pub vocab: u64,
+    pub experts: u64,
+    pub used: u64,
+    pub conv: u64,
+    pub delta: u64,
+    pub delta_heads: u64,
+    pub layers: u64,
+    pub ple: u64,
+    pub deep: u64,
+    pub verify: u64,
+    pub lookup: u64,
+    pub ring: u64,
+    pub free: u64,
+    pub margin: u64,
+    pub normal: u64,
+    pub tight: u64,
+    pub maximum: u64,
+    pub measured: bool,
+    pub ample: bool,
+    pub integrated: bool,
+}
+
+@repr(C)
+pub struct VulkanScratch {
+    pub batch: u64,
+    pub lookup: u64,
+    pub verify: u64,
+    pub hidden: u64,
+    pub logits: u64,
+    pub x: u64,
+    pub gate: u64,
+    pub query: u64,
+    pub kv: u64,
+    pub conv: u64,
+    pub delta: u64,
+    pub delta_heads: u64,
+    pub ff: u64,
+    pub ple: u64,
+    pub router: u64,
+    pub ids: u64,
+    pub routed: u64,
+    pub groups: u64,
+    pub deep: u64,
+    pub images: u64,
+}
+
+@export("raptor_vk_scratch")
+pub fn vk_scratch(s: VulkanShape, mut out: VulkanScratch) -> bool {
+    let q = s.heads.saturating_mul(s.dim)
+    let deep = std.num.max(s.deep,1).saturating_mul(s.emb)
+    let ple = s.ple.saturating_mul(s.layers)
+    let routed = s.used.saturating_mul(s.emb)
+    let pb = if s.ample { s.normal } else { s.tight }
+    if s.measured {
+        // Conservative common bound before summing the weighted row widths.
+        let bound = std.u64.MAX / 256
+        if s.emb > bound || deep > bound || q > bound || s.kv > bound || s.ff > bound ||
+           routed > bound || s.experts > bound || s.used > bound || ple > bound ||
+           s.conv > bound || s.delta > bound || s.delta_heads > bound { return false }
+        let bytes = 4 * (7 * s.emb + deep + 5 * q + 2 * s.kv + 3 * s.ff + routed
+            + 2 * (s.experts + s.used) + 3 * ple + 2 * s.conv + 3 * s.delta + 2 * s.delta_heads)
+        pb = std.num.min(s.maximum,s.ring)
+        let budget = s.free.saturating_sub(s.margin)
+        while pb > s.tight && bytes > budget / pb { pb /= 2 }
+        if s.integrated { pb = std.num.min(pb,s.normal) }
+    }
+    if pb == 0 || pb > std.u32.MAX.to_u64() { return false }
+    let block = std.num.min(s.lookup,pb)
+    let verify = std.num.max(s.verify,block)
+    let limit = std.u64.MAX / 4 / pb
+    if verify == 0 || s.emb > std.u64.MAX / 4 / verify || s.vocab > std.u64.MAX / 4 / verify ||
+       s.emb > limit / 3 || s.heads > limit || q > limit / 2 || s.kv > limit || s.ff > limit ||
+       s.conv > limit || s.delta > limit || s.delta_heads > limit || ple > limit ||
+       s.experts > std.u64.MAX / 4 / (pb + 1) || s.used > limit || routed > limit || deep > limit { return false }
+    out = VulkanScratch {
+        batch: pb, lookup: block, verify, hidden: verify * s.emb, logits: verify * s.vocab,
+        x: pb * s.emb, gate: pb * s.heads, query: pb * q, kv: pb * s.kv,
+        conv: pb * s.conv, delta: pb * s.delta, delta_heads: pb * s.delta_heads,
+        ff: pb * s.ff, ple: pb * ple, router: pb * s.experts, ids: pb * s.used,
+        routed: pb * routed, groups: (pb + 1) * s.experts, deep, images: pb * deep,
+    }
+    true
+}
+
+// Only terminal chunks consume the last FFN when no hidden rows are collected.
+// Return live rows and the early-submit boundary for a single-row decode.
+@repr(C) @derive(Copy)
+pub struct VulkanTail {
+    pub collect: bool,
+    pub batched: bool,
+    pub output: bool,
+}
+
+@export("raptor_vk_tail")
+pub fn vk_tail(rows: u64, mode: VulkanTail, first: u64, layers: u64, mut split: u64) -> u64 {
+    if rows != 1 || !mode.batched || split <= first || split >= layers { split = 0 }
+    if rows <= 1 || mode.collect || mode.batched { rows } else if mode.output { 1 } else { 0 }
+}
+
+test "Vulkan final layer liveness and command buffer split" {
+    let split: u64 = 4
+    assert vk_tail(1,VulkanTail { collect: false, batched: true, output: true },0,52,mut split) == 1
+    assert split == 4
+    assert vk_tail(512,VulkanTail { collect: false, batched: false, output: false },0,52,mut split) == 0
+    assert split == 0
+    assert vk_tail(512,VulkanTail { collect: false, batched: false, output: true },0,52,mut split) == 1
+    assert vk_tail(512,VulkanTail { collect: true, batched: false, output: true },0,52,mut split) == 512
+}

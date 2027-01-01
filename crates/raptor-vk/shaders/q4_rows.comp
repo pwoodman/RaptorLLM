@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// One token, four output rows per workgroup. A cluster shares the activation
+// read across two rows while keeping each lane's original sequence of blocks.
+layout(local_size_x = 32, local_size_y = 2) in;
+layout(set = 0, binding = 0) readonly buffer Model { uvec4 packedWeights[]; };
+layout(set = 0, binding = 1) readonly buffer QuantizedInput { uvec4 inputWords[]; };
+layout(set = 0, binding = 2) readonly buffer InputScales { vec4 inputScale[]; };
+layout(set = 0, binding = 3) writeonly buffer OutputRows { float result[]; };
+layout(set = 0, binding = 4) readonly buffer UnusedGrid { uint grid[]; };
+layout(push_constant) uniform Parameters {
+    uint weightBytes;
+    uint inputPairs;  // 8-byte units, aligned to 16 bytes
+    uint scaleIndex;
+    uint resultIndex;
+    uint width;
+    uint rows;
+    uint rowBytes;
+    uint tokens;
+} p;
+
+// Inside each Q4_K superblock, groups 0..3 use six low bits from the
+// scale/minimum bytes. Groups 4..7 take the top two bits and a separate nibble.
+vec2 factors(uvec4 header, uint group) {
+    uint shift = (group % 4u) * 8u;
+    uint scale = bitfieldExtract(header.y, int(shift), 8);
+    uint bias = bitfieldExtract(header.z, int(shift), 8);
+    if (group >= 4u) {
+        uint nibbles = header.w >> shift;
+        scale = (scale >> 6u) * 16u + (nibbles & 15u);
+        bias = (bias >> 6u) * 16u + ((nibbles >> 4u) & 15u);
+    }
+    precise vec2 decoded = unpackHalf2x16(header.x) * vec2(scale & 63u, bias & 63u);
+    return decoded;
+}
+
+int halfDot(uvec4 payload, uint plane, uvec4 activation) {
+    ivec4 weights = ivec4((payload >> plane) & 0x0f0f0f0fu);
+    ivec4 x = ivec4(activation);
+    int total = dotPacked4x8EXT(weights.x, x.x);
+    total += dotPacked4x8EXT(weights.y, x.y);
+    total += dotPacked4x8EXT(weights.z, x.z);
+    return total + dotPacked4x8EXT(weights.w, x.w);
+}
+
+float contribution(uint header, uint group, uvec4 first, uvec4 last, vec4 scale) {
+    uint data = header + 1u + (group & 6u);
+    uint plane = (group % 2u) * 4u;
+    vec2 f = factors(packedWeights[header], group);
+    int low = halfDot(packedWeights[data], plane, first);
+    int high = halfDot(packedWeights[data + 1u], plane, last);
+    // Keep both products and the minimum corrections separately rounded.
+    precise float scaled = scale.x * (f.x * float(low) + f.x * float(high));
+    precise float correction = f.y * scale.y + f.y * scale.z;
+    precise float value = scaled - correction;
+    return value;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = 4u * gl_WorkGroupID.x + 2u * gl_LocalInvocationID.y;
+    precise float even = 0.0;
+    precise float odd = 0.0;
+    if (row < p.rows) {
+        uint stride = p.rowBytes / 16u;
+        uint header = p.weightBytes / 16u + stride * row + 9u * (lane / 8u);
+        uint group = lane % 8u;
+        for (uint block = lane; block < p.width / 32u; block += 32u) {
+            uint index = p.inputPairs / 2u + 2u * block;
+            uvec4 first = inputWords[index];
+            uvec4 last = inputWords[index + 1u];
+            vec4 scale = inputScale[p.scaleIndex + block];
+            even += contribution(header, group, first, last, scale);
+            if (row + 1u < p.rows)
+                odd += contribution(header + stride, group, first, last, scale);
+            // Advancing by 32 groups skips four 144-byte superblocks.
+            header += 36u;
+        }
+    }
+    float a = subgroupClusteredAdd(even, 32u);
+    float b = subgroupClusteredAdd(odd, 32u);
+    if (lane == 0u && row < p.rows) {
+        result[p.resultIndex + row] = a;
+        if (row + 1u < p.rows) result[p.resultIndex + row + 1u] = b;
+    }
+}

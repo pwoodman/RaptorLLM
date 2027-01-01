@@ -1,0 +1,89 @@
+namespace raptor
+
+@export("raptor_chat_id")
+pub fn chat_id(id: [u8]) -> bool {
+    if id.len() == 0 || id.len() > 64 { return false }
+    for c in id {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+@repr(C) @derive(Copy)
+pub struct ChatFile {
+    pub high: u64,
+    pub low: u64,
+    pub start: u64,
+    pub end: u64,
+    pub index: u64,
+    pub size: u64,
+    pub eligible: bool,
+}
+
+priv fn file_order(a: ChatFile, b: ChatFile, ids: [u8]) -> Ordering {
+    if a.high != b.high { return b.high.cmp(a.high) }
+    if a.low != b.low { return b.low.cmp(a.low) }
+    std.slice.cmp(ids[a.start..a.end],ids[b.start..b.end])
+}
+
+// Modification times are 128-bit nanoseconds. Keep the lexical ID tie
+// break so page cursors remain valid when several files share a timestamp.
+@export("raptor_history_index")
+pub fn history_index(mut files: [ChatFile], ids: [u8], before: ChatFile) {
+    std.slice.sort_by(mut files) { a,b => file_order(a,b,ids) }
+    for i in 0..files.len() {
+        files[i].eligible = before.end == 0 || (file_order(files[i],before,ids) is .Greater)
+    }
+}
+
+// 0 skip, 1 inspect for deletion, 2 include a live record or deletion.
+// Compact tombstones still propagate after reaching the page limit.
+@export("raptor_history_read")
+pub fn history_read(file: ChatFile, live: u64, limit: u64) -> u32 {
+    if file.eligible && live < limit { return 2 }
+    if file.size <= 128 { 1 } else { 0 }
+}
+
+priv extern service Journal {
+    @indirect fn file_op(fp: u64, ctx: u64, op: u32, revision: u64) -> bool
+}
+
+// Only the caller owns the filesystem handles and lock. This transaction
+// spans conflict detection, staging, atomic replacement and failure cleanup.
+@export("raptor_chat_commit")
+pub fn chat_commit(fp: u64, ctx: u64, revision: u64, expected: u64, flags: u32) -> u32 {
+    let deleted = flags & 1 != 0
+    let deleting = flags & 2 != 0
+    if !deleting && (deleted || revision != expected) { return 1 }
+    if revision == std.u64.MAX { return 2 }
+    if fp == 0 || ctx == 0 { return 3 }
+    let next = revision + 1
+    provide { std.Unsafe } {
+        provide { Journal } {
+            if Journal.file_op(fp,ctx,1,next) && Journal.file_op(fp,ctx,2,next) { return 0 }
+            let _ = Journal.file_op(fp,ctx,3,next)
+            3
+        }
+    }
+}
+
+test "history keeps cursor ties and deletion markers" {
+    let ids = std.bytes.of_str("xyz")
+    let x = ChatFile { high: 0, low: 99, start: 0, end: 1, index: 0, size: 200, eligible: false }
+    let y = x
+    y.start = 1
+    y.end = 2
+    y.size = 100
+    let z = x
+    z.start = 2
+    z.end = 3
+    let rows = [z,y,x]
+    history_index(mut rows,ids,y)
+    assert history_read(rows[0],0,1) == 0
+    assert history_read(rows[1],0,1) == 1
+    assert history_read(rows[2],0,1) == 2 && history_read(rows[2],1,1) == 0
+    assert chat_commit(0,0,1,0,0) == 1
+    assert chat_commit(0,0,1,1,1) == 1
+    assert chat_commit(0,0,std.u64.MAX,0,2) == 2
+    assert chat_id(std.bytes.of_str("chat-1_A")) && !chat_id(std.bytes.of_str("../x"))
+}

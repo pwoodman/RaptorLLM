@@ -4,5 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+blood = ["dep:raptor-blood"]
+
 [dependencies]
+raptor-blood = { workspace = true, optional = true }
 serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
+[dev-dependencies]
+tempfile = "3"

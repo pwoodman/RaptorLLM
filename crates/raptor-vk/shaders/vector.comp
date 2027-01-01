@@ -1,0 +1,85 @@
+#version 460
+// Each compiled operation retains its dispatch record. A workgroup covers
+// one contiguous tile. Grid Y extends the index, Z broadcasts a source row.
+layout(local_size_x=256) in;
+
+#if defined(OP_COPY) || defined(OP_COPY_V4)
+#ifdef OP_COPY_V4
+#define ITEM uvec4
+#else
+#define ITEM uint
+#endif
+layout(binding=0) readonly buffer Input { ITEM src[]; };
+layout(binding=1) writeonly buffer Output { ITEM dst[]; };
+layout(push_constant) uniform Transfer { uint fromIndex, toIndex, count; };
+
+void main() {
+    // The host can cap vector transfers at the device's grid limit.
+    const uint width = gl_WorkGroupSize.x;
+    uint distance = gl_NumWorkGroups.x * width;
+    uint cursor = gl_GlobalInvocationID.x;
+    while (cursor < count) {
+        dst[toIndex + cursor] = src[fromIndex + cursor];
+        if (count - cursor <= distance) break;
+        cursor += distance;
+    }
+}
+#else
+layout(binding=0) buffer Values { float data[]; };
+#if defined(OP_ADD) || defined(OP_ADD_SCALED)
+layout(binding=1) readonly buffer Operand { float operand[]; };
+layout(push_constant) uniform Sum {
+    uint origin, source, count;
+#ifdef OP_ADD_SCALED
+    float factor;
+#endif
+};
+#else
+layout(push_constant) uniform Transform {
+    uint origin, count;
+#ifdef OP_MUL_COLS_ACT
+    uint columns;
+#else
+    float parameter;
+#endif
+#ifdef OP_CLAMP
+    float upper;
+#endif
+#ifdef OP_MUL_COLS_ACT
+    // Column width occupies the same word as parameter in other variants.
+    float factor;
+    uint activate, weighted;
+#endif
+};
+#ifdef OP_MUL_COLS_ACT
+layout(binding=1) readonly buffer Coefficients { float weight[]; };
+#endif
+#endif
+
+void main() {
+    uint tile = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint lane = tile * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    if (lane >= count) return;
+    uint at = origin + lane + gl_WorkGroupID.z * count;
+    float value = data[at];
+#if defined(OP_ADD)
+    value += operand[source + lane];
+#elif defined(OP_ADD_SCALED)
+    value += factor * operand[source + lane];
+#elif defined(OP_SCALE)
+    value *= parameter;
+#elif defined(OP_CLAMP)
+    value = clamp(value, parameter, upper);
+#elif defined(OP_SOFTCAP)
+    float normalized = value / parameter;
+    value = parameter * tanh(clamp(normalized, -20., 20.));
+#elif defined(OP_MUL_COLS_ACT)
+    value *= factor;
+    if (weighted != 0) value *= weight[lane % columns];
+    if (activate == 1) value /= 1. + exp(-value);
+#else
+#error Unknown vector operation
+#endif
+    data[at] = value;
+}
+#endif

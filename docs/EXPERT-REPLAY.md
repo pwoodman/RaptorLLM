@@ -4,6 +4,25 @@ Keep the current dynamic cache. Test a larger cache per host-backed layer with n
 
 [Betelgeuse's placement study](https://github.com/Betelgeuse-AI/Betelgeuse/blob/75127080058ba4963f883b6c3615f975b8818a90/research/qwen4/route-pipeline.md) combines calibrated resident experts with shared dynamic banks, pinned backing and overlapping copies. Their [replay tool](https://github.com/Betelgeuse-AI/Betelgeuse/blob/75127080058ba4963f883b6c3615f975b8818a90/scripts/qwen4/replay-placement.cpp) motivated two smaller experiments on Vulkan. Both keep all eight routed experts. Neither implements CUDA virtual memory or pools slots across layers.
 
+## Offline Blood replay
+
+The [Blood trace tool](../scripts/expert_blood/main.blood) computes cache priorities, chooses pinned slots and replays dynamic or shared banks. Both [profile](../scripts/expert_profile.py) and [replay](../scripts/expert_replay.py) accept its executable through `--blood`. Python still validates the input files and writes the same comma-separated results. Without the flag the scripts use the Python reference. The tool runs once per study input and receives the selected traces over standard input as JSON. It holds those traces in memory and never loads a model or uses a GPU.
+
+With the [Blood toolchain](BLOOD.md#build-on-windows-x64) available, run these commands from the checkout root. The tests create synthetic traces. The last two commands assume separate 40-layer calibration and evaluation traces in `target`.
+
+```powershell
+New-Item -ItemType Directory -Force target | Out-Null
+Push-Location scripts/expert_blood
+blood check
+blood lint
+blood test --engine native
+blood build -o ../../target/experts.exe
+Pop-Location
+python -m unittest scripts.test_expert_replay scripts.test_decode_study
+python scripts/expert_profile.py target/train.txt --layers 40 --slots 60 --span 16 --blood target/experts.exe
+python scripts/expert_replay.py target/train.txt target/test.txt --layers 40 --slots 32 --pins 4 --bank 8 --blood target/experts.exe
+```
+
 ## Live counters
 
 The existing local CLI reported 25 resident and 15 host-backed layers. Setting `RAPTOR_QWEN4_GTT_EXPERTS_MB=6656` for the child process put 24 layers in VRAM and 16 in host memory. All expert computation stayed on the GPU. The new placement adds 416 MiB of host weights and another potential prefill staging copy. Expert payload includes resident and cached weights only. Each host layer has 256 experts totalling 416 MiB. Compute the payload as resident MiB plus host layers times slots times 1.625 MiB.

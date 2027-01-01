@@ -1,7 +1,20 @@
-//! Federation bridges: libllama parity oracle, managed llama-server bridge (Day-1 exotic/ASR),
-//! Mergen phone-cluster bridge, Strata staged-RAM bridge, and dynamic HIP runtime probe.
+//! Native GPU discovery and optional fleet connections.
 pub mod bridges;
-pub mod oracle;
+pub use bridges::{hip_probe, HipProbe, MergenBridge};
 
-pub use bridges::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
-pub use oracle::{cosine_similarity, eval_with_llama_oracle, OracleError};
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for i in 0..n {
+        let (x, y) = (a[i] as f64, b[i] as f64);
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 {
+        0.0
+    } else {
+        dot / denom
+    }
+}

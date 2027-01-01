@@ -16,7 +16,7 @@
 //! Image tokens are causal in the decoder and take plain sequential positions.
 
 use crate::exec::EngineError;
-use crate::nn::{gelu_erf, layer_norm};
+use crate::nn::{gelu, normalize};
 use crate::vision::{dot, VisionEmbeds};
 use crate::vision_gemma::{req_f32, Lin};
 use raptor_gguf::GgufFile;
@@ -311,7 +311,7 @@ impl MuseVisionEncoder {
             hid.par_iter_mut().zip(o.par_iter()).for_each(|(x, y)| *x += y);
             let xn = self.norm(&hid, &b.ln2);
             let mut up = b.up.apply(&self.g, &xn, n);
-            up.par_iter_mut().for_each(|u| *u = gelu_erf(*u));
+            up.par_chunks_mut(4096).for_each(|chunk| gelu(chunk, &[]));
             let dn = b.down.apply(&self.g, &up, n);
             hid.par_iter_mut().zip(dn.par_iter()).for_each(|(x, y)| *x += y);
         }
@@ -324,9 +324,9 @@ impl MuseVisionEncoder {
         let (oh, ow) = (gh / self.merge, gw / self.merge);
         let n_out = oh * ow;
         let mut x = self.mm[0].apply(&self.g, x, n_out);
-        x.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
+        x.par_chunks_mut(4096).for_each(|chunk| gelu(chunk, &[]));
         let mut x = self.mm[1].apply(&self.g, &x, n_out);
-        x.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
+        x.par_chunks_mut(4096).for_each(|chunk| gelu(chunk, &[]));
         let x = self.mm[2].apply(&self.g, &x, n_out);
         let e = self.n_out();
         VisionEmbeds::new((oh, ow), x.chunks(e).map(|c| c.to_vec()).collect(), Vec::new())
@@ -337,7 +337,7 @@ impl MuseVisionEncoder {
         let mut out = vec![0f32; x.len()];
         out.par_chunks_mut(d)
             .zip(x.par_chunks(d))
-            .for_each(|(o, r)| o.copy_from_slice(&layer_norm(r, w, b, self.eps)));
+            .for_each(|(o, r)| normalize(r, w, b, self.eps, o));
         out
     }
 

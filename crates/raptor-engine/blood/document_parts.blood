@@ -1,0 +1,44 @@
+namespace raptor
+
+// Reserve decompression work before fetching a part. Repeated reads also
+// count. A rejected reservation must leave the previous counter unchanged.
+@export("raptor_document_claim")
+pub fn document_claim(mut expanded: u64, size: u64) -> u8 {
+    if size > 67108864 { return 1 }
+    if expanded > 268435456 - size { return 2 }
+    expanded += size
+    0
+}
+
+// Package relationships use '/' even on Windows. The synthetic root
+// keeps references inside the archive without resolving any host paths.
+@export("raptor_document_target")
+pub fn document_target(base: [u8], target: [u8], mut out: [u8]) -> u64 {
+    let source = std.text.from_utf8_slice(base) ?? ""
+    let path = std.text.from_utf8_slice(target) ?? ""
+    let folder = std.path.parent_in(.Posix,source) ?? ""
+    let absolute = if path.starts_with("/") { path } else { "/$folder/$path" }
+    let key = std.path.normalize_in(.Posix,absolute)
+    if key.len() <= 1 || key.len() - 1 > out.len() { return 0 }
+    for i in 1..key.len() { out[i-1] = key.byte(i) }
+    key.len() - 1
+}
+
+test "component budgets stop at total and individual expansion limits" {
+    let count: u64 = 0
+    assert document_claim(mut count,std.u64.MAX) == 1 && count == 0
+    for _ in 0..4 { assert document_claim(mut count,67108864) == 0 }
+    assert document_claim(mut count,1) == 2 && count == 268435456
+    assert document_claim(mut count,0) == 0
+    count = std.u64.MAX
+    assert document_claim(mut count,0) == 2
+}
+
+test "archive keys are rooted independently of native path syntax" {
+    let data = std.bytes.of_str("ppt/slides/s.xml")
+    let out: Vec<u8> = Vec.filled(32,0)
+    let n = document_target(data,std.bytes.of_str("../notes/n.xml"),mut out)
+    assert (std.text.from_utf8_slice(out[0..n]) ?? "") == "ppt/notes/n.xml"
+    let m = document_target(data,std.bytes.of_str("/word/a.xml"),mut out)
+    assert (std.text.from_utf8_slice(out[0..m]) ?? "") == "word/a.xml"
+}

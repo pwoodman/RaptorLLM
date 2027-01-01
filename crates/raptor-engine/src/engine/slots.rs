@@ -75,6 +75,10 @@ fn slot_draft_prefix(ids: &mut Vec<u32>, cap: usize, mut is_eog: impl FnMut(u32)
     }
 }
 
+#[cfg(feature = "blood")]
+use crate::blood::prefix as slot_matching_prefix;
+
+#[cfg(not(feature = "blood"))]
 fn slot_matching_prefix(drafts: &[u32], targets: &[u32]) -> usize {
     drafts.iter().zip(targets).take_while(|(draft, target)| draft == target).count()
 }
@@ -220,18 +224,7 @@ impl NativeEngine {
             dropped,
         } = self.prepare_prompt(req, None)?;
         let has_images = !spans.is_empty();
-        // Qwen-VL: the RoPE position falls behind the KV slot after every image; Gemma image tokens keep plain positions.
-        let slot_delta: i64 = if self.cfg.image_linear_positions() {
-            0
-        } else {
-            spans
-                .iter()
-                .map(|sp| {
-                    let img = &req.images[sp.image];
-                    img.grid.0.max(img.grid.1) as i64 - img.main.len() as i64
-                })
-                .sum()
-        };
+        let slot_delta = spans.last().map_or(0, ImageSpan::delta);
         let rec_slot = if self.cfg.is_hybrid {
             match self.acquire_rec_slot()? {
                 Some(id) => Some(id),
@@ -492,23 +485,16 @@ impl NativeEngine {
         }
         // A vision slot stepped between chunks may have left a non-zero rope delta.
         let _ = self.exec.set_rope_delta(0);
-        while p.bounds.get(p.bound_idx).is_some_and(|&b| b <= p.next) {
-            p.bound_idx += 1;
-        }
-        let limit = p.bounds.get(p.bound_idx).copied().unwrap_or(prompt_len);
-        let end = (p.next + max_tokens.max(1)).min(limit);
-        let is_last = end == prompt_len;
+        let want_mtp = !p.prep.defer_mtp && self.slot_mtp_ok(&p.req);
+        let plan = batch_plan::segment(&p.bounds, p.bound_idx, p.next, prompt_len, max_tokens, want_mtp);
+        p.bound_idx = plan.index;
+        let end = plan.end;
+        let is_last = plan.last;
         let t0 = Instant::now();
         if let Some(l) = p.prep.swa_lease {
             self.exec.set_swa_lease(l);
         }
-        let want_mtp = !p.prep.defer_mtp && self.slot_mtp_ok(&p.req);
-        let win_start = prompt_len.saturating_sub(256);
-        let need_rows = if want_mtp && end > win_start {
-            end - p.next.max(win_start)
-        } else {
-            0
-        };
+        let need_rows = plan.hidden;
         let chunk_len = end - p.next;
         let r: Result<(), EngineError> = if need_rows > 0 {
             match self
@@ -537,7 +523,7 @@ impl NativeEngine {
         r?;
         p.req.control.check()?;
         p.next = end;
-        if !is_last && p.bounds.get(p.bound_idx) == Some(&end) {
+        if plan.snapshot {
             self.slot_snapshot(&mut p.prep, end)?;
             p.bound_idx += 1;
         }
@@ -716,104 +702,98 @@ impl NativeEngine {
     where
         F: FnMut(usize, u32, &str) -> bool,
     {
-        let n_slots = slots.iter().filter(|s| !s.done).count();
+        // The server admits up to eight slots. Larger direct engine calls
+        // use a spill buffer, preserving the public API's unbounded slice.
+        let mut local = [batch_plan::SlotPlan::default(); 8];
+        let mut spill;
+        let plans = if slots.len() <= local.len() {
+            &mut local[..slots.len()]
+        } else {
+            spill = vec![batch_plan::SlotPlan::default(); slots.len()];
+            &mut spill[..]
+        };
+        let n_slots = batch_plan::plan(slots, plans, self.max_ctx, self.pager_epoch);
         let mut need_fwd: Vec<usize> = Vec::with_capacity(slots.len());
-        for (i, s) in slots.iter_mut().enumerate() {
-            if s.done {
-                continue;
-            }
-            if s.pager_epoch != self.pager_epoch {
-                return Err(EngineError::Context("active slot invalidated by clear_kv".into()));
-            }
-            if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
+        batch_plan::execute(plans, n_slots, |action| {
+            let i = action.index;
+            let s = &mut slots[i];
+            match action.op {
+                batch_plan::INVALID => return Err(EngineError::Context("active slot invalidated by clear_kv".into())),
+                batch_plan::SAMPLE => {
+                    action.ready = false;
+                    let raw_logits = s.lp_k.map(|_| s.logits.clone());
+                    let next_tok = if let Some(ft) = s.forced_tok.take() {
+                        ft
+                    } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+                        forced
+                    } else {
+                        if let Some(jg) = &s.json_g {
+                            jg.mask_logits(&self.tokenizer, &mut s.logits);
+                        }
+                        s.sampler.sample(&mut s.logits)
+                    };
+                    if let (Some(k), Some(raw)) = (s.lp_k, &raw_logits) {
+                        s.logprobs.push(token_logprob(&self.tokenizer, raw, next_tok, k));
+                    }
+                    if self.tokenizer.is_eog(next_tok) {
+                        s.finish_eog(i, &mut on_token);
+                        return Ok(true);
+                    }
+                    s.sampler.accept(next_tok);
+                    if let Some(tg) = &mut s.think_gov {
+                        tg.observe(next_tok);
+                    }
+                    let bytes = self.tokenizer.token_bytes_ref(next_tok);
+                    if let Some(jg) = &mut s.json_g {
+                        jg.observe(next_tok, bytes);
+                    }
+                    let piece = s.detok.push(bytes);
+                    s.first_token_at.get_or_insert_with(Instant::now);
+                    s.gen_tokens.push(next_tok);
+                    s.tokens.push(next_tok);
+                    let mut keep = true;
+                    let stopped = s.stopf.push_with(&piece, |emit| {
+                        s.full_text.push_str(emit);
+                        keep = on_token(i, next_tok, emit);
+                    });
+                    if stopped {
+                        s.finish = FinishReason::Stop;
+                        s.done = true;
+                        return Ok(true);
+                    }
+                    if !keep {
+                        s.finish = FinishReason::Cancelled;
+                        s.done = true;
+                        return Ok(true);
+                    }
+                    action.ready = true;
                 }
-                continue;
-            }
-            let raw_logits = s.lp_k.map(|_| s.logits.clone());
-            let next_tok = if let Some(ft) = s.forced_tok.take() {
-                ft
-            } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
-                forced
-            } else {
-                if let Some(jg) = &s.json_g {
-                    jg.mask_logits(&self.tokenizer, &mut s.logits);
+                batch_plan::RESERVE => {
+                    while s.pages.len() < action.needed {
+                        let Some(page) = self.pager.alloc_page() else {
+                            action.ready = false;
+                            return Ok(true);
+                        };
+                        s.pages.push(page);
+                    }
+                    need_fwd.push(i);
+                    action.ready = true;
                 }
-                s.sampler.sample(&mut s.logits)
-            };
-            if let (Some(k), Some(raw)) = (s.lp_k, &raw_logits) {
-                s.logprobs.push(token_logprob(&self.tokenizer, raw, next_tok, k));
-            }
-            if self.tokenizer.is_eog(next_tok) {
-                s.finish_eog(i, &mut on_token);
-                continue;
-            }
-            s.sampler.accept(next_tok);
-            if let Some(tg) = &mut s.think_gov {
-                tg.observe(next_tok);
-            }
-            let bytes = self.tokenizer.token_bytes_ref(next_tok);
-            if let Some(jg) = &mut s.json_g {
-                jg.observe(next_tok, bytes);
-            }
-            let piece = s.detok.push(bytes);
-            s.first_token_at.get_or_insert_with(Instant::now);
-            s.gen_tokens.push(next_tok);
-            s.tokens.push(next_tok);
-            let mut keep = true;
-            let stopped = s.stopf.push_with(&piece, |emit| {
-                s.full_text.push_str(emit);
-                keep = on_token(i, next_tok, emit);
-            });
-            if stopped {
-                s.finish = FinishReason::Stop;
-                s.done = true;
-                continue;
-            }
-            if !keep {
-                s.finish = FinishReason::Cancelled;
-                s.done = true;
-                continue;
-            }
-            if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
-                }
-                continue;
-            }
-            let pos = s.tokens.len() - 1;
-            let need = pos / PAGE_TOKENS + 1;
-            let mut exhausted = false;
-            while s.pages.len() < need {
-                match self.pager.alloc_page() {
-                    Some(pg) => s.pages.push(pg),
-                    None => {
-                        exhausted = true;
-                        break;
+                batch_plan::EXHAUSTED => return Err(EngineError::KvExhausted),
+                batch_plan::DRAIN | batch_plan::SHORTEN => {
+                    if action.op == batch_plan::SHORTEN {
+                        s.finish = FinishReason::Length;
+                    }
+                    s.done = true;
+                    let tail = s.drain_tail();
+                    if !tail.is_empty() {
+                        let _ = on_token(i, 0, &tail);
                     }
                 }
+                _ => return Err(EngineError::Backend("invalid slot operation".into())),
             }
-            if exhausted {
-                // Out of KV pages: with other sequences in flight, end this one at its current length
-                // (its pages return to the pool when it closes) instead of failing the whole batch.
-                if n_slots < 2 {
-                    return Err(EngineError::KvExhausted);
-                }
-                s.finish = FinishReason::Length;
-                s.done = true;
-                let tail = s.drain_tail();
-                if !tail.is_empty() {
-                    let _ = on_token(i, 0, &tail);
-                }
-                continue;
-            }
-            need_fwd.push(i);
-        }
+            Ok(true)
+        })?;
 
         invalidate_interleaved(slots, &need_fwd, self.hybrid_pending);
         // Verify each eligible sequence separately. The executor's multi-slot
@@ -1192,22 +1172,22 @@ impl NativeEngine {
             return self.forward_one_slot(s);
         }
         let want_nd = self.verify_cap.min(3);
-        let probe = s.mtp_step.is_multiple_of(16);
-        s.mtp_step += 1;
-        // Skip drafting while recent accept-per-draft is too low to pay for the verify batch
-        // (a 2-token verify costs ~1.8x a single token); probe every 16 tokens to notice recovery.
-        if s.mtp_gate.is_none() && !probe && s.mtp_ema < 0.55 {
-            return self.forward_one_slot(s);
-        }
-        let mut nd = if s.mtp_ema >= 0.80 { want_nd } else { 1 };
-        let room = s
-            .max_tokens
-            .saturating_sub(s.gen_tokens.len() + 1)
-            .min(self.max_ctx.saturating_sub(s.tokens.len() + 1));
-        nd = nd.min(room);
+        let plan = batch_plan::draft(
+            s.mtp_step,
+            s.max_tokens,
+            s.gen_tokens.len(),
+            self.max_ctx,
+            s.tokens.len(),
+            want_nd,
+            s.mtp_ema,
+            s.mtp_gate.is_some(),
+        );
+        s.mtp_step = plan.step;
+        let mut nd = plan.depth;
+        let room = plan.room;
         if let Some(gate) = &mut s.mtp_gate {
             let limit = crate::draft_gate::safe_depth(want_nd.min(room), self.exec.expert_window());
-            nd = if room >= 3 && s.max_tokens >= 16 {
+            nd = if plan.tune {
                 gate.choose(limit, nd, pos, true)
             } else {
                 nd.min(limit)

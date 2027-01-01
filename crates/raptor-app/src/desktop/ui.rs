@@ -15,30 +15,33 @@ pub fn contrast(ctx: &egui::Context, high: bool) {
 
 pub fn theme(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
+    let [extreme, selection, inactive, hovered, active, open, foreground, edge] = interface::layout()
+        .colors
+        .map(|rgb| Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
     v.panel_fill = INK;
     v.window_fill = PANEL;
     v.window_stroke = Stroke::new(1_f32, EDGE);
-    v.extreme_bg_color = Color32::from_rgb(10, 21, 31);
+    v.extreme_bg_color = extreme;
     v.faint_bg_color = Color32::from_white_alpha(9);
     v.weak_text_color = Some(MUTED);
     v.hyperlink_color = MINT;
-    v.selection.bg_fill = Color32::from_rgb(28, 65, 70);
+    v.selection.bg_fill = selection;
     v.selection.stroke = Stroke::new(1_f32, MINT);
     for (state, fill) in [
         (&mut v.widgets.noninteractive, PANEL),
-        (&mut v.widgets.inactive, Color32::from_rgb(27, 43, 55)),
-        (&mut v.widgets.hovered, Color32::from_rgb(41, 63, 76)),
-        (&mut v.widgets.active, Color32::from_rgb(39, 78, 81)),
-        (&mut v.widgets.open, Color32::from_rgb(35, 57, 71)),
+        (&mut v.widgets.inactive, inactive),
+        (&mut v.widgets.hovered, hovered),
+        (&mut v.widgets.active, active),
+        (&mut v.widgets.open, open),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.corner_radius = 8.into();
         state.bg_stroke = Stroke::new(1_f32, EDGE);
-        state.fg_stroke.color = Color32::from_rgb(239, 239, 251);
+        state.fg_stroke.color = foreground;
     }
     v.widgets.active.bg_stroke.color = MINT;
-    v.widgets.hovered.bg_stroke.color = Color32::from_rgb(109, 157, 169);
+    v.widgets.hovered.bg_stroke.color = edge;
     // eframe receives the Windows theme after creation. Keep text and panels
     // in the same palette even when the system preference changes.
     ctx.set_theme(egui::ThemePreference::Dark);
@@ -116,16 +119,6 @@ pub fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
             body(ui);
         });
 }
-const NAV: &[(Page, &str)] = &[
-    (Page::Chat, "Chat"),
-    (Page::Hub, "Model Hub"),
-    (Page::Library, "My models"),
-    (Page::Downloads, "Downloads"),
-    (Page::Activity, "Performance"),
-    (Page::Workflows, "Workflows"),
-    (Page::Settings, "Settings"),
-];
-
 fn nav_button(ui: &mut Ui, page: Page, name: &str, count: usize, selected: bool) -> egui::Response {
     let id = ui.make_persistent_id(name);
     let icon = egui::Atom::custom(id, vec2(20., 20.));
@@ -140,9 +133,24 @@ fn nav_button(ui: &mut Ui, page: Page, name: &str, count: usize, selected: bool)
         let stroke = Stroke::new(1.6_f32, if selected || response.response.hovered() { MINT } else { MUTED });
         let p = ui.painter();
         let at = |x, y| rect.center() + vec2(x, y);
+        #[cfg(feature = "blood")]
+        for path in &super::interface::layout().icons[page as usize] {
+            if let [x, y, r] = path[..] {
+                if r < 0 {
+                    p.circle_filled(at(x as f32, y as f32), -(r as f32), stroke.color);
+                } else {
+                    p.circle_stroke(at(x as f32, y as f32), r as f32, stroke);
+                }
+            } else {
+                let points = path.chunks_exact(2).map(|xy| at(xy[0] as f32, xy[1] as f32)).collect();
+                p.add(egui::Shape::line(points, stroke));
+            }
+        }
+        #[cfg(not(feature = "blood"))]
         let line = |points: &[(f32, f32)]| {
             p.add(egui::Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
         };
+        #[cfg(not(feature = "blood"))]
         match page {
             Page::Chat => line(&[
                 (-7., -6.),
@@ -195,7 +203,7 @@ fn write_chat_export(path: &std::path::Path, content: &str) -> anyhow::Result<()
 impl Desktop {
     fn export_chat(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .set_file_name("conversation.md")
+            .set_file_name(&super::interface::layout().dialogs[0])
             .add_filter("Markdown", &["md"])
             .save_file()
         else {
@@ -218,8 +226,7 @@ impl Desktop {
             .open(&mut open)
             .collapsible(false)
             .show(ctx, |ui| {
-                let idle =
-                    self.can_switch_chat() && !self.busy(Job::Update) && !self.workflows.is_active() && self.workflow_dispatch.is_none();
+                let idle = self.access(self.page, 0, 0).commands;
                 if ui
                     .add_enabled(idle, egui::Button::new("New chat"))
                     .on_disabled_hover_text(self.action_blocked_reason())
@@ -228,14 +235,7 @@ impl Desktop {
                     self.new_chat();
                     close = true;
                 }
-                for (page, label) in [
-                    (Page::Chat, "Chat"),
-                    (Page::Library, "My models"),
-                    (Page::Hub, "Model Hub"),
-                    (Page::Activity, "Performance"),
-                    (Page::Workflows, "Workflows"),
-                    (Page::Settings, "Settings"),
-                ] {
+                for (page, label) in interface::pages(&interface::layout().palette) {
                     if ui.button(label).clicked() {
                         self.page = page;
                         close = true;
@@ -332,14 +332,9 @@ impl Desktop {
             ui.weak("Each model has its own timer. It starts after the last reply finishes.");
             if let Some(idle) = self.idle.as_mut() {
                 ui.horizontal_wrapped(|ui| {
-                    for (label, seconds) in [
-                        ("Never", 0),
-                        ("5 min", 300),
-                        ("15 min (default)", 900),
-                        ("30 min", 1800),
-                        ("1 hour", 3600),
-                    ] {
-                        ui.selectable_value(idle, seconds, label);
+                    let view = interface::layout();
+                    for (label, seconds) in view.timers.iter().zip(view.idle) {
+                        ui.selectable_value(idle, seconds, label.as_str());
                     }
                 });
                 ui.horizontal(|ui| {
@@ -429,12 +424,8 @@ impl Desktop {
         let models = list(&self.status["models"]).iter().filter(|m| m["is_mmproj"] != true).count();
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 4.;
-            for &(page, name) in NAV {
-                let count = match page {
-                    Page::Library => models,
-                    Page::Downloads => active_downloads,
-                    _ => 0,
-                };
+            for (page, name) in interface::pages(&interface::layout().nav) {
+                let count = self.access(page, models, active_downloads).badge;
                 if nav_button(ui, page, name, count, self.page == page).clicked() {
                     self.page = page;
                     if page == Page::Activity {
@@ -448,9 +439,7 @@ impl Desktop {
             }
         });
         ui.separator();
-        ui.add_enabled_ui(!self.workflows.is_active() && self.workflow_dispatch.is_none(), |ui| {
-            self.history(ui)
-        });
+        ui.add_enabled_ui(self.access(self.page, 0, 0).history, |ui| self.history(ui));
     }
 
     fn status_bar(&mut self, ctx: &egui::Context) {
@@ -525,41 +514,85 @@ impl Desktop {
 }
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.events();
-        self.pump_workflows();
-        if !self.workflows.is_active() && self.workflow_dispatch.is_none() {
-            self.advance_prompt_queue();
+        let mut after = 0;
+        loop {
+            let command = self.frame_next(after);
+            if command == 0 {
+                break;
+            }
+            assert!(command > after && command <= 16, "invalid desktop transition");
+            after = command;
+            match command {
+                1 => self.events(),
+                2 => self.pump_workflows(),
+                3 => self.advance_prompt_queue(),
+                4 => {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+                        self.command_palette = !self.command_palette;
+                    }
+                    self.chat_shortcuts(ctx);
+                }
+                5 => {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N)) {
+                        self.new_chat();
+                    }
+                }
+                6 => {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+                        egui::Popup::close_all(ctx);
+                        self.sidebar = true;
+                        self.chat.focus_search = true;
+                    }
+                }
+                7 => self.status_bar(ctx),
+                8 => {
+                    egui::SidePanel::left("nav")
+                        .exact_width(interface::layout().window[4] as f32)
+                        .resizable(false)
+                        .frame(Frame::new().inner_margin(interface::layout().window[5] as i8))
+                        .show(ctx, |ui| self.navigation(ui));
+                }
+                9 => self.workspace_view(ctx),
+                10 => self.switch_dialog(ctx),
+                11 => self.show_command_palette(ctx),
+                12 => {
+                    if about::show_welcome(ctx, &mut self.about) {
+                        self.welcome_open = false;
+                        self.preferences.welcome_seen = true;
+                        self.save_preferences();
+                        self.start_setup();
+                    }
+                }
+                13 => {
+                    self.about.update_status(&self.status);
+                    about::show(ctx, &mut self.about);
+                    self.setup_dialog(ctx);
+                }
+                14 => self.open_verified_download_if_requested(),
+                15 => {
+                    self.update_preferences();
+                    self.update_drafts();
+                    self.smoke();
+                }
+                16 => {
+                    let now = Instant::now();
+                    self.toasts.observe(&self.error, &self.drafts_error, &self.notice, now);
+                    self.toasts.show(ctx, now);
+                }
+                _ => unreachable!(),
+            }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
-            self.command_palette = !self.command_palette;
-        }
-        self.chat_shortcuts(ctx);
-        if !self.workflows.is_active()
-            && self.workflow_dispatch.is_none()
-            && self.can_switch_chat()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N))
-        {
-            self.new_chat();
-        }
-        if !self.workflows.is_active()
-            && self.workflow_dispatch.is_none()
-            && self.can_switch_chat()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
-        {
-            egui::Popup::close_all(ctx);
-            self.sidebar = true;
-            self.chat.focus_search = true;
-        }
-        self.status_bar(ctx);
-        if self.sidebar {
-            egui::SidePanel::left("nav")
-                .exact_width(218.)
-                .resizable(false)
-                .frame(Frame::new().inner_margin(14))
-                .show(ctx, |ui| self.navigation(ui));
-        }
+    }
+}
+
+impl Desktop {
+    fn workspace_view(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(INK).inner_margin(Margin::same(20)))
+            .frame(
+                Frame::new()
+                    .fill(INK)
+                    .inner_margin(Margin::same(interface::layout().window[6] as i8)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if sidebar_toggle(ui, self.sidebar).clicked() {
@@ -568,7 +601,7 @@ impl eframe::App for Desktop {
                     let title = if self.page == Page::Chat {
                         self.chat.title()
                     } else {
-                        NAV.iter().find(|(p, _)| *p == self.page).unwrap().1
+                        interface::layout().labels[self.page as usize].as_str()
                     };
                     let active = &self.status["active"];
                     let loaded: Vec<_> = list(&self.status["models"])
@@ -603,9 +636,6 @@ impl eframe::App for Desktop {
                     }
                 });
                 ui.separator();
-                for warning in &self.state.profile_warnings {
-                    ui.colored_label(Color32::LIGHT_YELLOW, warning);
-                }
                 if !self.drafts_error.is_empty() {
                     ui.colored_label(Color32::LIGHT_RED, &self.drafts_error);
                 }
@@ -631,19 +661,9 @@ impl eframe::App for Desktop {
                 if self.page == Page::Chat {
                     self.conversation(ui);
                 } else {
-                    let ready = ![
-                        Job::Chat,
-                        Job::Prepare,
-                        Job::Save,
-                        Job::Drive,
-                        Job::DriveCheck,
-                        Job::Search,
-                        Job::Update,
-                    ]
-                    .into_iter()
-                    .any(|j| self.busy(j));
+                    let ready = self.access(self.page, 0, 0).ready;
                     egui::ScrollArea::vertical().id_salt(self.page as usize).show(ui, |ui| {
-                        ui.add_enabled_ui(ready || self.page == Page::Activity, |ui| match self.page {
+                        ui.add_enabled_ui(ready, |ui| match self.page {
                             Page::Library => self.models(ui),
                             Page::Hub => self.hub(ui),
                             Page::Downloads => self.downloads(ui),
@@ -655,26 +675,6 @@ impl eframe::App for Desktop {
                     });
                 }
             });
-        self.switch_dialog(ctx);
-        self.show_command_palette(ctx);
-        if self.welcome_open && about::show_welcome(ctx, &mut self.about) {
-            self.welcome_open = false;
-            self.preferences.credits_seen = true;
-            self.save_preferences();
-            self.start_setup();
-        }
-        self.about.update_status(&self.status);
-        about::show(ctx, &mut self.about);
-        self.setup_dialog(ctx);
-        if !self.workflows.is_active() && self.workflow_dispatch.is_none() {
-            self.open_verified_download_if_requested();
-        }
-        self.update_preferences();
-        self.update_drafts();
-        self.smoke();
-        let now = Instant::now();
-        self.toasts.observe(&self.error, &self.drafts_error, &self.notice, now);
-        self.toasts.show(ctx, now);
     }
 }
 

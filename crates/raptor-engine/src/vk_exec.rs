@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod canvas;
+mod graph;
 mod kv;
 mod layers;
 mod load;
@@ -19,8 +20,6 @@ mod moe;
 use canvas::Canvas;
 use kv::{dequant_kv_words, quant_kv_words};
 use layers::pre_norm;
-#[cfg(test)]
-use load::moe_prefill_batch;
 use load::{qk_norm_dims, upload_f32, upload_weight};
 use lora::MaskLora;
 
@@ -1021,14 +1020,9 @@ impl Executor for VkExec {
     }
 
     fn denoise(&mut self, step: &CanvasStep, page_table: &[u32]) -> Result<CanvasGuess, EngineError> {
-        if self.canvas.is_none() {
-            return Err(EngineError::Unsupported("the model has no canvas".into()));
-        }
-        if page_table.len() > self.max_pages {
-            return Err(EngineError::Context("page table exceeds GPU capacity".into()));
-        }
+        let end = self.canvas_end(step, page_table.len())?;
         self.upload_pt(page_table)?;
-        (self.image_vis_end, self.denoising) = ((step.pos + step.tokens.len()) as u32, true);
+        (self.image_vis_end, self.denoising) = (end, true);
         let r = self.run_canvas(step);
         (self.image_vis_end, self.denoising) = (0, false);
         r
@@ -1982,15 +1976,14 @@ impl VkExec {
         rec.set_defer_barriers(true);
         // Batched-decode architectures decode through this path with batch 1: keep split-K attention for long contexts.
         rec.set_attn_split(chunk.len() == 1 && self.cfg.spec().batched_decode);
-        let last_ffn = if collect_hiddens.is_some() || chunk.len() < 2 || c.spec().batched_decode {
-            LastFfn::All
-        } else if out.logits || out.hidden {
-            LastFfn::LastRow
-        } else {
-            LastFfn::Skip
-        };
-        // A one-token batched decode step submits the first layers early, like `forward_inner`.
-        match vk_split_layer(n_layer).filter(|&sp| chunk.len() == 1 && c.spec().batched_decode && sp > l0 && sp < n_layer) {
+        let (last_ffn, split) = graph::Tail {
+            collect: collect_hiddens.is_some(),
+            batched: c.spec().batched_decode,
+            output: out.logits || out.hidden,
+        }
+        .plan(chunk.len(), l0, n_layer);
+        // A one-token batched decode step submits the first layers early, like forward_inner.
+        match split {
             Some(sp) => {
                 self.record_batch_layers(&mut rec, chunk, pos0, false, l0..sp, last_ffn)?;
                 rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;

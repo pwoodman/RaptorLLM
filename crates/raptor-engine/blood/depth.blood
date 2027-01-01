@@ -1,0 +1,137 @@
+namespace raptor
+
+// Caller-owned state stays with the request, including during slot handover.
+@repr(C) @derive(Copy)
+pub struct Mean {
+    pub count: u64,
+    pub value: f64,
+}
+
+priv fn update(mut m: Mean, sample: f64) {
+    m.count = std.num.min(m.count + 1, 16)
+    m.value += (sample - m.value) / m.count.to_f64()
+}
+
+@export("raptor_observe")
+pub fn observe(mut cost: [Mean], mut positions: [Mean], realized: bool, depth: u64, accepted: u64, secs: f64) {
+    if depth >= cost.len() || depth > positions.len() || accepted > depth || !secs.is_finite() || secs <= 0.0 {
+        return
+    }
+    let sample = if cost[depth].count >= 3 { std.num.min(secs, 4.0 * cost[depth].value) } else { secs }
+    update(mut cost[depth], sample)
+    if realized {
+        if depth > 0 {
+            update(mut positions[depth - 1], accepted.to_f64())
+        }
+        return
+    }
+    // There is no evidence about tokens beyond the first mismatch.
+    for i in 0..std.num.min(depth, accepted + 1) {
+        update(mut positions[i], if i < accepted { 1.0 } else { 0.0 })
+    }
+}
+
+@export("raptor_rate")
+pub fn rate(cost: [Mean], positions: [Mean], realized: bool, k: u64) -> f64 {
+    if k >= cost.len() || k > positions.len() || cost[k].count < 3 {
+        return 0.0
+    }
+    if realized {
+        let extra = if k == 0 { 0.0 } else { positions[k - 1].value }
+        return (1.0 + extra) / cost[k].value
+    }
+    let survival: f64 = 1.0
+    let progress: f64 = 1.0
+    for i in 0..k {
+        let n = positions[i].count.to_f64()
+        survival *= (positions[i].value * n + 1.0) / (n + 2.0)
+        progress += survival
+    }
+    progress / cost[k].value
+}
+
+// Probes may temporarily change the width without changing the incumbent.
+@repr(C) @derive(Copy)
+pub struct Mode {
+    pub realized: bool,
+    pub native: bool,
+}
+
+@export("raptor_choose")
+pub fn choose(cost: [Mean], positions: [Mean], mode: Mode, cap: u64, fallback: u64,
+              steps: u64, mut selected: u64) -> u64 {
+    let realized = mode.realized
+    let native = mode.native
+    if steps == 0 || cap == 0 || cap >= cost.len() || cap > positions.len() {
+        return cap
+    }
+    if native && realized {
+        if steps <= 3 * (cap + 1) {
+            return steps % (cap + 1)
+        }
+    } else if native {
+        if steps <= 12 {
+            if steps % 4 == 0 && positions[0].value < 0.55 {
+                return 0
+            }
+            return 1 + (steps - 1) % cap
+        }
+        if cost[0].count < 3 && (positions[0].value < 0.55 || steps % 16 == 0) {
+            return 0
+        }
+    }
+    if native && selected == 0 && steps % 8 == 0 && steps % 32 != 0 {
+        return 1
+    }
+    if steps % 32 == 0 {
+        return if native { (steps / 32 - 1) % (cap + 1) } else { cap }
+    }
+    let current = if native { std.num.min(selected, cap) } else { cap }
+    let best = current
+    let target = rate(cost, positions, realized, current) * 1.05
+    if target == 0.0 {
+        return std.num.min(fallback, cap)
+    }
+    for k in 0..=cap {
+        let candidate = rate(cost, positions, realized, k)
+        if candidate > target {
+            best = k
+            target = candidate
+        }
+    }
+    selected = best
+    best
+}
+
+@export("raptor_safe_depth")
+pub fn safe_depth(cap: u64, slots: u64, used: u64) -> u64 {
+    if slots == 0 {
+        return std.num.min(cap, 1)
+    }
+    // Reserve the known input row before admitting speculation.
+    let rows = std.num.min(slots, 128) / std.num.max(used, 1)
+    if rows > 0 { std.num.min(cap, rows - 1) } else { 0 }
+}
+
+@export("raptor_chain_depth")
+pub fn chain_depth(cap: u64, accept: f32, threshold: f32, step: u64) -> u64 {
+    if step % 16 == 0 || accept >= threshold {
+        return cap
+    }
+    if cap > 2 && accept >= threshold * 0.8 {
+        return 2
+    }
+    std.num.min(cap, 1)
+}
+
+@export("raptor_length")
+pub fn length(mut accepted: f32, at: u64, n: u64, pos: u64, cap: u64) -> u64 {
+    if pos > at && pos - at - 1 <= n {
+        let acc = pos - at - 1
+        let estimate = if acc == n { acc.to_f32() + 3.0 } else { acc.to_f32() }
+        accepted += 0.2 * (estimate - accepted)
+    }
+    let width = (1.6f32 * accepted + 1.0).round().to_u64()
+    // The ninth row crosses the fast matrix-vector kernel limit.
+    std.num.min(cap, if width == 8 || width == 9 { 7 } else { std.num.max(width, 3) })
+}

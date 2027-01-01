@@ -7,7 +7,7 @@ use super::mel::compute_qwen3a_mel_windows;
 use crate::audio::encoder::{add, lin, AudioEncoder, Norm};
 use crate::engine::{BackendKind, EngineOptions, NativeEngine};
 use crate::exec::EngineError;
-use crate::nn::gelu_erf;
+use crate::nn::gelu;
 use crate::vision_gemma::Lin;
 use raptor_gguf::GgufFile;
 use rayon::prelude::*;
@@ -85,9 +85,7 @@ impl Conv2 {
             rows,
         );
         y.par_chunks_mut(m).for_each(|r| {
-            for (v, b) in r.iter_mut().zip(&self.b) {
-                *v = gelu_erf(*v + b);
-            }
+            gelu(r, &self.b);
         });
         y
     }
@@ -226,7 +224,7 @@ impl Qwen3AEncoder {
             #[cfg(not(feature = "vulkan"))]
             let hid = self.enc.run(hid, n);
             let mut y = self.mm[0].apply(g, &self.post.rows(&hid, self.enc.eps), n);
-            y.par_iter_mut().for_each(|v| *v = gelu_erf(*v));
+            y.par_chunks_mut(4096).for_each(|chunk| gelu(chunk, &[]));
             let y = self.mm[1].apply(g, &y, n);
             all_out.extend(y.chunks_exact(self.mm[1].out_width()).map(|r| r.to_vec()));
         }

@@ -1,0 +1,79 @@
+namespace raptor
+
+@repr(C) @derive(Copy)
+pub struct Pace {
+    pub plain_time: f64,
+    pub plain_tokens: f64,
+    pub draft_time: f64,
+    pub draft_tokens: f64,
+    pub steps: u64,
+    pub remaining: u64,
+    pub pause: u64,
+}
+
+priv fn resume(mut p: Pace) {
+    p.draft_time = 0.0
+    p.draft_tokens = 0.0
+    p.steps = 0
+}
+
+@export("raptor_turn")
+pub fn turn(mut p: Pace) {
+    p.remaining = if p.plain_tokens == 0.0 { 3 } else { 0 }
+    p.pause = 12
+    resume(mut p)
+}
+
+@export("raptor_step")
+pub fn step(mut p: Pace, drafted: bool, secs: f64, tokens: u64) {
+    if tokens == 0 || !secs.is_finite() || secs < 0.0 {
+        return
+    }
+    let n = tokens.to_f64()
+    if !drafted {
+        let time = if p.plain_tokens > 0.0 {
+            std.num.min(secs, 4.0 * (p.plain_time / p.plain_tokens) * n)
+        } else { secs }
+        p.plain_time = 0.9 * p.plain_time + time
+        p.plain_tokens = 0.9 * p.plain_tokens + n
+        if p.remaining > 0 {
+            p.remaining -= std.num.min(tokens, p.remaining)
+            if p.remaining == 0 {
+                resume(mut p)
+            }
+        }
+        return
+    }
+    p.draft_time = 0.8 * p.draft_time + secs
+    p.draft_tokens = 0.8 * p.draft_tokens + n
+    p.steps += 1
+    if p.plain_tokens == 0.0 || p.plain_time <= 0.0 {
+        return
+    }
+    let plain = p.plain_time / p.plain_tokens
+    let ratio = (p.draft_time / p.draft_tokens) / plain
+    // A small slowdown needs a longer trial. Bound backoff even after a stalled step.
+    if (p.steps >= 2 && ratio > 2.0) || (p.steps >= 3 && ratio > 1.3) || (p.steps >= 8 && ratio > 1.1) {
+        let lost = std.num.clamp(p.draft_time / plain - p.draft_tokens, 0.0, 268435455.0)
+        p.pause = std.num.max(p.pause, (8.0 * std.num.max(lost - 4.0, 0.0)).to_u64())
+        p.remaining = p.pause
+        p.pause = std.num.min(2 * p.pause, std.num.max(96, (16.0 * lost).to_u64()))
+    } else if p.steps >= 12 {
+        p.pause = 12
+    }
+}
+
+test "pause expensive speculative steps then retry" {
+    let p = Pace { plain_time: 0.0, plain_tokens: 0.0, draft_time: 0.0, draft_tokens: 0.0, steps: 0, remaining: 0, pause: 0 }
+    turn(mut p)
+    assert p.remaining == 3
+    step(mut p, false, 0.03, 3)
+    assert p.remaining == 0
+    step(mut p, true, 0.08, 2)
+    step(mut p, true, 0.08, 2)
+    assert p.remaining >= 12
+    step(mut p, false, 1.0, 100)
+    assert p.steps == 0 && p.remaining == 0
+    turn(mut p)
+    assert p.remaining == 0
+}

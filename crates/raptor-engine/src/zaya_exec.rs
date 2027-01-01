@@ -16,7 +16,7 @@ use raptor_gguf::{quant, quant::dequantize_row, GgmlType, GgufFile, TensorInfo};
 use rayon::prelude::*;
 
 use crate::exec::{EngineError, Executor, Out};
-use crate::nn::gelu_erf;
+use crate::nn::gelu;
 
 /// Drafted tokens one pass verifies at most.
 pub(crate) const MAX_DRAFTS: usize = 7;
@@ -297,16 +297,21 @@ impl DraftHeads {
     }
 
     fn read_safetensors(st: &crate::safetensors::Safetensors, c: &ZayaCfg) -> Result<Self, EngineError> {
-        let tensor = |name: &str| st.matrix(name).map_err(bad);
-        let (out, w1, w2) = (
-            tensor("diffusion_output_layer.weight")?,
-            tensor("diffusion_markov_head.w1")?,
-            tensor("diffusion_markov_head.w2")?,
-        );
-        let (nv, rank) = (c.n_vocab, w1.cols);
-        if out.cols != c.n_embd || w2.rows != rank || rank == 0 || [out.rows, w1.rows, w2.cols].iter().any(|&n| n < nv) {
+        let [projection, left, right] = [
+            "diffusion_output_layer.weight",
+            "diffusion_markov_head.w1",
+            "diffusion_markov_head.w2",
+        ];
+        let (out_rows, width) = st.shape(projection).map_err(bad)?;
+        let (left_rows, rank) = st.shape(left).map_err(bad)?;
+        let (right_rows, right_cols) = st.shape(right).map_err(bad)?;
+        let nv = c.n_vocab;
+        if width != c.n_embd || right_rows != rank || rank == 0 || rank > nv || out_rows.min(left_rows).min(right_cols) < nv {
             return Err(bad("the sizes do not fit the model"));
         }
+        let out = st.matrix_prefix(projection, nv, width).map_err(bad)?;
+        let w1 = st.matrix_prefix(left, nv, rank).map_err(bad)?;
+        let w2 = st.matrix_prefix(right, rank, nv).map_err(bad)?;
         let by_row = |t: &crate::safetensors::Matrix| {
             head_mat(nv, t.cols, |i, buf| {
                 buf.iter_mut().enumerate().for_each(|(j, v)| *v = t.at(i, j));
@@ -448,7 +453,7 @@ impl LayerVecs {
         *state = r;
         for fc in [&self.r_fc1, &self.r_fc2] {
             h = affine(fc, &h);
-            h.iter_mut().for_each(|v| *v = gelu_erf(*v));
+            gelu(&mut h, &[]);
         }
         let logits: Vec<f32> = self.r_out.chunks(h.len()).map(|w| dot(w, &h)).collect();
         let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);

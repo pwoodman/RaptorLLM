@@ -1,205 +1,268 @@
-//! `raptor shrink`: a smaller copy of a GGUF model, its large matrices re-quantized to Q3_K.
-
+//! Make a single-file Q3_K copy while preserving every unselected tensor verbatim.
 use crate::gguf::{raw_metadata, GgufError, GgufFile, TensorInfo};
 use crate::quant::{dequantize_row, quantize_q3_k, GgmlType, QK_K};
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Matrices worth shrinking: nearly all of a dense model. The key and value projections, embeddings, output head and
-/// everything else keep their type: small, and quality depends on them more.
-const SHRINK: [&str; 7] = [
-    "attn_q.weight",
-    "attn_gate.weight",
-    "attn_output.weight",
-    "attn_qkv.weight",
-    "ffn_gate.weight",
-    "ffn_up.weight",
-    "ffn_down.weight",
-];
-
-/// `general.file_type` of llama.cpp's "mostly Q3_K, small".
 const FTYPE_Q3_K_S: u32 = 11;
+const TYPE_KEY: &str = "general.file_type";
 
-/// Bytes of `t` as Q3_K, when it is one of the matrices to shrink and gets smaller.
-fn shrunk_bytes(t: &TensorInfo) -> Option<u64> {
-    let (_, rest) = t.name.strip_prefix("blk.")?.split_once('.')?;
-    let whole = t.n_cols().is_multiple_of(QK_K) && t.n_dims == 2;
-    if !SHRINK.contains(&rest) || !whole || !t.ty.dequant_supported() {
+#[cfg(feature = "blood")]
+mod policy {
+    use super::*;
+    use raptor_blood::checked;
+
+    unsafe extern "C" {
+        fn raptor_shrink_tensor(name: *const u8, len: usize, rank: u32, cols: u64, rows: u64, size: u64, readable: bool) -> u64;
+        fn raptor_shrink_estimate(total: u64, saved: u64) -> u64;
+        fn raptor_shrink_suffix(tag: *const u8, len: usize) -> bool;
+    }
+
+    pub fn target(t: &TensorInfo) -> u64 {
+        // Both strings stay borrowed for the duration of their read-only calls.
+        checked(unsafe {
+            raptor_shrink_tensor(
+                t.name.as_ptr(),
+                t.name.len(),
+                t.n_dims,
+                t.ne[0],
+                t.ne[1],
+                t.n_bytes,
+                t.ty.dequant_supported(),
+            )
+        })
+    }
+
+    pub fn estimate(total: u64, saved: u64) -> u64 {
+        checked(unsafe { raptor_shrink_estimate(total, saved) })
+    }
+
+    pub fn suffix(tag: &str) -> bool {
+        checked(unsafe { raptor_shrink_suffix(tag.as_ptr(), tag.len()) })
+    }
+}
+
+#[cfg(not(feature = "blood"))]
+mod policy {
+    use super::*;
+
+    pub fn target(t: &TensorInfo) -> u64 {
+        let mut parts = t.name.split('.');
+        let layer =
+            matches!(parts.next(), Some("blk")) && parts.next().is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        let projection = matches!(
+            parts.next(),
+            Some("attn_q" | "attn_gate" | "attn_output" | "attn_qkv" | "ffn_gate" | "ffn_up" | "ffn_down")
+        );
+        if !layer || !projection || parts.next() != Some("weight") || parts.next().is_some() || t.n_dims != 2 || !t.ty.dequant_supported() {
+            return 0;
+        }
+        let (values, bytes) = GgmlType::Q3K.block().unwrap();
+        let blocks = t.ne[0] / values as u64;
+        let size = blocks.saturating_mul(bytes as u64).saturating_mul(t.ne[1]);
+        if t.ne[0].is_multiple_of(values as u64) && size < t.n_bytes {
+            size
+        } else {
+            0
+        }
+    }
+
+    pub fn estimate(total: u64, saved: u64) -> u64 {
+        if saved > total / 20 {
+            total.saturating_sub(saved)
+        } else {
+            0
+        }
+    }
+
+    pub fn suffix(tag: &str) -> bool {
+        match tag.to_ascii_lowercase().as_bytes() {
+            b"f16" | b"bf16" | b"f32" | [b'i', b'q', b'0'..=b'9', ..] => true,
+            [b'q', b'0'..=b'9', rest @ ..] => rest.contains(&b'_'),
+            _ => false,
+        }
+    }
+}
+
+fn aligned(n: u64, alignment: u64) -> Result<u64, GgufError> {
+    n.checked_next_multiple_of(alignment)
+        .ok_or_else(|| GgufError::Bad("GGUF offset overflow".into()))
+}
+
+// Estimates and the writer share a single pass over the source descriptors.
+// Each offset is relative to the new, merged data section.
+fn layout(g: &GgufFile) -> Result<(Vec<TensorInfo>, u64), GgufError> {
+    let mut result = g.tensors.clone();
+    let mut saved = 0u64;
+    let mut position = 0u64;
+    for t in &mut result {
+        if t.ty.block().is_none() {
+            return Err(GgufError::Bad(format!("unknown type {} for {}", t.ty.name(), t.name)));
+        }
+        let target = policy::target(t);
+        if target != 0 {
+            saved = saved
+                .checked_add(t.n_bytes - target)
+                .ok_or_else(|| GgufError::Bad("GGUF savings overflow".into()))?;
+            t.ty = GgmlType::Q3K;
+            t.n_bytes = target;
+        }
+        t.offset = position;
+        position = position
+            .checked_add(aligned(t.n_bytes, g.alignment)?)
+            .ok_or_else(|| GgufError::Bad("GGUF size overflow".into()))?;
+    }
+    Ok((result, saved))
+}
+
+/// Header-only estimate for the fit advisor. Padding and metadata sizes are approximate.
+pub fn shrunk_header(g: &GgufFile) -> Option<GgufFile> {
+    let (tensors, saved) = layout(g).ok()?;
+    let length = policy::estimate(g.file_len(), saved);
+    if length == 0 {
         return None;
     }
-    let n = GgmlType::Q3K.row_bytes(t.n_cols())? as u64 * t.n_rows() as u64;
-    (n < t.n_bytes).then_some(n)
+    g.with_tensors(tensors, length).ok()
 }
 
-/// `g`'s header as `shrink` would leave it (types, sizes, file length; no data), for memory estimates. `None` when
-/// less than a twentieth would be saved.
-pub fn shrunk_header(g: &GgufFile) -> Option<GgufFile> {
-    let mut saved = 0;
-    let tensors = g
-        .tensors
-        .iter()
-        .map(|t| {
-            let mut t = t.clone();
-            if let Some(n) = shrunk_bytes(&t) {
-                saved += t.n_bytes - n;
-                t.n_bytes = n;
-                t.ty = GgmlType::Q3K;
-            }
-            t
-        })
-        .collect();
-    (saved > g.file_len() / 20).then(|| g.with_tensors(tensors, g.file_len().saturating_sub(saved)).ok())?
-}
-
-/// File name for the shrunk copy: the quantization at the end of the name replaced, else added.
 pub fn output_name(src: &Path) -> PathBuf {
-    let stem = match crate::split_name(src) {
-        Some((prefix, _, _)) => prefix,
-        None => src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-    };
-    let is_quant = |s: &str| {
-        let s = s.to_ascii_uppercase();
-        let digit = |p: &str| s.strip_prefix(p).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
-        digit("Q") && s.contains('_') || digit("IQ") || matches!(s.as_str(), "F16" | "BF16" | "F32")
-    };
-    let base = match stem.rfind(['-', '.']) {
-        Some(i) if i > 0 && is_quant(&stem[i + 1..]) => &stem[..i],
-        _ => stem.as_str(),
-    };
+    let stem = crate::split_name(src)
+        .map(|(name, _, _)| name)
+        .unwrap_or_else(|| src.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let base = stem
+        .rsplit_once(['.', '-'])
+        .filter(|(prefix, tag)| !prefix.is_empty() && policy::suffix(tag))
+        .map_or(&*stem, |(prefix, _)| prefix);
     src.with_file_name(format!("{base}-Q3_K_S.gguf"))
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
+fn put_str(out: &mut Vec<u8>, text: &str) {
+    out.extend((text.len() as u64).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
 }
 
-/// Re-quantizes one matrix, rows spread over the CPU's threads.
-fn convert(t: &TensorInfo, src: &[u8]) -> Result<Vec<u8>, GgufError> {
-    let (k, rows) = (t.n_cols(), t.n_rows());
-    let src_row = t.row_bytes();
-    let dst_row = GgmlType::Q3K.row_bytes(k).unwrap_or(0);
-    let mut dst = vec![0u8; dst_row * rows];
-    const ROWS: usize = 16;
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = std::sync::Mutex::new(dst.chunks_mut(dst_row * ROWS).zip(src.chunks(src_row * ROWS)));
-    let finite = AtomicBool::new(true);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                let mut row = vec![0f32; k];
-                loop {
-                    let Some((d, q)) = jobs.lock().unwrap().next() else { break };
-                    for (d, q) in d.chunks_exact_mut(dst_row).zip(q.chunks_exact(src_row)) {
-                        dequantize_row(t.ty, q, &mut row, k);
-                        if row.iter().any(|v| !v.is_finite()) {
-                            finite.store(false, Ordering::Relaxed);
-                        }
-                        quantize_q3_k(&row, d);
-                    }
-                }
-            });
-        }
-    });
-    if !finite.into_inner() {
-        return Err(GgufError::Bad(format!("tensor {} has values that are not numbers", t.name)));
+fn header(g: &GgufFile, tensors: &[TensorInfo]) -> Result<Vec<u8>, GgufError> {
+    let mut fields = raw_metadata(&g.path)?;
+    fields.retain(|(name, _)| name != TYPE_KEY && !name.starts_with("split."));
+    fields.push((TYPE_KEY.into(), [4u32.to_le_bytes(), FTYPE_Q3_K_S.to_le_bytes()].concat()));
+    let mut data = b"GGUF".to_vec();
+    data.extend(3u32.to_le_bytes());
+    data.extend((tensors.len() as u64).to_le_bytes());
+    data.extend((fields.len() as u64).to_le_bytes());
+    for (name, value) in fields {
+        put_str(&mut data, &name);
+        data.extend(value);
     }
-    Ok(dst)
+    for descriptor in tensors {
+        put_str(&mut data, &descriptor.name);
+        data.extend(descriptor.n_dims.to_le_bytes());
+        data.extend(descriptor.ne.iter().take(descriptor.n_dims as usize).flat_map(|n| n.to_le_bytes()));
+        data.extend(descriptor.ty.id().to_le_bytes());
+        data.extend(descriptor.offset.to_le_bytes());
+    }
+    Ok(data)
 }
 
-/// Writes the shrunk copy of the model at `src` to `dst` (via `dst` + `.partial`; an existing `dst` is an error).
-/// `progress` gets the bytes read so far and in total.
+// Every supported input block divides QK_K. Parallelize by disjoint runs of
+// output blocks, bounding scratch independently of the matrix dimensions.
+fn encode(out: &mut impl Write, t: &TensorInfo, src: &[u8]) -> Result<(), GgufError> {
+    const WINDOW: usize = 1 << 17;
+    let input = t.ty.row_bytes(QK_K).unwrap();
+    let stride = GgmlType::Q3K.row_bytes(QK_K).unwrap();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut buffer = vec![0; stride * (src.len() / input).min(WINDOW)];
+    for chunk in src.chunks(input * WINDOW) {
+        let count = chunk.len() / input;
+        let batch = count.div_ceil(workers).max(128);
+        let bytes = &mut buffer[..count * stride];
+        std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for (from, into) in chunk.chunks(batch * input).zip(bytes.chunks_mut(batch * stride)) {
+                threads.push(scope.spawn(move || {
+                    let mut values = [0.0; QK_K];
+                    for (block, dest) in from.chunks_exact(input).zip(into.chunks_exact_mut(stride)) {
+                        dequantize_row(t.ty, block, &mut values, QK_K);
+                        if !values.iter().all(|x| x.is_finite()) {
+                            return Err(GgufError::Bad(format!("non-finite values in {}", t.name)));
+                        }
+                        quantize_q3_k(&values, dest);
+                    }
+                    Ok(())
+                }));
+            }
+            for thread in threads {
+                thread.join().unwrap()?;
+            }
+            Ok::<_, GgufError>(())
+        })?;
+        out.write_all(bytes)?;
+    }
+    Ok(())
+}
+
+fn pad(out: &mut impl Write, size: u64, alignment: u64) -> Result<(), GgufError> {
+    use std::io::Read;
+    std::io::copy(&mut std::io::repeat(0).take(aligned(size, alignment)? - size), out)?;
+    Ok(())
+}
+
+fn write(file: File, g: &GgufFile, tensors: &[TensorInfo], progress: &mut dyn FnMut(u64, u64)) -> Result<(), GgufError> {
+    let total = g
+        .tensors
+        .iter()
+        .try_fold(0u64, |sum, t| sum.checked_add(t.n_bytes))
+        .ok_or_else(|| GgufError::Bad("GGUF input size overflow".into()))?;
+    let mut out = BufWriter::new(file);
+    let metadata = header(g, tensors)?;
+    out.write_all(&metadata)?;
+    pad(&mut out, metadata.len() as u64, g.alignment)?;
+    let mut done = 0;
+    for (original, target) in g.tensors.iter().zip(tensors) {
+        let data = g.tensor_data(original);
+        if original.ty == target.ty {
+            out.write_all(data)?;
+        } else {
+            encode(&mut out, original, data)?;
+        }
+        pad(&mut out, target.n_bytes, g.alignment)?;
+        done += original.n_bytes;
+        progress(done, total);
+    }
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    Ok(())
+}
+
+/// Validate the completed copy before publishing. Never truncate someone else's partial file.
 pub fn shrink(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), GgufError> {
-    if dst.exists() {
+    let model = GgufFile::open_as_stored(src)?;
+    let (tensors, saved) = layout(&model)?;
+    if saved == 0 {
+        return Err(GgufError::Bad("no matrix would get smaller as Q3_K".into()));
+    }
+    let partial = dst.with_added_extension("partial");
+    if dst.try_exists()? {
         return Err(GgufError::Bad(format!("{} exists already", dst.display())));
     }
-    let g = GgufFile::open_as_stored(src)?;
-    let mut partial = dst.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    let done = write(&g, &partial, progress).and_then(|()| {
-        // Reads back like any model before it gets its name.
+    let file = File::create_new(&partial)?;
+    let result = (|| {
+        write(file, &model, &tensors, progress)?;
         GgufFile::open_as_stored(&partial)?;
-        Ok(std::fs::rename(&partial, dst)?)
-    });
-    if done.is_err() {
-        let _ = std::fs::remove_file(&partial);
-    }
-    done
-}
-
-fn write(g: &GgufFile, path: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), GgufError> {
-    let align = g.alignment;
-    let pad = |n: u64| n.div_ceil(align) * align;
-    // Metadata is copied byte for byte, except what no longer holds.
-    let meta = raw_metadata(&g.path)?;
-    let keep: Vec<_> = meta
-        .iter()
-        .filter(|(k, _)| !k.starts_with("split.") && k != "general.file_type")
-        .collect();
-    let mut head = Vec::new();
-    head.extend_from_slice(b"GGUF");
-    head.extend_from_slice(&3u32.to_le_bytes());
-    head.extend_from_slice(&(g.tensors.len() as u64).to_le_bytes());
-    head.extend_from_slice(&(keep.len() as u64 + 1).to_le_bytes());
-    for (k, v) in keep {
-        put_str(&mut head, k);
-        head.extend_from_slice(v);
-    }
-    put_str(&mut head, "general.file_type");
-    head.extend_from_slice(&4u32.to_le_bytes());
-    head.extend_from_slice(&FTYPE_Q3_K_S.to_le_bytes());
-    let mut off = 0u64;
-    let mut changed = 0;
-    for t in &g.tensors {
-        if t.ty.block().is_none() {
-            return Err(GgufError::Bad(format!("tensor {} has the unknown type {}", t.name, t.ty.name())));
-        }
-        let (ty, n) = match shrunk_bytes(t) {
-            Some(n) => {
-                changed += 1;
-                (GgmlType::Q3K, n)
+        // A new link publishes the verified data without replacing a competing
+        // writer's destination. On volumes without hard links, reserve the name
+        // exclusively before moving the finished file into place.
+        if fs::hard_link(&partial, dst).is_err() {
+            File::create_new(dst)?;
+            if let Err(error) = fs::rename(&partial, dst) {
+                let _ = fs::remove_file(dst);
+                return Err(error.into());
             }
-            None => (t.ty, t.n_bytes),
-        };
-        put_str(&mut head, &t.name);
-        head.extend_from_slice(&t.n_dims.to_le_bytes());
-        for d in &t.ne[..t.n_dims as usize] {
-            head.extend_from_slice(&d.to_le_bytes());
         }
-        head.extend_from_slice(&ty.id().to_le_bytes());
-        head.extend_from_slice(&off.to_le_bytes());
-        off = pad(off + n);
-    }
-    if changed == 0 {
-        return Err(GgufError::Bad(
-            "nothing to shrink: its matrices are at 3 bits or less already".into(),
-        ));
-    }
-    head.resize(pad(head.len() as u64) as usize, 0);
-
-    let mut out = BufWriter::with_capacity(8 << 20, std::fs::File::create(path)?);
-    out.write_all(&head)?;
-    let total: u64 = g.tensors.iter().map(|t| t.n_bytes).sum();
-    let mut read = 0;
-    let zeros = vec![0u8; align as usize];
-    for t in &g.tensors {
-        let src = g.tensor_data(t);
-        let n = if shrunk_bytes(t).is_some() {
-            let d = convert(t, src)?;
-            out.write_all(&d)?;
-            d.len()
-        } else {
-            out.write_all(src)?;
-            src.len()
-        } as u64;
-        out.write_all(&zeros[..(pad(n) - n) as usize])?;
-        read += t.n_bytes;
-        progress(read, total);
-    }
-    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    Ok(())
+        Ok(())
+    })();
+    let _ = fs::remove_file(partial);
+    result
 }
 
 #[cfg(test)]
@@ -207,84 +270,141 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_names() {
-        for (a, b) in [
-            ("m/Qwen3.8-27B-Q4_K_M.gguf", "m/Qwen3.8-27B-Q3_K_S.gguf"),
-            ("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "Muse-Glimmer-1.5-30B-INT4-Q3_K_S.gguf"),
-            ("a.IQ4_XS.gguf", "a-Q3_K_S.gguf"),
-            ("a-BF16-00001-of-00003.gguf", "a-Q3_K_S.gguf"),
-            ("Qwen3.gguf", "Qwen3-Q3_K_S.gguf"),
-            ("some-model.gguf", "some-model-Q3_K_S.gguf"),
+    fn names_and_advisory_threshold() {
+        for (input, stem) in [
+            ("plain.gguf", "plain"),
+            ("a.b-Q4_K_M.gguf", "a.b"),
+            ("旅.iQ4_XS.gguf", "旅"),
+            ("model-BF16-00001-of-00003.gguf", "model"),
+            ("test-Qwen3.gguf", "test-Qwen3"),
+            ("test-Q4.gguf", "test-Q4"),
+            ("test-F16.gguf", "test"),
         ] {
-            assert_eq!(output_name(Path::new(a)), PathBuf::from(b));
+            assert_eq!(output_name(Path::new(input)), PathBuf::from(format!("{stem}-Q3_K_S.gguf")));
         }
+        assert_eq!(policy::estimate(200, 10), 0);
+        assert_eq!(policy::estimate(200, 11), 189);
+        assert_eq!(policy::estimate(200, u64::MAX), 0);
     }
 
-    /// A tiny model: a matrix to shrink, one that stays (attn_k), one with rows too short for Q3_K.
     #[test]
-    fn shrinks_the_large_matrices_only() {
-        let dir = std::env::temp_dir().join(format!("raptor-shrink-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (src, dst) = (dir.join("t-F32.gguf"), dir.join("t-Q3_K_S.gguf"));
-        let mut b = Vec::new();
-        b.extend_from_slice(b"GGUF");
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&3u64.to_le_bytes());
-        b.extend_from_slice(&3u64.to_le_bytes());
-        put_str(&mut b, "general.architecture");
-        b.extend_from_slice(&8u32.to_le_bytes());
-        put_str(&mut b, "llama");
-        put_str(&mut b, "general.file_type");
-        b.extend_from_slice(&4u32.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());
-        // An array of i16, which `Value` would not keep as such.
-        put_str(&mut b, "x.shorts");
-        b.extend_from_slice(&9u32.to_le_bytes());
-        b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&2u64.to_le_bytes());
-        b.extend_from_slice(&[1, 0, 255, 255]);
-        let shapes = [
-            ("blk.0.ffn_up.weight", 512u64, 40u64),
-            ("blk.0.attn_k.weight", 256, 2),
-            ("blk.1.ffn_up.weight", 96, 3),
-        ];
-        let mut off = 0u64;
-        for (name, k, m) in shapes {
-            put_str(&mut b, name);
-            b.extend_from_slice(&2u32.to_le_bytes());
-            b.extend_from_slice(&k.to_le_bytes());
-            b.extend_from_slice(&m.to_le_bytes());
-            b.extend_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&off.to_le_bytes());
-            off += k * m * 4;
+    fn only_complete_dense_projections_shrink() {
+        let mut t = TensorInfo {
+            name: String::new(),
+            ne: [512, 3, 1, 1],
+            n_dims: 2,
+            ty: GgmlType::F32,
+            offset: 0,
+            n_bytes: 6144,
+        };
+        for projection in ["attn_q", "attn_gate", "attn_output", "attn_qkv", "ffn_gate", "ffn_up", "ffn_down"] {
+            t.name = format!("blk.5.{projection}.weight");
+            assert_eq!(policy::target(&t), 660);
         }
-        b.resize(b.len().div_ceil(32) * 32, 0);
-        let val = |i: u64| ((i * 2654435761) % 1000) as f32 / 500.0 - 1.0;
-        for i in 0..off / 4 {
-            b.extend_from_slice(&val(i).to_le_bytes());
+        for invalid in [
+            "blk.0.attn_v.weight",
+            "blk.x.ffn_up.weight",
+            "blk..ffn_up.weight",
+            "output.weight",
+            "blk.0.ffn_up.weight.bias",
+        ] {
+            t.name = invalid.into();
+            assert_eq!(policy::target(&t), 0);
         }
-        std::fs::write(&src, &b).unwrap();
-        let mut last = (0, 1);
-        shrink(&src, &dst, &mut |a, b| last = (a, b)).unwrap();
-        assert_eq!(last.0, last.1);
-        let (a, z) = (GgufFile::open(&src).unwrap(), GgufFile::open(&dst).unwrap());
-        assert_eq!(z.get_u64("general.file_type"), Some(FTYPE_Q3_K_S as u64));
-        assert_eq!(z.ints("x.shorts"), Some(&vec![1, -1]));
-        let types: Vec<_> = z.tensors.iter().map(|t| t.ty).collect();
-        assert_eq!(types, [GgmlType::Q3K, GgmlType::F32, GgmlType::F32]);
-        for i in 1..3 {
-            assert_eq!(a.tensor_data(&a.tensors[i]), z.tensor_data(&z.tensors[i]));
+        t.name = "blk.2.ffn_up.weight".into();
+        t.n_dims = 3;
+        assert_eq!(policy::target(&t), 0);
+        t.n_dims = 2;
+        t.ne[1] = u64::MAX;
+        assert_eq!(policy::target(&t), 0);
+        t.ne[1] = 3;
+        t.ty = GgmlType::I32;
+        assert_eq!(policy::target(&t), 0);
+    }
+
+    // Three dense f32 matrices with an opaque signed array in the metadata.
+    fn fixture() -> Vec<u8> {
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        data.extend(3u64.to_le_bytes());
+        data.extend(2u64.to_le_bytes());
+        put_str(&mut data, TYPE_KEY);
+        data.extend(4u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        put_str(&mut data, "x.shorts");
+        data.extend(9u32.to_le_bytes());
+        data.extend(3u32.to_le_bytes());
+        data.extend(2u64.to_le_bytes());
+        data.extend([1, 0, 255, 255]);
+        let mut offset = 0u64;
+        for (name, width) in [("ffn_up", 512u64), ("attn_k", 256), ("ffn_down", 96)] {
+            put_str(&mut data, &format!("blk.1.{name}.weight"));
+            data.extend(2u32.to_le_bytes());
+            data.extend(width.to_le_bytes());
+            data.extend(7u64.to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.extend(offset.to_le_bytes());
+            offset += 7 * width * 4;
         }
-        let (x, y) = (a.tensor_to_f32(&a.tensors[0]), z.tensor_to_f32(&z.tensors[0]));
-        let err: f32 = x.iter().zip(&y).map(|(a, b)| (a - b) * (a - b)).sum();
-        let sig: f32 = x.iter().map(|a| a * a).sum();
-        assert!(err < sig * 0.05, "{}", err / sig);
-        let est = shrunk_header(&a).unwrap();
-        assert_eq!(est.tensors[0].n_bytes, z.tensors[0].n_bytes);
-        assert!(shrunk_header(&z).is_none());
-        assert!(shrink(&dst, &dir.join("again.gguf"), &mut |_, _| {}).is_err());
-        assert!(!dir.join("again.gguf.partial").exists());
-        assert!(shrink(&src, &dst, &mut |_, _| {}).is_err(), "must not overwrite");
-        std::fs::remove_dir_all(&dir).unwrap();
+        data.resize(data.len().next_multiple_of(32), 0);
+        data.extend((0..offset / 4).flat_map(|i| ((i as f32 * 0.125).sin()).to_le_bytes()));
+        data
+    }
+
+    #[test]
+    fn validate_copy_preservation_progress_and_failure_cleanup() {
+        let dir = std::env::temp_dir().join(format!("raptor-q3-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("source.gguf");
+        let dst = dir.join("result.gguf");
+        let partial = dst.with_added_extension("partial");
+        fs::write(&src, fixture()).unwrap();
+        fs::write(&partial, b"in use").unwrap();
+        assert!(shrink(&src, &dst, &mut |_, _| {}).is_err());
+        assert_eq!(fs::read(&partial).unwrap(), b"in use");
+        fs::remove_file(&partial).unwrap();
+        assert!(shrink(&src, &dst, &mut |n, total| {
+            if n == total {
+                fs::write(&dst, b"competing writer").unwrap();
+            }
+        })
+        .is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"competing writer");
+        fs::remove_file(&dst).unwrap();
+        let mut progress = Vec::new();
+        shrink(&src, &dst, &mut |n, total| progress.push((n, total))).unwrap();
+        assert_eq!(progress, [(14336, 24192), (21504, 24192), (24192, 24192)]);
+        assert!(!partial.exists());
+        let original = GgufFile::open(&src).unwrap();
+        let copy = GgufFile::open(&dst).unwrap();
+        assert_eq!(copy.get_u64(TYPE_KEY), Some(11));
+        assert_eq!(copy.ints("x.shorts"), Some(&vec![1, -1]));
+        let preview = shrunk_header(&original).unwrap();
+        for (a, b) in preview.tensors.iter().zip(&copy.tensors) {
+            assert_eq!((a.ty, a.n_bytes, a.offset), (b.ty, b.n_bytes, b.offset));
+        }
+        assert_eq!(copy.tensors[0].ty, GgmlType::Q3K);
+        let values = original.tensor_to_f32(&original.tensors[0]);
+        let mut expected = vec![0; 14 * 110];
+        quantize_q3_k(&values, &mut expected);
+        assert_eq!(copy.tensor_data(&copy.tensors[0]), expected);
+        let decoded = copy.tensor_to_f32(&copy.tensors[0]);
+        let error: f32 = values.iter().zip(decoded).map(|(a, b)| (a - b).powi(2)).sum();
+        assert!(error < values.iter().map(|x| x * x).sum::<f32>() * 0.05);
+        for i in [1, 2] {
+            assert_eq!(original.tensor_data(&original.tensors[i]), copy.tensor_data(&copy.tensors[i]));
+        }
+        assert!(shrunk_header(&copy).is_none());
+        assert!(shrink(&dst, &dir.join("repeat.gguf"), &mut |_, _| {}).is_err());
+        assert!(shrink(&src, &dst, &mut |_, _| {}).is_err());
+        let mut broken = fixture();
+        let at = original.data_offset as usize;
+        broken[at..at + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        drop((original, copy));
+        fs::write(&src, broken).unwrap();
+        fs::remove_file(&dst).unwrap();
+        assert!(shrink(&src, &dst, &mut |_, _| {}).is_err());
+        assert!(!partial.exists() && !dst.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

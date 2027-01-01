@@ -3,6 +3,7 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
+mod graph;
 mod snapshot;
 
 use crate::exec::{EngineError, Executor, Out, SlotStep};
@@ -24,9 +25,53 @@ fn fill_overlap_enabled() -> bool {
     *V.get_or_init(|| defer_barriers() && std::env::var("RAPTOR_QWEN4_FILL_OVERLAP").is_ok_and(|v| v == "1"))
 }
 
+fn down_batch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RAPTOR_QWEN4_DOWN_BATCH").is_ok_and(|v| v == "1"))
+}
+
+/// Return the number of dispatches and slots per dispatch. The down projection
+/// has one contiguous activation row per routed ID, unlike gate/up which share
+/// an activation across the experts of each token.
+fn down_dispatches(enabled: bool, rows: u32, used: u32, strides: (u32, u32), matrix: (u32, u32)) -> (u32, u32) {
+    let per_token = (rows, used);
+    if !enabled || !(2..=4).contains(&rows) || used == 0 || strides != matrix || matrix.0 == 0 || matrix.1 == 0 {
+        return per_token;
+    }
+    let Some(slots) = rows.checked_mul(used) else {
+        return per_token;
+    };
+    // Keep qmv_id_batch on the same arithmetic path. Its integer-dot variant
+    // accepts up to 32 slots and the recorder has 64 MiB of Q8 scratch.
+    if slots > 32 || slots.checked_mul(matrix.1).is_none() || u64::from(slots) * u64::from(matrix.0) * 3 > 2 * 64 * 1024 * 1024 {
+        return per_token;
+    }
+    (1, slots)
+}
+
+#[test]
+fn routed_down_batch_requires_contiguous_short_rows() {
+    let shape = (512, 2048);
+    for rows in 2..=4 {
+        assert_eq!(down_dispatches(false, rows, 8, shape, shape), (rows, 8));
+        assert_eq!(down_dispatches(true, rows, 8, shape, shape), (1, rows * 8));
+    }
+    assert_eq!(down_dispatches(true, 2, 16, shape, shape), (1, 32));
+    for (rows, used) in [(0, 8), (1, 8), (5, 4), (3, 11), (4, 0), (4, u32::MAX)] {
+        assert_eq!(down_dispatches(true, rows, used, shape, shape), (rows, used));
+    }
+    for strides in [(511, 2048), (512, 2047)] {
+        assert_eq!(down_dispatches(true, 2, 8, strides, shape), (2, 8));
+    }
+    for invalid in [(0, 2048), (512, 0), (1 << 22, 2048), (512, u32::MAX)] {
+        assert_eq!(down_dispatches(true, 2, 8, invalid, invalid), (2, 8));
+    }
+}
+
 /// Single-row GPU layers already interleave the shared expert and router. Extend this to
 /// short batches only when every routed ID fits in one cache lookup. The recorder retains
 /// at most four independently quantized input rows across the two cache fills.
+#[cfg(any(not(feature = "blood"), test))]
 fn fuse_shared(bt: u32, used: usize, slots: u32, overlap: bool) -> bool {
     bt == 1 || (overlap && used > 0 && (2..=4).contains(&bt) && used <= crate::expert_cache::MAX_IDS.min(slots as usize) / bt as usize)
 }
@@ -493,6 +538,7 @@ struct RowScratch {
 }
 
 pub struct Qwen4VkExec {
+    graph: graph::Graph,
     layer_loads: Vec<crate::engine::profile::LayerLoad>,
     request_control: Option<crate::engine::RequestControl>,
     fixed_weights: u64,
@@ -507,6 +553,9 @@ pub struct Qwen4VkExec {
     /// Second staging set (`stage_overlap`): prefill copies the next host layer's experts into one set while the
     /// current layer's matmuls read the other.
     stage2: Option<[Buffer; 3]>,
+    /// Only completed asynchronous copies can supply subsequent short steps.
+    keep_staged: bool,
+    staged_layers: [Option<usize>; 2],
     /// Host-resident experts are read in place by the prefill matmuls, with no staging copy (`direct_host_experts`).
     direct_host: bool,
     /// Plain single-token decode on discrete RDNA 4 with automatic placement.
@@ -856,11 +905,18 @@ struct PlanInputs {
 
 // Size the one-row head cache in routing groups. A requested zero disables it.
 fn head_cache_slots(total: usize, used: usize, requested: Option<usize>) -> usize {
-    let slots = requested.unwrap_or_else(|| used.saturating_mul(6).min(128)).min(total);
-    if slots < used {
-        0
-    } else {
-        slots
+    #[cfg(feature = "blood")]
+    {
+        crate::blood::checked(unsafe { raptor_head_slots(total, used, requested.unwrap_or(0), requested.is_some()) })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let slots = requested.unwrap_or_else(|| used.saturating_mul(6).min(128)).min(total);
+        if slots < used {
+            0
+        } else {
+            slots
+        }
     }
 }
 
@@ -925,8 +981,15 @@ fn weighted_cache_respects_group_bytes_ceiling_and_verify_rows() {
 }
 
 fn affordable_slots(planned: usize, free: u64, per_slot: u64) -> usize {
-    let usable = free.saturating_sub(256 << 20);
-    (planned as u64).min(usable / per_slot.max(1)) as usize
+    #[cfg(feature = "blood")]
+    {
+        crate::blood::checked(unsafe { raptor_affordable(planned, free, per_slot) })
+    }
+    #[cfg(not(feature = "blood"))]
+    {
+        let usable = free.saturating_sub(256 << 20);
+        (planned as u64).min(usable / per_slot.max(1)) as usize
+    }
 }
 
 #[test]
@@ -998,24 +1061,101 @@ fn rdna4_placement_keeps_cpu_as_last_resort() {
     assert_eq!(pi.plan(512).0, vec![Place::Resident, Place::Resident, Place::Host(0), Place::Cpu]);
 }
 
+#[cfg(feature = "blood")]
+#[repr(C)]
+struct Budget {
+    device: u64,
+    host: u64,
+    slice_bytes: u64,
+    floor: usize,
+    minimum: usize,
+    maximum: usize,
+    verify: usize,
+    disabled: u64,
+}
+
+#[cfg(feature = "blood")]
+unsafe extern "C" {
+    fn raptor_head_slots(total: usize, used: usize, requested: usize, explicit: bool) -> usize;
+    fn raptor_affordable(planned: usize, free: u64, per_slot: u64) -> usize;
+    fn raptor_host_layers(
+        sizes: *const u64,
+        n: usize,
+        budget: u64,
+        experts: usize,
+        host: *mut u8,
+        len: usize,
+        order: *mut usize,
+        count: usize,
+    ) -> u64;
+    fn raptor_promotions(
+        sizes: *const u64,
+        n: usize,
+        host: *const u8,
+        len: usize,
+        order: *mut usize,
+        count: usize,
+        used: usize,
+        plain: bool,
+        minimum: usize,
+        maximum: usize,
+        floor: &mut usize,
+    ) -> usize;
+    fn raptor_route_layers(
+        budget: &Budget,
+        sizes: *const u64,
+        n: usize,
+        host: *const u8,
+        len: usize,
+        promote: *const usize,
+        count: usize,
+        weights: *const usize,
+        n_weights: usize,
+        places: *mut usize,
+        n_places: usize,
+    ) -> usize;
+}
+
 impl PlanInputs {
     fn new(lbytes: Vec<u64>, n_exp_total: usize, gtt_budget: u64) -> Self {
         let n_l = lbytes.len();
-        // Host-resident layers: the largest ones that fit the host-visible budget (the smaller rest stays in VRAM).
-        let mut by_size: Vec<usize> = (0..n_l).collect();
-        by_size.sort_by_key(|&i| std::cmp::Reverse(lbytes[i]));
-        let (mut host_set, mut h) = (vec![false; n_l], 0u64);
-        for &i in &by_size {
-            if h + lbytes[i] <= gtt_budget {
-                h += lbytes[i];
-                host_set[i] = true;
+        #[cfg(feature = "blood")]
+        let (host_set, max_expert_bytes) = {
+            let mut flags = vec![0u8; n_l];
+            let mut order = vec![0usize; n_l];
+            let largest = crate::blood::checked(unsafe {
+                raptor_host_layers(
+                    lbytes.as_ptr(),
+                    n_l,
+                    gtt_budget,
+                    n_exp_total,
+                    flags.as_mut_ptr(),
+                    n_l,
+                    order.as_mut_ptr(),
+                    n_l,
+                )
+            });
+            (flags.into_iter().map(|flag| flag != 0).collect(), largest)
+        };
+        #[cfg(not(feature = "blood"))]
+        let (host_set, max_expert_bytes) = {
+            // Host-resident layers: the largest ones that fit the host-visible budget (the smaller rest stays in VRAM).
+            let mut by_size: Vec<usize> = (0..n_l).collect();
+            by_size.sort_by_key(|&i| std::cmp::Reverse(lbytes[i]));
+            let (mut host_set, mut h) = (vec![false; n_l], 0u64);
+            for &i in &by_size {
+                if h + lbytes[i] <= gtt_budget {
+                    h += lbytes[i];
+                    host_set[i] = true;
+                }
             }
-        }
-        let max_expert_bytes = (0..n_l)
-            .filter(|&i| host_set[i])
-            .map(|i| lbytes[i] / n_exp_total.max(1) as u64)
-            .max()
-            .unwrap_or(1);
+            let max_expert_bytes = (0..n_l)
+                .filter(|&i| host_set[i])
+                .map(|i| lbytes[i] / n_exp_total.max(1) as u64)
+                .max()
+                .unwrap_or(1);
+            (host_set, max_expert_bytes)
+        };
         // Smallest per-layer cache worth having. Decode with the VRAM budget set just above each size (9 layers resident,
         // 31 cached, 12 GB RX 6700 XT, greedy, 120 tokens): no cache 34.5 tok/s, 8 slots 36.2, 13 slots 46.9, 18 slots
         // 49.2, 25 slots 46.9-53.9 (31 slots 53.9). The knee is near 12; it used to be 24, which dropped the cache entirely
@@ -1044,13 +1184,38 @@ impl PlanInputs {
     fn prefer_resident(&mut self, used: usize, plain: bool) {
         // This is a planning preference. Keep the lower usable minimum if
         // the live driver budget later trims the allocation.
-        let steps = if plain { 9 } else { 6 };
-        self.cache_floor = used.saturating_mul(steps).max(self.min_slots).min(self.max_slots);
-        self.promote = (0..self.lbytes.len()).filter(|&i| self.host_set[i]).collect();
-        // At equal cost, keep the final layers resident. Their less
-        // concentrated routing caused more fills on both profiled workloads.
-        // Ties cannot change the number of layers, slot budget or spill tier.
-        self.promote.sort_by_key(|&i| (self.lbytes[i], std::cmp::Reverse(i)));
+        #[cfg(feature = "blood")]
+        {
+            let n = self.lbytes.len();
+            self.promote.resize(n, 0);
+            // Only the byte representation of the immutable bool slice is read.
+            let len = crate::blood::checked(unsafe {
+                raptor_promotions(
+                    self.lbytes.as_ptr(),
+                    n,
+                    self.host_set.as_ptr().cast(),
+                    self.host_set.len(),
+                    self.promote.as_mut_ptr(),
+                    n,
+                    used,
+                    plain,
+                    self.min_slots,
+                    self.max_slots,
+                    &mut self.cache_floor,
+                )
+            });
+            self.promote.truncate(len);
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            let steps = if plain { 9 } else { 6 };
+            self.cache_floor = used.saturating_mul(steps).max(self.min_slots).min(self.max_slots);
+            self.promote = (0..self.lbytes.len()).filter(|&i| self.host_set[i]).collect();
+            // At equal cost, keep the final layers resident. Their less
+            // concentrated routing caused more fills on both profiled workloads.
+            // Ties cannot change the number of layers, slot budget or spill tier.
+            self.promote.sort_by_key(|&i| (self.lbytes[i], std::cmp::Reverse(i)));
+        }
     }
 
     // Decide before allocating the host buffers. Keep this decision stable when
@@ -1076,6 +1241,7 @@ impl PlanInputs {
     // Pool slots only among layers with the same expert byte cost. Never
     // reduce the number of full decode/verification rows that fit (up to
     // MAX_IDS). Each additional slot goes to the largest weight / next grant.
+    #[cfg(not(feature = "blood"))]
     fn distribute(&self, place: &mut [Place], slots: usize) {
         let floor = self.min_slots.max(crate::expert_cache::MAX_IDS);
         if self.priorities.is_empty() || slots <= floor || slots >= self.max_slots {
@@ -1108,66 +1274,107 @@ impl PlanInputs {
     /// rest stay fully resident; the VRAM budget is split between the two. RAPTOR_EXPERT_CACHE=0 (or too little VRAM for
     /// a useful cache) gives the older plan: resident layers first, then uncached host layers, then CPU.
     fn plan(&self, vram_budget: u64) -> (Vec<Place>, Option<usize>) {
-        let n_l = self.lbytes.len();
-        let total = self.lbytes.iter().sum::<u64>();
-        if total <= vram_budget {
-            return (vec![Place::Resident; n_l], None);
-        }
-        let mut host_set = self.host_set.clone();
-        let mut n_host = host_set.iter().filter(|&&x| x).count();
-        let mut resident_bytes: u64 = (0..n_l).filter(|&i| !host_set[i]).map(|i| self.lbytes[i]).sum();
-        if !self.cache_off {
-            for &i in &self.promote {
-                let next = resident_bytes + self.lbytes[i];
-                let cache = (n_host - 1) as u64 * self.max_expert_bytes * self.cache_floor as u64;
-                if next > vram_budget || cache > vram_budget - next {
-                    break;
-                }
-                host_set[i] = false;
-                n_host -= 1;
-                resident_bytes = next;
-            }
-        }
-        let cached_plan = {
-            let left = vram_budget.saturating_sub(resident_bytes);
-            let slots = if n_host > 0 {
-                (left / (n_host as u64 * self.max_expert_bytes.max(1))) as usize
-            } else {
-                0
+        #[cfg(feature = "blood")]
+        {
+            let budget = Budget {
+                device: vram_budget,
+                host: self.gtt_budget,
+                slice_bytes: self.max_expert_bytes,
+                floor: self.cache_floor,
+                minimum: self.min_slots,
+                maximum: self.max_slots,
+                verify: crate::expert_cache::MAX_IDS,
+                disabled: u64::from(self.cache_off),
             };
-            (!self.cache_off && resident_bytes <= vram_budget && slots >= self.min_slots).then(|| {
-                let fitted = slots.min(self.max_slots);
-                if fitted >= self.min_slots {
-                    fitted
+            let mut codes = vec![0usize; self.lbytes.len()];
+            let slots = crate::blood::checked(unsafe {
+                raptor_route_layers(
+                    &budget,
+                    self.lbytes.as_ptr(),
+                    self.lbytes.len(),
+                    self.host_set.as_ptr().cast(),
+                    self.host_set.len(),
+                    self.promote.as_ptr(),
+                    self.promote.len(),
+                    self.priorities.as_ptr(),
+                    self.priorities.len(),
+                    codes.as_mut_ptr(),
+                    codes.len(),
+                )
+            });
+            let place = codes
+                .into_iter()
+                .map(|code| match code {
+                    usize::MAX => Place::Resident,
+                    x if x == usize::MAX - 1 => Place::Cpu,
+                    n => Place::Host(n),
+                })
+                .collect();
+            (place, (slots != usize::MAX).then_some(slots))
+        }
+        #[cfg(not(feature = "blood"))]
+        {
+            let n_l = self.lbytes.len();
+            let total = self.lbytes.iter().sum::<u64>();
+            if total <= vram_budget {
+                return (vec![Place::Resident; n_l], None);
+            }
+            let mut host_set = self.host_set.clone();
+            let mut n_host = host_set.iter().filter(|&&x| x).count();
+            let mut resident_bytes: u64 = (0..n_l).filter(|&i| !host_set[i]).map(|i| self.lbytes[i]).sum();
+            if !self.cache_off {
+                for &i in &self.promote {
+                    let next = resident_bytes + self.lbytes[i];
+                    let cache = (n_host - 1) as u64 * self.max_expert_bytes * self.cache_floor as u64;
+                    if next > vram_budget || cache > vram_budget - next {
+                        break;
+                    }
+                    host_set[i] = false;
+                    n_host -= 1;
+                    resident_bytes = next;
+                }
+            }
+            let cached_plan = {
+                let left = vram_budget.saturating_sub(resident_bytes);
+                let slots = if n_host > 0 {
+                    (left / (n_host as u64 * self.max_expert_bytes.max(1))) as usize
                 } else {
                     0
-                }
-            })
-        };
-        let mut place = vec![Place::Cpu; n_l];
-        match cached_plan {
-            Some(slots) => {
-                for il in 0..n_l {
-                    place[il] = if host_set[il] { Place::Host(slots) } else { Place::Resident };
-                }
-                self.distribute(&mut place, slots);
-            }
-            None => {
-                let (mut v, mut h) = (0u64, 0u64);
-                for il in 0..n_l {
-                    place[il] = if v + self.lbytes[il] <= vram_budget {
-                        v += self.lbytes[il];
-                        Place::Resident
-                    } else if h + self.lbytes[il] <= self.gtt_budget {
-                        h += self.lbytes[il];
-                        Place::Host(0)
+                };
+                (!self.cache_off && resident_bytes <= vram_budget && slots >= self.min_slots).then(|| {
+                    let fitted = slots.min(self.max_slots);
+                    if fitted >= self.min_slots {
+                        fitted
                     } else {
-                        Place::Cpu
-                    };
+                        0
+                    }
+                })
+            };
+            let mut place = vec![Place::Cpu; n_l];
+            match cached_plan {
+                Some(slots) => {
+                    for il in 0..n_l {
+                        place[il] = if host_set[il] { Place::Host(slots) } else { Place::Resident };
+                    }
+                    self.distribute(&mut place, slots);
+                }
+                None => {
+                    let (mut v, mut h) = (0u64, 0u64);
+                    for il in 0..n_l {
+                        place[il] = if v + self.lbytes[il] <= vram_budget {
+                            v += self.lbytes[il];
+                            Place::Resident
+                        } else if h + self.lbytes[il] <= self.gtt_budget {
+                            h += self.lbytes[il];
+                            Place::Host(0)
+                        } else {
+                            Place::Cpu
+                        };
+                    }
                 }
             }
+            (place, cached_plan)
         }
-        (place, cached_plan)
     }
 }
 
@@ -1616,6 +1823,7 @@ impl Qwen4VkExec {
             Err(_) => None,
         };
         let mut ex = Self {
+            graph: graph::Graph::default(),
             fixed_weights: 0,
             request_control: None,
             cpu,
@@ -1627,6 +1835,8 @@ impl Qwen4VkExec {
             b,
             stage,
             stage2,
+            keep_staged: std::env::var("RAPTOR_QWEN4_KEEP_STAGED").is_ok_and(|v| v == "1"),
+            staged_layers: [None; 2],
             direct_host,
             plain_rdna4,
             max_ctx,
@@ -2415,6 +2625,7 @@ impl Qwen4VkExec {
     /// would choose. Experts are not state (their weights are the mmap'd GGUF), so layers may move in either direction;
     /// everything that changes is released before anything is allocated.
     fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        self.staged_layers = [None; 2];
         let (target, _) = self.gs.pi.plan(budget);
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);
@@ -2633,12 +2844,13 @@ impl Qwen4VkExec {
         rec.barrier();
         let rope0 = (pos as i64 + self.delta) as u32;
         self.rec_hc_mix(rec, &l.hc_attn, &b.inj_a, 1);
-        self.rec_full(rec, l, pos, 1, rope0, false);
+        self.rec_full(rec, l, pos, 1, rope0, false, &self.attention_plan(pos, 1));
         rec.hc_combine_batch(&b.res, &b.block, &b.inj_a, nn, st, 1);
         rec.barrier();
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
         self.rec_ffn_in(rec, l, 1);
-        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None, false);
+        let e = l.exp.as_ref().unwrap();
+        self.rec_routed(rec, e, 1, 40, Some(l), None, graph::draft_pass(e, self.cpu.n_expert_used().1));
         rec.hc_combine_add_batch(&b.res, &b.sh_out, &b.moe_up, &b.inj_f, nn, st, 1);
         rec.barrier();
     }
@@ -2886,11 +3098,11 @@ impl Qwen4VkExec {
     /// Normal MTP uses per-row snapshots. Wider greedy blocks use one pre-block checkpoint.
     fn verify(&mut self, tokens: &[u32], pos0: usize, logits: bool) -> Result<bool, EngineError> {
         check_request_control(self.request_control.as_ref(), false)?;
-        let wide = !logits && (self.ver_cap + 2..=self.block_rows).contains(&tokens.len());
-        if self.ver_cap == 0 || (!wide && !(2..=self.ver_cap + 1).contains(&tokens.len())) || self.ensure_ver(self.ver_cap).is_err() {
+        let mode = graph::verify(tokens.len(), self.ver_cap, self.block_rows, logits);
+        if mode == 0 || self.ensure_ver(self.ver_cap).is_err() {
             return Ok(false);
         }
-        self.replay_block = wide.then(|| (pos0, tokens.to_vec()));
+        self.replay_block = (mode == 2).then(|| (pos0, tokens.to_vec()));
         let inputs: Vec<Inp> = tokens
             .iter()
             .enumerate()
@@ -3102,8 +3314,22 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    fn attention_plan(&self, pos: usize, rows: usize) -> graph::Attention {
+        let (_, _, top, pool) = self.cpu.idx_params();
+        graph::attention(pos, rows, self.cap, pool, top, std::env::var("RAPTOR_QWEN4_DENSE").is_ok())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn rec_full(&self, rec: &mut raptor_vk::Recorder<'_>, l: &GLayer, pos0: usize, bt: u32, rope0: u32, mrope: bool) {
+    fn rec_full(
+        &self,
+        rec: &mut raptor_vk::Recorder<'_>,
+        l: &GLayer,
+        pos0: usize,
+        bt: u32,
+        rope0: u32,
+        mrope: bool,
+        plan: &graph::Attention,
+    ) {
         let GMixer::Full {
             q,
             k,
@@ -3146,10 +3372,9 @@ impl Qwen4VkExec {
         }
         rec.barrier();
         // Indexer: keep the raw/pooled key caches current; past ~2050 tokens also pick the blocks to attend.
-        let (ih, idim, itop, kpool) = self.cpu.idx_params();
-        let top_pool = (itop / kpool.max(1)) as u32;
-        let sparse =
-            idx.is_some() && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1 && std::env::var("RAPTOR_QWEN4_DENSE").is_err();
+        let (ih, idim, _, kpool) = self.cpu.idx_params();
+        let top_pool = plan.top_pool as u32;
+        let sparse = idx.is_some() && plan.sparse;
         if let Some(ix) = idx {
             let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
             Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
@@ -3187,15 +3412,14 @@ impl Qwen4VkExec {
                     );
                 }
             }
-            let (b_lo, b_hi) = (pos0 / kpool, (pos0 + bt as usize) / kpool);
-            if b_hi > b_lo {
+            if plan.pool_count > 0 {
                 rec.idx_pool(
                     &ix.raw,
                     &ix.k_norm,
                     &ix.pooled,
                     &b.pos3_all,
-                    b_lo as u32,
-                    (b_hi - b_lo) as u32,
+                    plan.pool_first as u32,
+                    plan.pool_count as u32,
                     kp,
                     idu,
                     n_rot as u32,
@@ -3206,7 +3430,7 @@ impl Qwen4VkExec {
             }
             rec.barrier();
             if sparse {
-                let stride = (self.cap / kpool + 8) as u32;
+                let stride = plan.stride as u32;
                 let wscale = 1.0 / (idim as f32).sqrt();
                 rec.idx_topk(
                     &b.idx_q,
@@ -3245,7 +3469,7 @@ impl Qwen4VkExec {
                 scale,
                 bt,
             );
-        } else if bt >= 16 {
+        } else if plan.prefill {
             rec.attention_prefill(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
         } else {
             // Small batches (MTP speculative verify): per-token decode attention keeps
@@ -3619,23 +3843,6 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
-    /// Whether a prompt chunk of `bt` tokens copies this layer's experts to VRAM before its matmuls.
-    fn copies_experts(&self, e: &GExp, bt: u32) -> bool {
-        let types = [e.gate.ty, e.up.ty, e.down.ty];
-        e.in_gtt && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
-    }
-
-    /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
-    /// VRAM staging copy of all their experts).
-    fn grouped_for(e: &GExp, bt: u32) -> bool {
-        bt >= if e.in_gtt { 32 } else { 8 }
-            && raptor_vk::has_tiled_qmm(e.gate.ty)
-            && raptor_vk::has_tiled_qmm(e.up.ty)
-            && raptor_vk::has_tiled_qmm(e.down.ty)
-            && e.gate.k.is_multiple_of(32)
-            && e.down.k.is_multiple_of(32)
-    }
-
     /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
     /// the expert-grouped matmuls (host-resident layers are first copied wholesale into the VRAM staging buffers).
     /// With `sh` (decode-sized, after `rec_ffn_in`) the shared expert's remaining steps are recorded inside the routed
@@ -3648,7 +3855,7 @@ impl Qwen4VkExec {
         il: usize,
         sh: Option<&GLayer>,
         pre: Option<&[Buffer; 3]>,
-        multi: bool,
+        pass: graph::Pass,
     ) {
         let b = &self.b;
         debug_assert!(sh.is_none() || bt <= 4);
@@ -3666,9 +3873,8 @@ impl Qwen4VkExec {
         }
         // Batched multi-slot decode rows are decode-sized: they always take the cache path below, never the
         // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
-        let grouped = !multi && Self::grouped_for(e, bt);
-        if grouped {
-            let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
+        if pass.grouped {
+            let stage = self.stage.as_ref().filter(|_| pass.stage);
             let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
@@ -3718,14 +3924,11 @@ impl Qwen4VkExec {
                 bt,
             );
         } else {
-            // Multi-slot and verification batches share the larger routed-id scratch buffers.
-            let max_ids = if multi || self.vbt >= 2 {
-                crate::expert_cache::MAX_IDS_LIMIT
-            } else {
-                crate::expert_cache::MAX_IDS
-            };
-            let cached = e.cache.as_ref().filter(|c| (bt * n_used) as usize <= max_ids.min(c.slots as usize));
-            let overlap = cached.is_some() && sh.is_some() && fill_overlap_enabled();
+            // A full staged tensor is indexed by the original expert number. Its
+            // rows never use the LRU map or issue cache fills. Keep the ordinary
+            // shared projection ordering even when fill overlap is enabled.
+            let cached = e.cache.as_ref().filter(|_| pass.cached && pre.is_none());
+            let overlap = pass.overlap && cached.is_some();
             if let Some(l) = sh.filter(|_| !overlap) {
                 Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
             }
@@ -3765,9 +3968,10 @@ impl Qwen4VkExec {
                 );
                 c.fill_from(rec, &b.cache_misses, bt * n_used, &srcs, &sizes, 2);
             }
-            let (ids, wg, wu, wd) = match cached {
-                Some(c) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
-                None => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
+            let (ids, wg, wu, wd) = match (cached, pre) {
+                (Some(c), _) => (&b.cache_ids, &c.bufs[0], &c.bufs[1], &c.bufs[2]),
+                (_, Some(st)) => (&b.top_ids, &st[0], &st[1], &st[2]),
+                _ => (&b.top_ids, &e.gate.buf, &e.up.buf, &e.down.buf),
             };
             for t in 0..bt {
                 let y_off = (t * n_used * n_ffe) as u64;
@@ -3811,19 +4015,20 @@ impl Qwen4VkExec {
             }
             rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
             rec.barrier();
-            for t in 0..bt {
-                let a_off = (t * n_used * n_ffe) as u64;
+            let (dispatches, slots) = down_dispatches(down_batch_enabled(), bt, n_used, (n_ffe, ne), (e.down.k, e.down.m));
+            for group in 0..dispatches {
+                let first = group * slots;
                 rec.qmv_id_batch(
                     e.down.ty,
                     wd,
                     ids,
-                    t * n_used,
-                    n_used,
+                    first,
+                    slots,
                     &b.e_act,
-                    a_off,
+                    u64::from(first) * u64::from(n_ffe),
                     n_ffe,
                     &b.e_tmp,
-                    (t * n_used * ne) as u64,
+                    u64::from(first) * u64::from(ne),
                     e.down.k,
                     e.down.m,
                     e.d_slice,
@@ -3937,8 +4142,11 @@ impl Qwen4VkExec {
         let n_layers = self.layers.len().min(lim);
         let (n_exp, n_used) = self.cpu.n_expert_used();
         let overlap = fill_overlap_enabled();
-        let mut ffn_in = vec![0f32; tokens.len() * n];
-        let mut router = vec![0f32; tokens.len() * n_exp];
+        // CPU readback scratch is dead on GPU-only graphs.
+        let cpu_layers = self.layers.iter().any(|l| l.exp.is_none());
+        let cpu_rows = if cpu_layers { tokens.len() } else { 0 };
+        let mut ffn_in = vec![0f32; cpu_rows * n];
+        let mut router = vec![0f32; cpu_rows * n_exp];
         laps[1] = t_start.elapsed().as_secs_f64(); // uploads done
         let mut rec = ctx.try_begin().map_err(be)?;
         rec.set_defer_barriers(defer_barriers());
@@ -3969,24 +4177,46 @@ impl Qwen4VkExec {
             .unwrap_or(8);
         // Prefill chunks over host-resident layers: the copy queue stages the experts of host layer k into set k % 2,
         // two layers ahead, so the PCIe copy runs alongside the compute instead of stalling it (`qwen4_stage_overlap`).
-        // Main sync point `base + k + 1` marks host layer k's matmuls done (its set free again); copy point `cvals[k]`
+        // Main sync point `base + k + 1` marks host layer k's matmuls done (its set free again); copy point `cvals[k % 2]`
         // marks its experts staged.
-        let host: Vec<usize> = match (&self.stage, &self.stage2) {
-            (Some(_), Some(_))
-                if !small && !multi && ctx.has_copy_queue() && rec.can_split() && self.layers.iter().all(|l| l.exp.is_some()) =>
-            {
-                // A chunk that stops after the last mixer never runs that layer's experts: no copy for it.
-                let ffn_layers = if !want_logits && self.collect_from.is_none() {
-                    n_layers - 1
-                } else {
-                    n_layers
-                };
-                (0..ffn_layers)
-                    .filter(|&il| self.layers[il].exp.as_ref().is_some_and(|e| self.copies_experts(e, bt)))
-                    .collect()
-            }
-            _ => Vec::new(),
+        self.graph.prepare(
+            &ctx,
+            &self.layers[..n_layers],
+            graph::Chunk {
+                rows: tokens.len(),
+                used: n_used,
+                ids: crate::expert_cache::MAX_IDS,
+                wide_ids: crate::expert_cache::MAX_IDS_LIMIT,
+                split: split_at,
+                every: split_every,
+                multi,
+                verify: self.vbt >= 2,
+                replay: self.vbt >= 2 && self.replay_block.is_some(),
+                logits: want_logits,
+                collect: self.collect_from.is_some(),
+                overlap,
+                async_copy: !small
+                    && !multi
+                    && !cpu_layers
+                    && self.stage.is_some()
+                    && self.stage2.is_some()
+                    && ctx.has_copy_queue()
+                    && rec.can_split(),
+                seed: self.plain_rdna4 && self.lent == 0 && n_exp <= 256,
+            },
+            self.keep_staged,
+        )?;
+        let attention = if multi {
+            graph::Attention::default()
+        } else {
+            self.attention_plan(pos0, tokens.len())
         };
+        // Invalidate before recording, including synchronous copies, so an
+        // interrupted submission can never publish stale or partial weights.
+        if self.keep_staged && !small && self.graph.overwrites_stages() {
+            self.staged_layers = [None; 2];
+        }
+        let host = &self.graph.copies;
         let stage_sets: [Option<&[Buffer; 3]>; 2] = [self.stage.as_ref(), self.stage2.as_ref()];
         let base = if host.is_empty() {
             0
@@ -4008,24 +4238,22 @@ impl Qwen4VkExec {
             )
             .map_err(be)
         };
-        let mut cvals: Vec<u64> = Vec::with_capacity(host.len());
-        for k in 0..host.len().min(2) {
+        let mut cvals = [0u64; 2];
+        for (k, signal) in cvals.iter_mut().enumerate().take(host.len()) {
             check_request_control(self.request_control.as_ref(), multi)?;
-            cvals.push(issue(k, 0)?);
+            *signal = issue(k, 0)?;
         }
         let mut host_k = 0usize;
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
-        let mut lin_idx = 0usize;
-        let mut full_idx = 0usize;
-        for il in 0..n_layers {
+        for (il, &pass) in self.graph.passes.iter().enumerate() {
             check_request_control(self.request_control.as_ref(), multi)?;
             let l = &self.layers[il];
-            if small && il == split_at && split_at > 0 {
+            if pass.split && small {
                 // The GPU starts on the first layers while the rest is still being recorded.
                 rec.split().map_err(be)?;
-            } else if !small && il > 0 && il % split_every == 0 {
+            } else if pass.split {
                 // A full prefill chunk is one long GPU job; amdgpu kills jobs that run past its hang timeout (2 s by
                 // default), which a 2048-token chunk deep into a long prompt can reach on mid-range cards (issue #8).
                 if rec.can_split() {
@@ -4051,36 +4279,34 @@ impl Qwen4VkExec {
                 }
             }
             self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a, bt);
-            match &l.mixer {
-                GMixer::Linear { .. } if multi => self.rec_linear_rows(&mut rec, l, lin_idx),
-                GMixer::Linear { conv_state, ssm_state, .. } => {
-                    let snap = self.ver.as_ref().filter(|_| self.vbt >= 2).map(|v| &v.snaps[lin_idx]);
-                    if let Some((cs, ss)) = snap.filter(|_| self.replay_block.is_some()) {
-                        rec.copy_buf_region(conv_state, 0, cs, 0, conv_state.size());
-                        rec.copy_buf_region(ssm_state, 0, ss, 0, ssm_state.size());
-                        rec.barrier();
-                        self.rec_linear(&mut rec, l, bt, None)
-                    } else {
-                        self.rec_linear(&mut rec, l, bt, snap)
-                    }
+            match pass.mixer {
+                graph::LINEAR_ROWS => self.rec_linear_rows(&mut rec, l, pass.state),
+                graph::LINEAR_SINGLE => self.rec_linear(&mut rec, l, bt, None),
+                graph::LINEAR_SNAPSHOT => {
+                    let snap = &self.ver.as_ref().expect("verify state").snaps[pass.state];
+                    self.rec_linear(&mut rec, l, bt, Some(snap));
                 }
-                GMixer::Full { .. } if multi => self.rec_full_rows(&mut rec, l, full_idx),
-                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt, self.chunk_rope0 as u32, self.chunk_mrope),
-            }
-            match &l.mixer {
-                GMixer::Linear { .. } => lin_idx += 1,
-                GMixer::Full { .. } => full_idx += 1,
+                graph::LINEAR_REPLAY => {
+                    let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer else {
+                        return Err(EngineError::Backend("invalid Qwen4 replay layer".into()));
+                    };
+                    let (cs, ss) = &self.ver.as_ref().expect("verify state").snaps[pass.state];
+                    rec.copy_buf_region(conv_state, 0, cs, 0, conv_state.size());
+                    rec.copy_buf_region(ssm_state, 0, ss, 0, ssm_state.size());
+                    rec.barrier();
+                    self.rec_linear(&mut rec, l, bt, None);
+                }
+                graph::FULL_ROWS => self.rec_full_rows(&mut rec, l, pass.state),
+                graph::FULL_SINGLE => self.rec_full(&mut rec, l, pos0, bt, self.chunk_rope0 as u32, self.chunk_mrope, &attention),
+                _ => return Err(EngineError::Backend("invalid Qwen4 mixer dispatch".into())),
             }
             rec.hc_combine_batch(&self.b.res, &self.b.block, &self.b.inj_a, nn, st, bt);
             rec.barrier();
-            if il + 1 == n_layers && !want_logits && self.collect_from.is_none() {
+            if !pass.ffn {
                 break; // nothing after the last mixer feeds the state
             }
             self.rec_hc_mix(&mut rec, &l.hc_ffn, &self.b.inj_f, bt);
-            let fused = l
-                .exp
-                .as_ref()
-                .is_some_and(|e| fuse_shared(bt, n_used, e.cache.as_ref().map_or(0, |c| c.slots), overlap));
+            let fused = pass.fused;
             if fused {
                 self.rec_ffn_in(&mut rec, l, bt);
             } else {
@@ -4092,17 +4318,24 @@ impl Qwen4VkExec {
                         // The part from here waits for this layer's copy and, once done, frees its set.
                         rec.split().map_err(be)?;
                         check_request_control(self.request_control.as_ref(), multi)?;
-                        rec.set_submit_sync(cvals[host_k], base + host_k as u64 + 1);
+                        rec.set_submit_sync(cvals[host_k % 2], base + host_k as u64 + 1);
                         Some(stage_sets[host_k % 2].expect("staging set"))
                     } else {
                         None
                     };
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi);
+                    let retained = if self.keep_staged && e.in_gtt && !pass.grouped {
+                        self.staged_layers
+                            .iter()
+                            .position(|&layer| layer == Some(il))
+                            .and_then(|slot| stage_sets[slot])
+                    } else {
+                        None
+                    };
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre.or(retained), pass);
                     // Only the last prefill chunk can benefit. The list is still
                     // live, and the copy queue cannot reuse this set until the
                     // next split. Never stage extra bytes from host for seeding.
-                    if self.plain_rdna4 && want_logits && !multi && self.lent == 0 && n_exp <= 256 && bt >= 32 && self.copies_experts(e, bt)
-                    {
+                    if pass.seed {
                         if let (Some(cache), Some(st)) = (&e.cache, pre.or(self.stage.as_ref())) {
                             rec.moe_cache_seed(&self.b.moe_list, &cache.state, &self.b.cache_misses, n_exp as u32, cache.slots);
                             rec.barrier();
@@ -4120,7 +4353,7 @@ impl Qwen4VkExec {
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
                             check_request_control(self.request_control.as_ref(), multi)?;
-                            cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
+                            cvals[host_k % 2] = issue(host_k + 2, base + host_k as u64 + 1)?;
                         }
                         host_k += 1;
                     }
@@ -4305,8 +4538,32 @@ impl Qwen4VkExec {
                 self.collected = rows;
             }
         }
+        // Both finish paths above fence all work, including the copy queue
+        // waits. On cancellation or error no new slot identity is published.
+        if self.keep_staged && !host.is_empty() && host_k == host.len() {
+            self.staged_layers = completed_stages(host);
+            if std::env::var_os("RAPTOR_MEASURE").is_some() {
+                eprintln!("raptor: retained staged expert layers {:?}", self.staged_layers);
+            }
+        }
         Ok(())
     }
+}
+
+fn completed_stages(copies: &[usize]) -> [Option<usize>; 2] {
+    let mut layers = [None; 2];
+    for (i, &layer) in copies.iter().enumerate().rev().take(2) {
+        layers[i % 2] = Some(layer);
+    }
+    layers
+}
+
+#[test]
+fn retained_experts_follow_copy_queue_order() {
+    assert_eq!(completed_stages(&[]), [None, None]);
+    assert_eq!(completed_stages(&[7]), [Some(7), None]);
+    assert_eq!(completed_stages(&[2, 4, 9]), [Some(9), Some(4)]);
+    assert_eq!(completed_stages(&[2, 4, 9, 15]), [Some(9), Some(15)]);
 }
 
 impl Executor for Qwen4VkExec {
@@ -4713,17 +4970,17 @@ impl Executor for Qwen4VkExec {
     /// State after verified token `k` (0-based): DeltaNet conv/SSM from the snapshots, the PLE history rebuilt from the
     /// chunk's normalized vectors. Nothing to do when `k` is the last verified token.
     fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
-        let bt = self.vout.1.len();
-        if k + 1 >= bt {
+        let history = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
+        let Some(plan) = graph::rollback(self.vout.1.len(), k, history, self.replay_block.is_some()) else {
             return Ok(());
-        }
+        };
         let Some(v) = self.ver.as_ref() else {
             return Err(EngineError::Unsupported("no verify state".into()));
         };
         // Replay overwrites speculative KV/index entries at their original positions.
         let replay = self.replay_block.take();
-        let slot = if replay.is_some() { 0 } else { k as u64 };
-        self.cpu.cpu_drop_last(if replay.is_some() { bt } else { bt - k - 1 });
+        let slot = plan.slot as u64;
+        self.cpu.cpu_drop_last(plan.drop);
         let mut rec = self.ctx.try_begin().map_err(be)?;
         let mut li = 0;
         for l in &self.layers {
@@ -4739,21 +4996,19 @@ impl Executor for Qwen4VkExec {
                 rec.copy_buf_region(&v.ple_snap, 0, &self.b.ple_hist, 0, self.b.ple_hist.size());
             }
             rec.finish_and_wait().map_err(be)?;
-            return self.run(&tokens[..=k], pos, false);
+            return self.run(&tokens[..plan.replay], pos, false);
         }
         if self.ple_layer.is_some() {
             let (n, streams, _, _, _, _) = self.cpu.dims();
             let rb = (n * streams * 4) as u64;
-            let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as u64;
-            let m = k as u64 + 1; // chunk rows kept
             let b = &self.b;
-            if m >= hl {
-                rec.copy_buf_region(&b.ple_nrm, (m - hl) * rb, &b.ple_hist, 0, hl * rb);
-            } else {
-                let keep = (hl - m) * rb;
-                rec.copy_buf_region(&v.ple_snap, m * rb, &b.ple_tmp, 0, keep);
+            let keep = plan.old_rows as u64 * rb;
+            if keep > 0 {
+                rec.copy_buf_region(&v.ple_snap, plan.old_start as u64 * rb, &b.ple_tmp, 0, keep);
                 rec.copy_buf_region(&b.ple_tmp, 0, &b.ple_hist, 0, keep);
-                rec.copy_buf_region(&b.ple_nrm, 0, &b.ple_hist, keep, m * rb);
+            }
+            if plan.new_rows > 0 {
+                rec.copy_buf_region(&b.ple_nrm, plan.new_start as u64 * rb, &b.ple_hist, keep, plan.new_rows as u64 * rb);
             }
         }
         rec.finish_and_wait().map_err(be)

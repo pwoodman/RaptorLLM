@@ -1,0 +1,56 @@
+namespace raptor
+
+// b13865 stores full-context F16 keys and values, even for windowed layers.
+// The host passes only writers. Layers that borrow a cache, recurrent state
+// and compute workspaces do not own additional attention rows.
+@repr(C) @derive(Copy)
+pub struct StockAttention {
+    pub heads: u64,
+    pub key: u64,
+    pub value: u64,
+}
+
+// QSA keeps both the original and pooled index key for each position.
+// One attached prediction context adds one layer of the same geometry.
+@export("raptor_stock_cache")
+pub fn stock_cache(context: u64, writers: [StockAttention], index_key: u64, prediction: bool) -> u64 {
+    if context == 0 || context > 2147483647 || writers.is_empty() { return std.u64.MAX }
+    let cells = ((context + 255) / 256) * 256
+    let index = index_key.saturating_mul(2)
+    let width: u64 = 0
+    for i in 0..writers.len() {
+        let layer = writers[i]
+        if layer.heads == 0 || layer.key == 0 || layer.value == 0 { return std.u64.MAX }
+        let pair = layer.key.saturating_add(layer.value).saturating_mul(layer.heads)
+        let row = pair.saturating_add(index)
+        width = width.saturating_add(row)
+        if prediction && i + 1 == writers.len() { width = width.saturating_add(row) }
+    }
+    width.saturating_mul(cells).saturating_mul(2)
+}
+
+test "full context includes windowed writers and rounds allocation to 256 cells" {
+    let attention = StockAttention { heads: 2, key: 128, value: 128 }
+    let layers = Vec.filled(52, attention)
+    assert stock_cache(16384,layers,0,false) == 832 * 1048576
+    assert stock_cache(16383,layers,0,false) == 832 * 1048576
+    assert stock_cache(257,[attention],0,false) == 512 * 1024
+}
+
+test "index keys and prediction reserve independent full context rows" {
+    let attention = StockAttention { heads: 2, key: 256, value: 256 }
+    let layers = Vec.filled(10, attention)
+    assert stock_cache(16384,layers,128,false) == 400 * 1048576
+    assert stock_cache(16384,layers,128,true) == 440 * 1048576
+    assert stock_cache(4096,layers,128,true) == 110 * 1048576
+}
+
+test "mixed dimensions stay distinct and invalid sizes cannot wrap" {
+    let first = StockAttention { heads: 1, key: 64, value: 32 }
+    let second = StockAttention { heads: 2, key: 128, value: 96 }
+    assert stock_cache(256,[first,second],0,false) == 256 * 2 * (96 + 448)
+    assert stock_cache(0,[first],0,false) == std.u64.MAX
+    assert stock_cache(256,[],0,false) == std.u64.MAX
+    assert stock_cache(256,[first],std.u64.MAX,false) == std.u64.MAX
+    assert stock_cache(std.u64.MAX,[second],0,true) == std.u64.MAX
+}

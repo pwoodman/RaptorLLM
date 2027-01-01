@@ -3,9 +3,6 @@ use super::html;
 use super::xml::{attr, events, unescape, Ev};
 use super::zip::{resolve, Zip};
 
-/// Empty cells filled in before a far-right cell (`A1` then `XFD1` would be 16 000 tabs otherwise).
-const MAX_GAP: usize = 64;
-
 fn need(z: &Zip, name: &str) -> Result<String, String> {
     z.text(name)?.ok_or_else(|| format!("missing {name}"))
 }
@@ -35,86 +32,132 @@ fn rels(z: &Zip, part: &str) -> Result<Vec<(String, String, String)>, String> {
         .collect())
 }
 
-/// Text of WordprocessingML / DrawingML runs: `text_tag` holds text, `para` ends a paragraph, table cells become
-/// tab-separated with a line per row (`cell`, `row`).
-fn runs_text(xml: &str, text_tag: &str, para: &str, cell: &str, row: &str) -> String {
-    let mut out = String::new();
-    let mut in_text = false;
-    let mut cell_depth = 0usize;
-    for e in events(xml) {
-        match e {
-            Ev::Start { name, empty, .. } if name == text_tag && !empty => in_text = true,
-            Ev::End(name) if name == text_tag => in_text = false,
-            Ev::Text(t) if in_text => out.push_str(&unescape(t)),
-            Ev::Cdata(t) if in_text => out.push_str(t),
-            Ev::Start { name, empty: false, .. } if name == cell => cell_depth += 1,
-            Ev::End(name) if name == cell => {
-                cell_depth = cell_depth.saturating_sub(1);
-                while out.ends_with(' ') {
-                    out.pop();
-                }
-                out.push('\t');
-            }
-            Ev::End(name) if name == row => {
-                while out.ends_with('\t') {
-                    out.pop();
-                }
-                out.push('\n');
-            }
-            Ev::End(name) if name == para => out.push(if cell_depth > 0 { ' ' } else { '\n' }),
-            Ev::Start {
-                name: "w:tab" | "a:tab", ..
-            } => out.push('\t'),
-            Ev::Start {
-                name: "w:br" | "w:cr" | "a:br",
-                ..
-            } => out.push('\n'),
+#[repr(C)]
+#[derive(Default)]
+struct OfficeRun {
+    depth: u64,
+    capture: bool,
+    drawing: bool,
+}
+
+impl OfficeRun {
+    #[cfg(feature = "blood")]
+    fn tag(&mut self, event: u8, name: &str) -> u8 {
+        unsafe extern "C" {
+            fn raptor_office_run(state: *mut OfficeRun, event: u8, name: *const u8, len: usize) -> u8;
+        }
+        raptor_blood::checked(unsafe { raptor_office_run(self, event, name.as_ptr(), name.len()) })
+    }
+
+    #[cfg(not(feature = "blood"))]
+    fn tag(&mut self, event: u8, name: &str) -> u8 {
+        match (event, name) {
+            (0 | 1, "w:br" | "w:cr" | "a:br") => return b'\n',
+            (0 | 1, "w:tab" | "a:tab") => return b'\t',
             _ => {}
+        }
+        let Some(local) = name.strip_prefix(if self.drawing { "a:" } else { "w:" }) else {
+            return 0;
+        };
+        match (event, local) {
+            (0 | 2, "t") => self.capture = event == 0,
+            (0, "tc") => self.depth = self.depth.saturating_add(1),
+            (2, "tc") => {
+                self.depth = self.depth.saturating_sub(1);
+                return 1;
+            }
+            (2, "tr") => return 2,
+            (2, "p") if self.depth == 0 => return b'\n',
+            (2, "p") => return b' ',
+            _ => {}
+        }
+        0
+    }
+}
+
+fn runs_text(xml: &str, drawing: bool) -> String {
+    let mut layout = OfficeRun {
+        drawing,
+        ..Default::default()
+    };
+    let mut out = String::new();
+    for node in events(xml) {
+        let action = match node {
+            Ev::Start { name, empty, .. } => layout.tag(u8::from(empty), name),
+            Ev::End(name) => layout.tag(2, name),
+            Ev::Text(content) if layout.capture => {
+                out.push_str(&unescape(content));
+                continue;
+            }
+            Ev::Cdata(content) if layout.capture => {
+                out.push_str(content);
+                continue;
+            }
+            _ => continue,
+        };
+        match action {
+            0 => {}
+            1 | 2 => {
+                let (padding, separator) = if action == 1 { (' ', '\t') } else { ('\t', '\n') };
+                out.truncate(out.trim_end_matches(padding).len());
+                out.push(separator);
+            }
+            byte => out.push(char::from(byte)),
         }
     }
     out
 }
 
 pub(crate) fn docx(z: &Zip) -> Result<String, String> {
-    Ok(runs_text(&need(z, "word/document.xml")?, "w:t", "w:p", "w:tc", "w:tr"))
+    Ok(runs_text(&need(z, "word/document.xml")?, false))
 }
 
-/// Column index of a cell reference (`C7` -> 2).
-fn col_of(r: &str) -> Option<usize> {
-    let letters: Vec<u8> = r.bytes().take_while(|b| b.is_ascii_alphabetic()).collect();
-    // Excel's last column is XFD: a longer run of letters is no cell reference (and would overflow, or pad a row with
-    // trillions of tabs).
-    if letters.is_empty() || letters.len() > 3 {
-        return None;
+fn col_of(reference: &str) -> Option<usize> {
+    #[cfg(feature = "blood")]
+    let ordinal = {
+        unsafe extern "C" {
+            fn raptor_sheet_column(reference: *const u8, len: usize) -> u64;
+        }
+        raptor_blood::checked(unsafe { raptor_sheet_column(reference.as_ptr(), reference.len()) }) as usize
+    };
+    #[cfg(not(feature = "blood"))]
+    let ordinal = {
+        let mut index = 0;
+        for (offset, byte) in reference.bytes().take_while(u8::is_ascii_alphabetic).enumerate() {
+            if offset == 3 {
+                return None;
+            }
+            index = 26 * index + usize::from(byte & 31);
+        }
+        index
+    };
+    ordinal.checked_sub(1)
+}
+
+fn sheet_gap(next: usize, column: usize) -> usize {
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_sheet_gap(next: u64, column: u64) -> u64;
+        }
+        raptor_blood::checked(unsafe { raptor_sheet_gap(next as u64, column as u64) }) as usize
     }
-    Some(
-        letters
-            .iter()
-            .fold(0usize, |a, b| a * 26 + (b.to_ascii_uppercase() - b'A' + 1) as usize)
-            - 1,
-    )
+    #[cfg(not(feature = "blood"))]
+    column.saturating_sub(next).min(64)
 }
 
 pub(super) fn push_row(out: &mut String, cells: &mut Vec<(usize, String)>) {
-    while cells.last().is_some_and(|(_, v)| v.trim().is_empty()) {
-        cells.pop();
+    let last = cells.iter().rposition(|(_, value)| !value.trim().is_empty());
+    let mut next = 0;
+    for (index, (column, value)) in cells.drain(..).take(last.map_or(0, |i| i + 1)).enumerate() {
+        let tabs = usize::from(index != 0) + sheet_gap(next, column);
+        out.extend(std::iter::repeat_n('\t', tabs));
+        out.push_str(&value.replace(['\t', '\n'], " "));
+        next = column.saturating_add(1);
     }
-    if cells.is_empty() {
-        return;
+    if last.is_some() {
+        out.push('\n');
     }
-    let mut col = 0;
-    for (i, (c, v)) in cells.iter().enumerate() {
-        if i > 0 {
-            out.push('\t');
-        }
-        for _ in col..(*c).min(col + MAX_GAP) {
-            out.push('\t');
-        }
-        out.push_str(&v.replace(['\t', '\n'], " "));
-        col = c + 1;
-    }
-    out.push('\n');
-    cells.clear();
 }
 
 /// One `[sheet NAME]` block per worksheet, a line per row, cells tab-separated (raw stored values: dates show as
@@ -219,13 +262,13 @@ pub(crate) fn pptx(z: &Zip) -> Result<String, String> {
         let Some(sx) = z.text(path)? else { continue };
         n += 1;
         out.push_str(&format!("[slide {n}]\n"));
-        out.push_str(runs_text(&sx, "a:t", "a:p", "a:tc", "a:tr").trim());
+        out.push_str(runs_text(&sx, true).trim());
         out.push('\n');
         let notes = rels(z, path)?.into_iter().find(|(_, _, ty)| ty.ends_with("/notesSlide"));
         if let Some((_, np, _)) = notes {
             if let Some(nx) = z.text(&np)? {
                 // The notes page repeats the slide number in a field: drop a lone number.
-                let t = runs_text(&nx, "a:t", "a:p", "a:tc", "a:tr");
+                let t = runs_text(&nx, true);
                 let t: Vec<&str> = t
                     .lines()
                     .map(str::trim)
@@ -324,7 +367,7 @@ pub(crate) fn odf(z: &Zip, kind: &str) -> Result<String, String> {
                     .unwrap_or(1);
                 cell.clear();
                 if empty {
-                    col += cell_rep;
+                    col = col.saturating_add(cell_rep);
                 } else {
                     in_cell += 1;
                 }
@@ -334,15 +377,15 @@ pub(crate) fn odf(z: &Zip, kind: &str) -> Result<String, String> {
                 let v = cell.trim().to_string();
                 if sheet {
                     if !v.is_empty() {
-                        for k in 0..cell_rep.min(MAX_GAP) {
-                            cells.push((col + k, v.clone()));
+                        for k in 0..sheet_gap(0, cell_rep) {
+                            cells.push((col.saturating_add(k), v.clone()));
                         }
                     }
                 } else {
                     out.push_str(&v);
                     out.push('\t');
                 }
-                col += cell_rep;
+                col = col.saturating_add(cell_rep);
             }
             Ev::End("text:p" | "text:h") => {
                 if in_cell > 0 {
@@ -432,7 +475,25 @@ pub(crate) fn epub(z: &Zip) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::col_of;
+    use super::*;
+
+    #[test]
+    fn office_text_uses_the_active_namespace_and_preserves_cell_structure() {
+        let word = "<w:tr><w:tc><w:p><w:t>a&amp;b</w:t></w:p></w:tc><w:tc><w:t><![CDATA[x]]></w:t></w:tc></w:tr>";
+        assert_eq!(runs_text(word, false), "a&b\tx\n");
+        assert_eq!(runs_text(word, true), "");
+        assert_eq!(runs_text("<a:p><a:t>x</a:t><a:br/><a:t>y</a:t><a:tab/></a:p>", true), "x\ny\t\n");
+    }
+
+    #[test]
+    fn sheet_columns_are_bounded_across_repeats_and_backward_jumps() {
+        let mut cells = vec![(usize::MAX, "a".into()), (0, "b\nc".into()), (1, " ".into())];
+        let mut row = String::new();
+        push_row(&mut row, &mut cells);
+        assert_eq!(row, format!("{}a\tb c\n", "\t".repeat(64)));
+        assert!(cells.is_empty());
+        assert_eq!(col_of("aa7"), Some(26));
+    }
 
     #[test]
     fn cell_references_stay_within_excels_columns() {

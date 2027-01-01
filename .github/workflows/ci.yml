@@ -49,7 +49,7 @@ jobs:
           fallback: none
 
       - name: Offline performance and publication tests
-        run: python3 -m unittest ci.test_nextest_policy ci.test_gpu_check ci.test_windows_pe scripts.test_gpu_bench scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study scripts.test_expert_replay scripts.test_release_guard
+        run: python3 -m unittest ci.test_nextest_policy ci.test_gpu_check ci.test_windows_pe ci.test_setup_blood scripts.test_official_runtime scripts.test_gpu_bench scripts.test_win_resources scripts.test_tune_placement scripts.test_drafters scripts.test_drive_training scripts.test_runtime scripts.test_decode_study scripts.test_expert_replay scripts.test_kv_blood scripts.test_release_guard
       - name: Check the release inventory and tracked evidence
         run: python3 -B scripts/release_guard.py
       - name: Naming policy

@@ -23,6 +23,10 @@ else:
     import bench_control
     import gpu_bench
 
+MUSE_DFLASH = (
+    "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 1883980192,
+    "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+)
 BASELINE_MODELS = ("Muse", "Qwen")
 MODELS = {
     "Muse": (
@@ -42,7 +46,7 @@ MODELS = {
 
 def isolated_environment(home):
     env = {k: v for k, v in os.environ.items()
-           if not k.upper().startswith(("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX))
+           if not k.upper().startswith("RAPTOR_")
            and k.upper() not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
     for var in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_STATE_HOME", "HF_HOME", "RAPTOR_HISTORY_DIR", "RAPTORLLM_STATE_DIR"):
@@ -51,7 +55,7 @@ def isolated_environment(home):
 
 
 @contextmanager
-def library(name, source=None, staging=None):
+def library(name, source=None, staging=None, *, dflash=None):
     sub, files = MODELS[name]
     if source is None and sub is None:
         raise ValueError(f"{name} requires an explicit model directory")
@@ -72,6 +76,15 @@ def library(name, source=None, staging=None):
             os.link(src, target)
             if not target.samefile(src) or target.stat().st_size != size:
                 raise ValueError("Isolated file size mismatch")
+        if dflash is not None:
+            filename, size, digest = MUSE_DFLASH
+            if name != "Muse" or dflash.name != filename or not dflash.is_file() or dflash.stat().st_size != size:
+                raise ValueError("Expected the approved Muse target and DFlash2 file")
+            linked = models / filename
+            os.link(dflash.resolve(strict=True), linked)
+            with linked.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                    raise ValueError("Unexpected DFlash2 revision")
         yield models / files[0][0], isolated_environment(tmp)
 
 
@@ -112,7 +125,7 @@ def events(response):
 
 
 @contextmanager
-def desktop(app, model, env, gpu, ctx, log, count=1, *, allow_legacy=False):
+def desktop(app, model, env, gpu, ctx, log, count=1):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -150,14 +163,7 @@ def desktop(app, model, env, gpu, ctx, log, count=1, *, allow_legacy=False):
                     time.sleep(0.2)
             else:
                 raise RuntimeError("Packaged server did not become healthy")
-            try:
-                records = call(f"{call.management}/status")["models"]
-            except HTTPError as err:
-                if not allow_legacy or err.code != 404:
-                    raise
-                err.close()
-                call.management = "/v1/ocak"
-                records = call(f"{call.management}/status")["models"]
+            records = call(f"{call.management}/status")["models"]
             if len(records) != count:
                 raise RuntimeError("Unexpected isolated catalogue")
             yield (
@@ -227,7 +233,11 @@ def package_routes(call, mid, gpu, record):
                 raise
             err.close()
     status = call("/v1/raptor/status")
-    names = [item["id"] for item in call("/v1/models")["data"]]
+    records = call("/v1/models")["data"]
+    names = [item["id"] for item in records]
+    record(dict(task="model_metadata", passed=bool(records) and all(
+        item.get("owned_by") == "raptorllm" and isinstance(item.get("raptor"), dict)
+        and set(item) == {"id", "object", "owned_by", "raptor"} for item in records)))
     record(dict(task="package_routes", passed=call("/health") == 200 and names == [mid]
                 and selected_gpu(status, gpu), discovered=names, gpu_devices=status["gpu_devices"]))
 
@@ -406,13 +416,14 @@ def plain_parity(a, name, model, env, mid, record):
     scenarios = ("audit", "code")
     results = {}
     overrides = {"DISABLE_MTP": "1", "PROMPT_LOOKUP": "0", "DRAFT": "off"}
-    env = env | {prefix + key: value for prefix in ("RAPTOR_", gpu_bench.LEGACY_ENV_PREFIX)
-                 for key, value in overrides.items()}
+    env = env | {"RAPTOR_" + key: value for key, value in overrides.items()}
     for arm, folder in (("baseline", a.compare_plain_to), ("candidate", a.folder)):
         bench_control.idle(300)
         engine = folder / "raptor-server.exe"
-        with desktop(engine, model, env, a.gpu, a.max_ctx, a.out / f"{name}-plain-{arm}.log",
-                     allow_legacy=arm == "baseline") as (client, found):
+        trial = env.copy()
+        if arm == "baseline":
+            trial.pop("RAPTOR_STOCK_DIR", None)
+        with desktop(engine, model, trial, a.gpu, a.max_ctx, a.out / f"{name}-plain-{arm}.log") as (client, found):
             if found != mid:
                 raise ValueError(f"Unexpected model for the {arm} server")
             for index, workload in enumerate(scenarios):
@@ -420,8 +431,10 @@ def plain_parity(a, name, model, env, mid, record):
                                    repeat_penalty=1)
                 result = client("/v1/chat/completions", body)
                 active = client(f"{client.management}/status")["active"]
-                if not active or "vulkan" not in active["backend"].lower():
-                    raise RuntimeError(f"{arm} logprob diagnostic requires Vulkan")
+                backend = active["backend"].lower() if active else ""
+                if "vulkan" not in backend or (a.official_runtime and
+                        (arm == "candidate") != ("vulkan (llama.cpp b13865," in backend)):
+                    raise RuntimeError(f"{arm} logprob diagnostic used unexpected backend {backend!r}")
                 results[arm, workload] = result
                 report = dict(task="plain_logprobs", arm=arm, workload=workload, active=active, response=result)
                 (a.out / f"{name}-plain-{arm}-{index}.json").write_text(json.dumps(report), encoding="utf-8")
@@ -455,7 +468,7 @@ def sustained_batch(chat, size, tokens):
                 passed=all(n == tokens for n in counts) and all(r["text"] for r in results))
 
 
-def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_tokens=0):
+def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_tokens=0, expected_backend="vulkan"):
     status = "/v1/raptor/status"
     endpoint = "/v1/chat/completions"
 
@@ -531,7 +544,7 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
     record(
         dict(
             task="placement",
-            passed="vulkan" in active["backend"].lower(),
+            passed=expected_backend in active["backend"].lower(),
             active=active,
         )
     )
@@ -733,10 +746,12 @@ def exercise(call, mid, record, contexts, clients, *, repeat_edits=True, batch_t
     )
     r = chat("What is 2+2? Respond only with the number.")
     check("after_disconnect", r, cancel and r["text"] == "4")
+    unload_start = time.monotonic()
     slept = call("/v1/raptor/models/" + mid + "/sleep", {})
     record(
         dict(
             task="unload",
+            sleep_ms=(time.monotonic() - unload_start) * 1000,
             passed=slept["status"] == "warm_sleep" and not call(status).get("active"),
         )
     )
@@ -746,18 +761,28 @@ def model_source(args, name):
     return getattr(args, f"{name.lower()}_dir")
 
 
+def memory_delta(baseline, current):
+    return {key: current[key] - old if old is not None and current.get(key) is not None else None
+            for key, old in baseline.items()}
+
+
 def memory_probe(pid):
     command = r"""
 $ErrorActionPreference = 'Stop'
 $proc = Get-Process -Id $args[0]
 $gpu = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory |
     Where-Object Name -Like ("pid_" + $proc.Id + "_*"))
-@{private_bytes = $proc.PrivateMemorySize64;
-  dedicated_bytes = [long]($gpu | Measure-Object DedicatedUsage -Sum).Sum;
-  shared_bytes = [long]($gpu | Measure-Object SharedUsage -Sum).Sum} | ConvertTo-Json -Compress
+$data = @{private_bytes = $proc.PrivateMemorySize64; dedicated_bytes = $null; shared_bytes = $null}
+if ($gpu.Count -gt 0) {
+    $data.dedicated_bytes = ($gpu | Measure-Object DedicatedUsage -Sum).Sum
+    $data.shared_bytes = ($gpu | Measure-Object SharedUsage -Sum).Sum
+}
+$data | ConvertTo-Json -Compress
 """
     # Only the owned server PID is inserted into the generated command.
-    command = command.replace("$args[0]", str(int(pid)))
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("Expected a positive process ID")
+    command = command.replace("$args[0]", str(pid))
     result = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", command], timeout=30)
     return json.loads(result)
 
@@ -795,12 +820,13 @@ def soak(call, ids, ctx, hours, memory_budget, baseline, record):
         call(f"/v1/raptor/models/{quote(ids[0])}/sleep", {})
         unloaded = not call(status).get("active")
         memory = memory_probe(call.pid)
-        delta = {key: memory[key] - baseline[key] for key in baseline}
+        delta = memory_delta(baseline, memory)
         record(dict(task="soak_post_unload", cycle=cycle, memory=memory, delta=delta,
-                    passed=unloaded and max(delta.values()) <= memory_budget * 1024**2))
+                    passed=unloaded and None not in delta.values()
+                    and max(delta.values()) <= memory_budget * 1024**2))
 
 
-def native_window(a, model, mid, env, record):
+def native_window(a, model, mid, env, record, expected_backend="vulkan"):
     report = a.out / (mid + "-desktop.json")
     cmd = [a.folder / "RaptorLLM.exe", "--gpu", a.gpu, "--max-ctx", str(a.max_ctx),
            "--models-dir", model.parent, "--smoke-model", mid, "--smoke-report", report]
@@ -812,10 +838,12 @@ def native_window(a, model, mid, env, record):
     marks = [data.get(key) for key in ("stop_ack_ms", "prefill_drain_ms", "retry_ready_ms")]
     usage = data.get("retry_usage") or {}
     prompt = usage.get("prompt_tokens_details", {})
+    if model.with_name(MUSE_DFLASH[0]).is_file():
+        record(dict(task="native_dflash", passed=b"DFlash-2 drafter attached" in proc.stderr))
     record(dict(task="native_window", seconds=time.monotonic() - started, report=data,
                 passed=proc.returncode == 0 and data.get("error") == "" and data.get("unloaded") is True
                 and data.get("version") == (a.folder / "version.txt").read_text(encoding="utf-8").strip()
-                and data.get("model") == mid and "vulkan" in data.get("backend", "").lower()
+                and data.get("model") == mid and expected_backend in data.get("backend", "").lower()
                 and selected_gpu(data, a.gpu) and "hello" in data.get("reply", "").lower()
                 and "cobalt" in data.get("retry_reply", "").lower() and usage.get("prompt_tokens", 0) >= 4096
                 and prompt.get("cached_tokens") == 0 and prompt.get("dropped_tokens") == 0
@@ -833,6 +861,10 @@ def switch_test(a):
                 raise ValueError("Unexpected shard size")
         bench_control.idle(300)
         env["XDG_CACHE_HOME"] = str(a.out.resolve() / "switch-pipelines")
+        expected_backend = "vulkan"
+        if a.official_runtime:
+            env["RAPTOR_STOCK_DIR"] = str(a.official_runtime)
+            expected_backend = "vulkan (llama.cpp b13865,"
         with (
             desktop(
                 a.folder / "raptor-server.exe",
@@ -877,21 +909,23 @@ def switch_test(a):
                 active = call("/v1/raptor/status")["active"]
                 passed = (
                     active["id"] == mid
-                    and "vulkan" in active["backend"].lower()
+                    and expected_backend in active["backend"].lower()
                     and "paris"
                     in (answer["choices"][0]["message"]["content"] or "").lower()
                     and (active["load_id"] == previous) == (stage == "repeat")
                 )
-                record(dict(task=stage, model=mid, load=active["load_id"], seconds=elapsed,
+                record(dict(task=stage, model=mid, backend=active["backend"], load=active["load_id"], seconds=elapsed,
                             usage=answer["usage"], passed=passed))
                 previous = active["load_id"]
                 if not passed:
                     raise RuntimeError(f"Unexpected model or output during {stage}")
+            started = time.monotonic()
             call("/v1/raptor/models/" + ids[0] + "/sleep", {})
+            sleep_ms = (time.monotonic() - started) * 1000
             if call("/v1/raptor/status").get("active"):
                 raise RuntimeError("Could not unload after switching")
             baseline = memory_probe(call.pid)
-            record(dict(task="short_switch_post_unload", memory=baseline, passed=True))
+            record(dict(task="short_switch_post_unload", sleep_ms=sleep_ms, memory=baseline, passed=True))
             if a.soak_hours:
                 soak(call, ids, a.max_ctx, a.soak_hours, a.post_unload_budget_mib, baseline, record)
             if failures:
@@ -903,6 +937,11 @@ def main():
     parser.add_argument("--folder", type=Path, required=True)
     parser.add_argument("--gpu", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--native-window", action="store_true",
+                        help="Include packaged desktop, hardware, memory and API route checks with the default runtime")
+    parser.add_argument("--official-runtime", type=Path,
+                        help="Load the pinned Vulkan runtime and check desktop, CLI and API identity")
+    parser.add_argument("--muse-dflash", type=Path, help="Verify and stage the approved DFlash2 file for Muse only")
     parser.add_argument("--muse-dir", type=Path, help="Directory containing the approved Muse file")
     parser.add_argument("--qwen-dir", type=Path, help="Directory containing both approved Qwen shards")
     parser.add_argument("--ora-dir", type=Path, help="Directory containing the approved Muse Ora file")
@@ -927,6 +966,8 @@ def main():
         default=[2048, 4096, 8192, 16384, 32768, 65536],
     )
     parser.add_argument("--max-ctx", type=int, default=16384)
+    parser.add_argument("--reservation-timeout", type=int, default=0,
+                        help="Seconds to wait for the shared GPU reservation before starting validation")
     parser.add_argument("--batch-tokens", type=int, default=0,
                         help="Also time synchronized longer completions per client")
     parser.add_argument(
@@ -943,6 +984,16 @@ def main():
         help="One retrieval per context, skipping repeat and edit probes",
     )
     a = parser.parse_args()
+    if a.official_runtime:
+        if a.muse_dflash:
+            parser.error("The official runtime does not support an external draft")
+        a.official_runtime = a.official_runtime.resolve(strict=True)
+        if not (a.official_runtime / "raptor-stock.dll").is_file():
+            parser.error("Expected the directory prepared by official_runtime.py")
+    if a.muse_dflash and ("Muse" not in a.models or a.compare_plain_to or a.switch):
+        parser.error("--muse-dflash requires Muse and a separate run from plain or switch tests")
+    if a.reservation_timeout < 0:
+        parser.error("Expected a nonnegative reservation timeout")
     if a.batch_tokens < 0 or a.batch_tokens > a.max_ctx - 512:
         parser.error("Invalid batch completion length")
     if a.switch and not set(BASELINE_MODELS).issubset(a.models):
@@ -965,10 +1016,11 @@ def main():
             parser.error("--opencode needs the native opencode.exe")
     if min(a.contexts + [a.max_ctx]) < 1024:
         parser.error("Minimum context 1024")
-    a.out.mkdir(parents=True, exist_ok=False)
     failures = []
-    with bench_control.reservation():
-        if a.opencode:
+    check_package = bool(a.native_window or a.opencode or a.official_runtime)
+    with bench_control.reservation(a.reservation_timeout):
+        a.out.mkdir(parents=True, exist_ok=False)
+        if check_package:
             bench_control.idle(300)
             artifacts = ("RaptorLLM.exe", "raptor-cli.exe", "raptor-server.exe")
             hashes = {name: hashlib.sha256((a.folder / name).read_bytes()).hexdigest() for name in artifacts}
@@ -999,12 +1051,19 @@ def main():
                         record(dict(task=task, passed=False, reason=str(err)))
 
                 try:
-                    with library(name, model_source(a, name), a.staging_dir) as (model, env):
+                    draft = a.muse_dflash if name == "Muse" else None
+                    with library(name, model_source(a, name), a.staging_dir, dflash=draft) as (model, env):
                         env["XDG_CACHE_HOME"] = str(a.out.resolve() / "pipelines")
                         bench_control.idle(300)
                         mid = model.name.removesuffix(".gguf").split("-00001-of-")[0]
-                        if a.opencode:
-                            attempt("native_window", native_window, a, model, mid, env, record)
+                        if draft:
+                            env["RAPTOR_DFLASH_SAMPLING"] = "greedy"
+                        expected_backend = "vulkan"
+                        if a.official_runtime:
+                            env["RAPTOR_STOCK_DIR"] = str(a.official_runtime)
+                            expected_backend = "vulkan (llama.cpp b13865,"
+                        if check_package or draft:
+                            attempt("native_window", native_window, a, model, mid, env, record, expected_backend)
                             bench_control.idle(300)
                         cmd = [
                             a.folder / "raptor-cli.exe",
@@ -1027,6 +1086,8 @@ def main():
                             "--prompt",
                             "Answer with the capital city of France.",
                         ]
+                        if draft:
+                            cmd.extend(["--dflash-model", model.with_name(draft.name)])
                         proc = subprocess.run(
                             cmd, env=env, capture_output=True, timeout=480
                         )
@@ -1036,7 +1097,8 @@ def main():
                             dict(
                                 task="cli",
                                 passed=proc.returncode == 0 and b"paris" in proc.stdout.lower()
-                                and b"vulkan" in proc.stderr.lower() and model.name.encode() in proc.stderr
+                                and b" on " + expected_backend.encode() in proc.stderr.lower() and model.name.encode() in proc.stderr
+                                and (not draft or b"DFlash-2 drafter attached" in proc.stderr)
                                 and (name != "Qwen" or b"MTP head attached" in proc.stderr),
                             )
                         )
@@ -1047,11 +1109,19 @@ def main():
                             a.gpu,
                             a.max_ctx,
                             a.out / (name + ".log"),
+                            count=2 if draft else 1,
                         ) as (call, discovered):
-                            if discovered != mid:
-                                raise RuntimeError(f"Expected model {mid}, discovered {discovered}")
-                            if a.opencode:
+                            expected = sorted([mid, draft.stem]) if draft else mid
+                            if discovered != expected:
+                                raise RuntimeError(f"Expected {expected}, discovered {discovered}")
+                            if check_package or draft:
                                 attempt("package_routes", package_routes, call, mid, a.gpu, record)
+                            if draft:
+                                active = call("/v1/raptor/status").get("active") or {}
+                                memory = active.get("draft_memory") or {}
+                                record(dict(task="api_dflash", passed=active.get("id") == mid
+                                            and (memory.get("dflash_device_bytes") or 0) > 0))
+                            if a.opencode:
                                 attempt("opencode_read", lambda: record(
                                     opencode_tool(call, mid, a.opencode, a.out / (name + "-opencode"), a.max_ctx)
                                 ))
@@ -1059,16 +1129,19 @@ def main():
                                     attempt("opencode_edit", lambda: record(
                                         opencode_edit(call, mid, a.opencode, a.out / (name + "-edit"), a.max_ctx)
                                     ))
+                            if check_package and call("/v1/raptor/status").get("active"):
+                                record(dict(task="api_loaded", memory=memory_probe(call.pid)))
                             exercise(
                                 call,
                                 mid,
                                 record,
                                 a.contexts,
                                 a.clients,
+                                expected_backend=expected_backend,
                                 repeat_edits=not a.single_retrieval,
                                 batch_tokens=a.batch_tokens,
                             )
-                            if a.opencode:
+                            if check_package:
                                 record(dict(task="api_post_unload", memory=memory_probe(call.pid),
                                             passed=not call("/v1/raptor/status").get("active")))
                         if a.opencode:

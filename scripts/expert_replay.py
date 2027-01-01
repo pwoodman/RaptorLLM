@@ -6,6 +6,11 @@ import csv
 from pathlib import Path
 import sys
 
+if __package__:
+    from .expert_blood import calculate
+else:
+    from expert_blood import calculate
+
 
 def read_trace(path, layers):
     """Each complete step has one row per layer and eight different expert IDs."""
@@ -104,6 +109,7 @@ def main():
     parser.add_argument("--host-layers", type=int, nargs="+", help="zero-based cached layers (default all)")
     parser.add_argument("--pins", type=int, nargs="+", help="fixed slots per layer (always includes control)")
     parser.add_argument("--bank", type=int, help="also simulate this many equal-byte layers per bank")
+    parser.add_argument("--blood", type=Path, help="Compiled Blood expert trace tool")
     args = parser.parse_args()
     selected = args.host_layers or list(range(args.layers))
     if len(set(selected)) != len(selected) or min(selected) < 0 or max(selected) >= args.layers:
@@ -120,18 +126,26 @@ def main():
         test = read_trace(path, args.layers)
         if all(train[i] == test[i] for i in selected):
             parser.error("use a separate calibration trace")
+        jobs = []
         for slots in args.slots:
             sweep = args.pins or [min(slots - 8, slots * i // 4) for i in range(1, 4)]
-            for pins in sorted({0, *sweep}):
-                result = compare([train[i] for i in selected], [test[i] for i in selected], slots, pins)
-                row = dict(trace=path.name, host_layers=" ".join(map(str, selected)), **result)
-                if args.bank:
-                    row.update(bank=args.bank, shared_misses="" if pins else shared_misses(
-                        [test[i] for i in selected], slots, args.bank))
-                if writer is None:
-                    writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
-                    writer.writeheader()
-                writer.writerow(row)
+            jobs.extend(dict(slots=slots, pins=pins, bank=args.bank or 0) for pins in sorted({0, *sweep}))
+        calibration = [train[i] for i in selected]
+        evaluation = [test[i] for i in selected]
+        results = calculate(args.blood, calibration, evaluation, jobs) if args.blood else None
+        for index, job in enumerate(jobs):
+            slots, pins = job["slots"], job["pins"]
+            result = results[index] if results else compare(calibration, evaluation, slots, pins)
+            shared = result.pop("shared_misses", None)
+            row = dict(trace=path.name, host_layers=" ".join(map(str, selected)), **result)
+            if args.bank:
+                if not pins and shared is None:
+                    shared = shared_misses(evaluation, slots, args.bank)
+                row.update(bank=args.bank, shared_misses="" if pins else shared)
+            if writer is None:
+                writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
+                writer.writeheader()
+            writer.writerow(row)
 
 
 if __name__ == "__main__":

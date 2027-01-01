@@ -133,26 +133,58 @@ pub fn plan(
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default_target);
-    if !vulkan || resident_now >= n_layers || target == 0 || n_expert * 3 / 8 < n_used {
-        return (resident_now, 0);
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_expert_plan(
+                enabled: bool,
+                target: usize,
+                layers: usize,
+                resident: usize,
+                experts: usize,
+                used: usize,
+                maximum: usize,
+                slots: &mut usize,
+            ) -> usize;
+        }
+        let mut slots = 0;
+        let keep = crate::blood::checked(unsafe {
+            raptor_expert_plan(
+                vulkan,
+                target,
+                n_layers,
+                resident_now,
+                n_expert,
+                n_used,
+                max_total.unwrap_or(usize::MAX),
+                &mut slots,
+            )
+        });
+        (keep, slots)
     }
-    let target = target.clamp(n_used, n_expert * 3 / 8);
-    // Leave about half a layer of headroom: the cache buffers and their state cost a little more than the
-    // resident layers they replace. When more headroom lets the batched prefill use a bigger chunk (`max_total`
-    // is the most expert slots that still leave room for it), take that, unless it costs too much cache.
-    let default_total = (resident_now * n_expert).saturating_sub(n_expert / 2);
-    let total = match max_total {
-        Some(m) if m < default_total && m * 4 >= resident_now * n_expert * 3 => m,
-        _ => default_total,
-    };
-    // Largest R with (total - R * n_expert) / (n_layers - R) >= target.
-    let r = total.saturating_sub(n_layers * target) / (n_expert - target);
-    let r = r.min(resident_now);
-    let slots = ((total - r * n_expert) / (n_layers - r)).min(n_expert - 1);
-    if slots < n_used {
-        return (resident_now, 0);
+    #[cfg(not(feature = "blood"))]
+    {
+        if !vulkan || resident_now >= n_layers || target == 0 || n_expert * 3 / 8 < n_used {
+            return (resident_now, 0);
+        }
+        let target = target.clamp(n_used, n_expert * 3 / 8);
+        // Leave about half a layer of headroom: the cache buffers and their state cost a little more than the
+        // resident layers they replace. When more headroom lets the batched prefill use a bigger chunk (`max_total`
+        // is the most expert slots that still leave room for it), take that, unless it costs too much cache.
+        let default_total = (resident_now * n_expert).saturating_sub(n_expert / 2);
+        let total = match max_total {
+            Some(m) if m < default_total && m * 4 >= resident_now * n_expert * 3 => m,
+            _ => default_total,
+        };
+        // Largest R with (total - R * n_expert) / (n_layers - R) >= target.
+        let r = total.saturating_sub(n_layers * target) / (n_expert - target);
+        let r = r.min(resident_now);
+        let slots = ((total - r * n_expert) / (n_layers - r)).min(n_expert - 1);
+        if slots < n_used {
+            return (resident_now, 0);
+        }
+        (r, slots)
     }
-    (r, slots)
 }
 
 #[cfg(feature = "vulkan")]

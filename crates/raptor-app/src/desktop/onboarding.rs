@@ -10,6 +10,14 @@ pub(super) struct Onboarding {
 
 fn task_score(pick: &Value, task: usize) -> u8 {
     let description = txt(&pick["about"]).to_lowercase();
+    #[cfg(feature = "blood")]
+    {
+        unsafe extern "C" {
+            fn raptor_setup_rank(task: usize, description: *const u8, n: usize, vision: bool) -> u8;
+        }
+        raptor_blood::checked(unsafe { raptor_setup_rank(task, description.as_ptr(), description.len(), pick["vision"] == true) })
+    }
+    #[cfg(not(feature = "blood"))]
     match task {
         1 => u8::from(description.contains("code")),
         2 => u8::from(description.contains("reasoning")),
@@ -56,8 +64,8 @@ impl Desktop {
                     }
                     1 => {
                         ui.heading("2. Choose a task");
-                        for (i, label) in ["General chat", "Coding", "Reasoning", "Vision"].iter().enumerate() {
-                            ui.radio_value(&mut self.onboarding.task, i, *label);
+                        for (i, label) in super::interface::layout().tasks.iter().enumerate() {
+                            ui.radio_value(&mut self.onboarding.task, i, label.as_str());
                         }
                         ui.weak("Recommendations use hardware fit and the catalog's task descriptions.");
                         if ui.button("See recommendations").clicked() {
